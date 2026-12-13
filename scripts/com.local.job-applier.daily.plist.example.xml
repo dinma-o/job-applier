@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OPTIONAL daily schedule for macOS (launchd). Nothing is scheduled until YOU do this:
+    1. Replace /ABSOLUTE/PATH/TO/job-applier below (twice) with the real folder path.
+    2. cp scripts/com.local.job-applier.daily.plist.example ~/Library/LaunchAgents/com.local.job-applier.daily.plist
+    3. launchctl load ~/Library/LaunchAgents/com.local.job-applier.daily.plist
+  To stop:  launchctl unload ~/Library/LaunchAgents/com.local.job-applier.daily.plist
+  launchd runs it at 08:30 local time, or at the next wake if the Mac was asleep.
+  Output goes to data/daily.log.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.job-applier.daily</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/job-applier/run</string>
+    <string>daily</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>8</integer>
+    <key>Minute</key><integer>30</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/job-applier/data/daily.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/job-applier/data/daily.log</string>
+</dict>
+</plist>

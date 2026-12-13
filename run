@@ -1,0 +1,22 @@
+#!/bin/sh
+# Entry point: ./run <command> [options]. Uses only the Python standard library, but needs Python 3.11+
+# (StrEnum, tomllib). A scheduled job (launchd) does not load your shell settings, so it would find the
+# system Python 3.9 first; this looks for a new enough one explicitly. Set PYTHON=/path/to/python3 to force one.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+new_enough() {
+  "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+}
+
+PY=""
+for candidate in "$PYTHON" python3.13 python3.12 python3.11 /opt/miniconda3/bin/python3 \
+                 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
+  [ -n "$candidate" ] || continue
+  command -v "$candidate" >/dev/null 2>&1 || continue
+  if new_enough "$candidate"; then PY="$candidate"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "job-applier needs Python 3.11 or newer; none found. Set PYTHON=/path/to/python3." >&2
+  exit 1
+fi
+PYTHONPATH="$DIR/src${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m job_applier "$@"

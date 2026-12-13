@@ -1,0 +1,1095 @@
+"""Command-line interface: ``./run <command>``. See README.md for the workflow.
+
+Each command is a thin wrapper: parse arguments, build the objects it needs
+(database, HTTP client, LLM client), call one library function, print a short
+human-readable result. All real logic lives in the library modules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import importlib.util
+import json
+import logging
+import shutil
+import subprocess
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from . import config
+from .db import Database
+from .llm.base import LLMError, LLMUnavailable
+from .models import AppStatus, QueueReason, QueueStatus, Stage, Tier
+from .net import HttpClient
+from .packet import guidance, latex
+from .packet.latex import CompileResult, LatexError
+
+log = logging.getLogger("job_applier")
+
+
+# ---------------------------------------------------------------------- helpers
+
+
+class Context:
+    """Lazily built shared objects for one CLI invocation."""
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.settings = config.load_settings()
+        self._db: Database | None = None
+
+    @property
+    def db(self) -> Database:
+        if self._db is None:
+            self._db = Database(self.settings.data_dir / "jobs.db")
+        return self._db
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def http(self) -> HttpClient:
+        h = self.settings.http
+        return HttpClient(timeout=h.timeout, retries=h.retries, min_interval_per_host=h.min_interval_per_host)
+
+    def criteria(self):
+        return config.load_criteria(self.settings)
+
+    def profile(self):
+        return config.load_profile(self.settings)
+
+    def llm(self, task: str, *, warn_fake: bool = True):
+        from .llm.factory import build_llm
+
+        client = build_llm(self.settings, task, override_provider=getattr(self.args, "provider", None))
+        if warn_fake and client.model_label.startswith("fake:"):
+            log.warning("Using the FAKE model provider: scores and text are placeholders, not real. "
+                        "Set [llm] provider in config/settings.toml (see README).")
+        return client
+
+    def require_job(self, job_id_or_ref: str):
+        """Accept a full job_id or the short 8-character ref shown by `list`."""
+        state = self.db.get_job(job_id_or_ref)
+        if state is None and len(job_id_or_ref) == REF_LEN:
+            matches = [s for s in self.db.list_jobs(open_only=False) if job_ref(s.job.job_id) == job_id_or_ref]
+            state = matches[0] if len(matches) == 1 else None
+        if state is None:
+            raise ValueError(f"no job with id or ref {job_id_or_ref!r} (see `./run list`)")
+        return state
+
+    def resolve_ids(self, refs: list[str]) -> list[str]:
+        return [self.require_job(r).job.job_id for r in refs]
+
+
+REF_LEN = 8
+
+
+def job_ref(job_id: str) -> str:
+    """Short, stable handle for long IDs (Workday IDs are whole URL paths)."""
+    return hashlib.sha1(job_id.encode()).hexdigest()[:REF_LEN]
+
+
+def _today() -> str:
+    return date.today().isoformat()
+
+
+def _print_table(headers: list[str], rows: list[list[str]], max_width: int = 48) -> None:
+    def clip(v: object) -> str:
+        s = "" if v is None else str(v)
+        return s if len(s) <= max_width else s[: max_width - 1] + "…"
+
+    rows = [[clip(c) for c in r] for r in rows]
+    widths = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
+    print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+    print("  ".join("-" * w for w in widths))
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)))
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    """macOS clipboard via pbcopy (fixed argv, no shell). Returns False if unavailable."""
+    if not shutil.which("pbcopy"):
+        return False
+    subprocess.run(["pbcopy"], input=text.encode(), check=True)
+    return True
+
+
+def _report_compile(result: CompileResult) -> None:
+    print(("OK: " if result.ok else "NOT BUILT: ") + result.message)
+    if result.pages is not None:
+        print(f"  pages: {result.pages}")
+    for w in result.warnings:
+        print(f"  WARNING: {w}")
+
+
+def _packet_folder(state) -> Path | None:
+    return Path(state.packet_path).parent if state.packet_path else None
+
+
+def resume_upload_path(folder: Path | None) -> str:
+    """The file to upload to an application: the compiled PDF if it exists, else the HTML resume."""
+    if folder is None:
+        return ""
+    for name in (latex.PDF_NAME, "resume.html"):
+        if (folder / name).is_file():
+            return str(folder / name)
+    return ""
+
+
+def _resume_version(folder: Path | None) -> str:
+    """Identify exactly which PDF was submitted: its path plus a short content hash."""
+    pdf = folder / latex.PDF_NAME if folder else None
+    if pdf is None or not pdf.is_file():
+        return ""
+    return f"{pdf} (sha256 {hashlib.sha256(pdf.read_bytes()).hexdigest()[:8]})"
+
+
+# --------------------------------------------------------------------- commands
+
+
+def cmd_init(ctx: Context) -> int:
+    s = ctx.settings
+    profile = s.path(s.paths.profile)
+    if profile.exists():
+        print(f"✓ {profile} already exists (left untouched)")
+    else:
+        shutil.copyfile(s.root / "config" / "profile.example.toml", profile)
+        print(f"✓ created {profile} from the FICTIONAL example. Replace it with your real experience.")
+    s.data_dir  # creates data/
+    print("Next: edit config/profile.toml and config/criteria.toml, point [paths] companies_source "
+          "in config/settings.toml at your sheet, then run `./run import`.")
+    return 0
+
+
+def _doctor_latex(s) -> bool:
+    """Print the LaTeX resume status. A missing engine is fine; a broken template or engine name is not."""
+    r = s.resume
+    if not r.latex:
+        print("LaTeX resume: disabled ([resume] latex = false)")
+        return True
+    try:
+        latex.load_template(s.path(r.template))
+        found = latex.find_engine(r.engine)
+    except LatexError as e:
+        print(f"LaTeX resume: PROBLEM. {e}")
+        return False
+    print(f"LaTeX resume: enabled, template ok ({s.path(r.template)})")
+    if found:
+        print(f"LaTeX engine: {found[0]} ({found[1]}); run `./run latex-check` to verify it")
+    else:
+        print("LaTeX engine: none found. resume.tex is still written; install one to get PDFs (README: LaTeX resume)")
+    return True
+
+
+def _doctor_guidance(s) -> None:
+    """Print the writing-guidance status (informational; nothing here can fail the check)."""
+    g = guidance.load_guidance(s)
+    real = [u for u in s.guidance.urls if not guidance.url_problem(u)]
+    todo = len(s.guidance.urls) - len(real)
+    print(f"Writing guidance: preferences file {'has text' if g.personal else 'is empty'} ({s.guidance.file}); "
+          f"{len(g.sources)} saved guide(s); {len(real)} guide link(s) set"
+          + (f", {todo} still a placeholder or invalid" if todo else ""))
+
+
+def cmd_doctor(ctx: Context) -> int:
+    s = ctx.settings
+    ok = True
+    print(f"Python {sys.version.split()[0]} (needs 3.11+): {'ok' if sys.version_info >= (3, 11) else 'TOO OLD'}")
+    profile = s.path(s.paths.profile)
+    print(f"Profile: {profile} {'ok' if profile.exists() else 'MISSING (run ./run init)'}")
+    ok &= profile.exists()
+    src = s.path(s.paths.companies_source)
+    print(f"Companies source: {src} {'ok' if src.exists() else 'MISSING'}")
+    companies = ctx.db.list_companies(active_only=False)
+    print(f"Database: {len(companies)} companies, {len(ctx.db.list_jobs(open_only=True))} open jobs")
+    print(f".env file: {'present' if (s.root / '.env').exists() else 'none (fine if you use no API keys)'}")
+    for task in ("score", "packet", "apply"):
+        try:
+            label = ctx.llm(task, warn_fake=False).model_label
+            note = "  (FAKE: placeholder output, choose a real provider)" if label.startswith("fake:") else ""
+            print(f"LLM for {task!r}: {label}{note}")
+        except LLMError as e:
+            ok = False
+            print(f"LLM for {task!r}: NOT READY. {e}")
+    ok &= _doctor_latex(s)
+    _doctor_guidance(s)
+    for pkg, why in (("anthropic", "Claude provider"), ("playwright", "optional browser driver")):
+        present = importlib.util.find_spec(pkg) is not None
+        print(f"Optional package {pkg} ({why}): {'installed' if present else 'not installed'}")
+    return 0 if ok else 1
+
+
+def cmd_import(ctx: Context) -> int:
+    from .sheets.sync import import_companies
+
+    path = Path(ctx.args.file) if ctx.args.file else ctx.settings.path(ctx.settings.paths.companies_source)
+    report = import_companies(ctx.db, path)
+    print(f"Imported from {path}: {report.added} added, {report.updated} updated, {len(report.skipped)} skipped")
+    for reason in report.skipped:
+        print(f"  skipped: {reason}")
+    return 0
+
+
+def cmd_validate(ctx: Context) -> int:
+    from .discovery.search import build_search
+    from .discovery.validate import validate_all
+
+    http = ctx.http()
+    report = validate_all(ctx.db, http, build_search(ctx.settings, http),
+                          only_unchecked=ctx.args.only_unchecked, company_ids=ctx.args.company or None)
+    print(f"Checked {report.checked} companies")
+    print("  by link status: " + ", ".join(f"{k}={v}" for k, v in sorted(report.by_status.items())))
+    print("  by ATS:         " + ", ".join(f"{k}={v}" for k, v in sorted(report.by_ats.items())))
+    for company_id, problem in report.problems:
+        print(f"  ! {company_id}: {problem}")
+    return 0
+
+
+def cmd_fetch(ctx: Context) -> int:
+    report = _run_fetch(ctx)
+    for line in report.summary_lines():
+        print(line)
+    return 0
+
+
+def _run_fetch(ctx: Context):
+    from .pipeline.ingest import ingest_all
+
+    return ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest,
+                      company_ids=getattr(ctx.args, "company", None) or None,
+                      force=bool(getattr(ctx.args, "force", False)))
+
+
+def _run_liveness(ctx: Context, company_ids: list[str] | None = None):
+    from .pipeline.liveness import verify_live
+
+    report = verify_live(ctx.db, ctx.http(), company_ids=company_ids)
+    for line in report.summary_lines():
+        print(line)
+    return report
+
+
+def cmd_verify_live(ctx: Context) -> int:
+    _run_liveness(ctx, getattr(ctx.args, "company", None) or None)
+    return 0
+
+
+def cmd_refilter(ctx: Context) -> int:
+    from .pipeline.ingest import refilter
+
+    passed, filtered = refilter(ctx.db, ctx.criteria())
+    print(f"Re-filtered: {passed} pass, {filtered} filtered out")
+    return 0
+
+
+def cmd_score(ctx: Context) -> int:
+    report = _run_score(ctx, limit=ctx.args.limit)
+    _print_score_report(report)
+    return 0
+
+
+def _run_score(ctx: Context, *, limit: int | None):
+    from .pipeline.ingest import enrich_missing
+    from .scoring.scorer import score_pending
+
+    enriched, missing = enrich_missing(ctx.db, ctx.http())
+    if enriched or missing:
+        print(f"Descriptions: fetched {enriched} missing, {missing} still unavailable")
+    ctx.description_summary = (enriched, missing)
+    return score_pending(ctx.db, ctx.llm("score"), ctx.profile(), ctx.criteria(),
+                         max_input_chars=ctx.settings.llm.max_input_chars, limit=limit,
+                         min_keyword_score=ctx.settings.llm.min_keyword_score,
+                         max_per_run=ctx.settings.llm.max_scored_per_run)
+
+
+def _print_score_report(report) -> None:
+    tiers = ", ".join(f"{k}={v}" for k, v in sorted(report.by_tier.items())) or "none"
+    print(f"Scored {report.scored} jobs ({tiers})")
+    if report.no_description:
+        print(f"  skipped {report.no_description} job(s) with no description (cannot assess)")
+    if report.below_keyword_cutoff or report.deferred:
+        print(f"  not sent to the model: {report.below_keyword_cutoff} low keyword match, "
+              f"{report.deferred} over the per-run cap (next run)")
+    for job_id, err in report.failed:
+        print(f"  ! {job_id}: {err}")
+    if report.stopped_reason:
+        print(f"  stopped early: {report.stopped_reason}")
+
+
+def cmd_sync(ctx: Context) -> int:
+    _run_sync(ctx)
+    return 0
+
+
+def _run_sync(ctx: Context) -> None:
+    """Pull the user's edits from the workbook FIRST, then rewrite it."""
+    from .sheets.sync import export_workbook, import_decisions
+
+    path = ctx.settings.path(ctx.settings.paths.workbook)
+    rep = import_decisions(ctx.db, path)
+    print(f"Read decisions: {rep.shortlisted} shortlisted, {rep.skipped} skipped, {rep.applied} applied, "
+          f"{rep.notes_updated} notes, {rep.apps_updated} application updates")
+    for item in rep.unknown:
+        print(f"  ! {item}")
+    export_workbook(ctx.db, path, include_filtered=getattr(ctx.args, "include_filtered", False))
+    print(f"Wrote {path}")
+
+
+def cmd_list(ctx: Context) -> int:
+    # Default view hides filtered-out jobs; ask for them with --stage filtered_out.
+    stages = [Stage(s) for s in ctx.args.stage] if ctx.args.stage else [s for s in Stage if s != Stage.FILTERED_OUT]
+    jobs = ctx.db.list_jobs(stages=stages, open_only=not ctx.args.all)
+    if ctx.args.tier:
+        jobs = [j for j in jobs if j.tier and j.tier.value in ctx.args.tier]
+    names = {c.company_id: c.name for c in ctx.db.list_companies(active_only=False)}
+    rows = [
+        [job_ref(j.job.job_id), j.tier.value if j.tier else "",
+         f"{j.match_pct:.0%}" if j.match_pct is not None else "",
+         names.get(j.job.company_id, j.job.company_id), j.job.title, j.job.location, j.stage.value]
+        for j in jobs[: ctx.args.limit]
+    ]
+    _print_table(["ref", "tier", "match", "company", "title", "location", "stage"], rows)
+    print(f"\n{len(rows)} of {len(jobs)} shown")
+    return 0
+
+
+def cmd_show(ctx: Context) -> int:
+    import json
+
+    s = ctx.require_job(ctx.args.job_id)
+    j = s.job
+    print(f"{j.title}  (ref {job_ref(j.job_id)}, id {j.job_id})")
+    print(f"  location: {j.location} [{j.remote.value}]   posted: {j.posted_at or 'unknown'}")
+    print(f"  url: {j.url}")
+    print(f"  stage: {s.stage.value}{'  (' + s.filter_reason + ')' if s.filter_reason else ''}"
+          f"   open: {s.is_open}   first seen: {s.first_seen}")
+    if s.score_json:
+        score = json.loads(s.score_json)
+        print(f"  tier: {score['tier']}  match: {score['match_pct']:.0%}  model: {score['model']}")
+        print(f"  summary: {score['assessment']['summary']}")
+        for r in score["assessment"]["requirements"]:
+            mark = {"met": "✓", "partial": "~", "gap": "✗"}.get(r["status"], "?")
+            req = "required" if r["required"] else "nice"
+            print(f"    {mark} [{req}] {r['requirement']}  {', '.join(r['evidence_bullet_ids'])}")
+        for flag in score["assessment"]["red_flags"]:
+            print(f"    ! {flag}")
+    if s.packet_path:
+        print(f"  packet: {s.packet_path}")
+    if ctx.args.description:
+        print("\n" + j.description_text)
+    return 0
+
+
+def cmd_shortlist(ctx: Context) -> int:
+    from .tracker import shortlist
+
+    for job_id in ctx.args.job_ids:
+        shortlist(ctx.db, job_id)
+        print(f"shortlisted {job_id}")
+    return 0
+
+
+def cmd_skip(ctx: Context) -> int:
+    from .tracker import skip
+
+    for job_id in ctx.args.job_ids:
+        skip(ctx.db, job_id)
+        print(f"skipped {job_id}")
+    return 0
+
+
+def cmd_packet(ctx: Context) -> int:
+    from .packet.generator import generate_packet
+
+    path = generate_packet(ctx.db, ctx.llm("packet"), ctx.args.job_id, ctx.profile(), ctx.criteria(),
+                           ctx.settings, force=ctx.args.force,
+                           feedback=ctx.args.feedback or "")
+    folder = path.parent
+    print(f"Packet written: {path}")
+    print(f"HTML resume: {folder / 'resume.html'} (open in Chrome, Print, Save as PDF)")
+    if ctx.settings.resume.latex:
+        if (folder / latex.TEX_NAME).is_file():
+            print(f"LaTeX resume: {folder / latex.TEX_NAME}")
+            _report_compile(latex.compile_resume(ctx.settings, folder))
+        else:
+            print("LaTeX resume: not written (see the warning above)")
+    return 0
+
+
+def cmd_applied(ctx: Context) -> int:
+    from .tracker import mark_applied
+
+    version = ctx.args.resume or _resume_version(_packet_folder(ctx.require_job(ctx.args.job_id)))
+    app = mark_applied(ctx.db, ctx.args.job_id, date=ctx.args.date, resume_version=version,
+                       notes=ctx.args.notes or "")
+    print(f"Tracked: {app.company} / {app.role} applied {app.date_applied}; "
+          f"next: {app.next_action} on {app.next_action_date}")
+    return 0
+
+
+def cmd_status(ctx: Context) -> int:
+    from .tracker import update_status
+
+    app = update_status(ctx.db, ctx.args.application_id, AppStatus(ctx.args.status),
+                        next_action=ctx.args.next_action, next_action_date=ctx.args.next_date,
+                        notes=ctx.args.notes)
+    print(f"{app.company} / {app.role}: {app.status.value}")
+    return 0
+
+
+def cmd_digest(ctx: Context) -> int:
+    _run_digest(ctx, since=ctx.args.since, extra=None, email=ctx.args.email)
+    return 0
+
+
+def _run_digest(ctx: Context, *, since: str | None, extra, email: bool) -> None:
+    from .digest import build_digest, notify_local, send_digest_email, write_digest
+
+    today = _today()
+    since = since or (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0).isoformat()
+    text = build_digest(ctx.db, since=since, today=today, extra_sections=extra)
+    path = write_digest(text, ctx.settings, today)
+    print(f"Digest written: {path}")
+    if notify_local(ctx.settings, text, today, path):
+        print("Local status alert sent")
+    if email or ctx.settings.email.enabled:
+        sent = send_digest_email(ctx.settings, text, today)
+        print("Digest emailed" if sent else "Digest NOT emailed (check [email] settings and env vars)")
+
+
+def cmd_daily(ctx: Context) -> int:
+    """fetch -> score -> sync -> digest. Designed for a daily launchd/cron run."""
+    started = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    report = _run_fetch(ctx)
+    for line in report.summary_lines():
+        print(line)
+    extra: list[tuple[str, list[str]]] = [("Fetch run", report.summary_lines())]
+    try:
+        live = _run_liveness(ctx)
+        extra.append(("Liveness", live.summary_lines()))
+    except Exception as e:  # a failed check must not stop scoring or the digest
+        print(f"Liveness check skipped: {e}")
+        extra.append(("Liveness check skipped", [str(e)]))
+    if report.canary_warnings:
+        extra.append(("Canary warnings", report.canary_warnings))
+    try:
+        score_report = _run_score(ctx, limit=ctx.args.score_limit)
+        _print_score_report(score_report)
+        got, still = getattr(ctx, "description_summary", (0, 0))
+        if got or still:
+            extra.append(("Job descriptions", [f"fetched {got} that were missing",
+                                               f"{still} still unavailable: these cannot be scored until they load"]))
+        if score_report.stopped_reason:
+            extra.append(("Scoring stopped early", [score_report.stopped_reason]))
+    except LLMError as e:  # e.g. cloud provider blocked or Ollama not running: still sync + digest
+        print(f"Scoring skipped: {e}")
+        extra.append(("Scoring skipped", [str(e)]))
+    _run_sync(ctx)
+    _run_digest(ctx, since=started, extra=extra, email=False)
+    _run_dashboard(ctx, notify=True)
+    return 0
+
+
+def _run_dashboard(ctx: Context, *, notify: bool = False) -> Path | None:
+    """Refresh data/dashboard/index.html; with notify, show one local macOS notification. Never email."""
+    from . import dashboard
+
+    try:
+        path, summary = dashboard.generate(ctx.db, ctx.settings)
+    except Exception as e:  # the dashboard must never fail the daily run
+        print(f"Dashboard skipped: {type(e).__name__}: {e}")
+        return None
+    print(f"Dashboard written: {path}")
+    if notify and ctx.settings.notify.macos_notification:
+        script = f"display notification {json.dumps(summary)} with title {json.dumps('Job applier ' + _today())}"
+        try:
+            subprocess.run(["osascript", "-e", script], check=False, timeout=10, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("notification failed: %s", type(e).__name__)
+    return path
+
+
+def cmd_dashboard(ctx: Context) -> int:
+    path = _run_dashboard(ctx)
+    if path is None:
+        return 1
+    if not ctx.args.no_open:
+        try:
+            subprocess.run(["open", str(path)], check=False, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"Could not open the page ({type(e).__name__}); open {path} yourself")
+    return 0
+
+
+def cmd_resume(ctx: Context) -> int:
+    """Compile (and with --regenerate, first rebuild) the LaTeX resume of an existing packet."""
+    state = ctx.require_job(ctx.args.job_id)
+    folder = _packet_folder(state)
+    if folder is None:
+        raise ValueError("no packet for this job yet; run `./run packet <ref>` first")
+    if ctx.args.engine:
+        ctx.settings.resume = dataclasses.replace(ctx.settings.resume, engine=ctx.args.engine)
+    if ctx.args.regenerate:
+        print(f"Regenerated {latex.regenerate_tex(ctx.settings, folder, ctx.profile())} "
+              "from the packet and your current profile (no AI call)")
+    result = latex.compile_resume(ctx.settings, folder)
+    _report_compile(result)
+    if result.ok:
+        print(f"Upload this file: {result.pdf_path}")
+    return 0 if result.ok else 1
+
+
+def cmd_guidance(ctx: Context) -> int:
+    """`guidance fetch` downloads the configured guides; `guidance show` prints what the model will see."""
+    s = ctx.settings
+    if ctx.args.action == "fetch":
+        if not s.guidance.urls:
+            print("No guide links set. Add them under [guidance] urls in config/settings.toml.")
+            return 0
+        results = guidance.fetch_guides(s, ctx.http())
+        for r in results:
+            print(f"{'OK     ' if r.ok else 'SKIPPED' if r.skipped else 'FAILED '} {r.url}")
+            print(f"        {r.message}" + (f": {r.path} ({r.chars} characters)" if r.path else ""))
+        if any(r.ok for r in results):
+            print("\nOpen the saved files and delete anything that is not writing advice (menus, ads). "
+                  "You can also write your own notes into data/guidance/<name>.md.")
+        return 1 if any(not r.ok and not r.skipped for r in results) else 0
+    block, notes = guidance.render_guidance(guidance.load_guidance(s), ctx.args.feedback or "", s.guidance)
+    print(block or "(no guidance yet: write preferences in config/writing_guidance.md, pass --feedback, "
+                   "or run `./run guidance fetch` after setting real links)")
+    for n in notes:
+        print(f"note: {n}")
+    return 0
+
+
+def cmd_latex_check(ctx: Context) -> int:
+    """Build your real profile plus a deliberately nasty test entry on THIS machine."""
+    s = ctx.settings
+    if ctx.args.engine:
+        s.resume = dataclasses.replace(s.resume, engine=ctx.args.engine)
+    out = s.data_dir / "latex-check"
+    result = latex.self_test(s, ctx.profile(), out)
+    print(f"Template: {s.path(s.resume.template)} (body marker and all macros present)")
+    if result.message == latex.NO_ENGINE_HELP:
+        print("NOT BUILT: no LaTeX engine found on PATH. Install one (README, 'LaTeX resume'), "
+              "then run `./run latex-check` again.")
+    else:
+        _report_compile(result)
+    if result.ok:
+        print(f"Open {result.pdf_path}. The last entry should show symbols like % # _ {{}} \\ literally.")
+    else:
+        print(f"Generated source for inspection: {out / latex.TEX_NAME}")
+    return 0 if result.ok else 1
+
+
+# ---- apply (human-in-the-loop form filling) ------------------------------------
+
+
+def cmd_apply_extract(ctx: Context) -> int:
+    from .apply.extract_js import extract_script
+
+    script = extract_script()
+    out = ctx.settings.data_dir / "apply" / "extract.js"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(script)
+    copied = ctx.args.copy and _copy_to_clipboard(script)
+    print(f"Extract script saved to {out}" + (" and copied to the clipboard." if copied else "."))
+    print("1. Open the application form in Chrome, press Cmd+Option+J (DevTools Console).")
+    print("2. Paste the script and press Enter (Chrome may ask you to type 'allow pasting' first).")
+    print("3. The field list is copied to your clipboard. Then run:")
+    print("     pbpaste | ./run apply map <job_id>")
+    return 0
+
+
+def cmd_apply_map(ctx: Context) -> int:
+    from .apply.answer_bank import load_bank
+    from .apply.fields import parse_snapshot
+    from .apply.mapper import build_plan
+    from .apply.session import review_table, save_plan
+
+    state = ctx.require_job(ctx.args.job_id)
+    raw = Path(ctx.args.file).read_text() if ctx.args.file else sys.stdin.read()
+    snapshot = parse_snapshot(raw)
+    try:
+        llm = ctx.llm("apply")
+    except LLMUnavailable as e:
+        print(f"LLM unavailable ({e}); free-text questions will be left for you.")
+        llm = None
+    resume = resume_upload_path(_packet_folder(state))
+    plan = build_plan(snapshot, job=state.job, company=ctx.db.get_company(state.job.company_id),
+                      profile=ctx.profile(), bank=load_bank(ctx.settings.path(ctx.settings.paths.answer_bank)),
+                      llm=llm, resume_path=resume)
+    saved = save_plan(plan, ctx.settings)
+    print(review_table(plan))
+    print(f"\n(plan file: {saved})")
+    print(f"\nPlan saved. Next: ./run apply fill-script {job_ref(state.job.job_id)} --copy, then paste into the console.")
+    return 0
+
+
+def cmd_apply_fill(ctx: Context) -> int:
+    from .apply.fill_js import fill_script
+    from .apply.session import load_plan, plan_path
+
+    script = fill_script(load_plan(ctx.settings, ctx.args.job_id))
+    out = plan_path(ctx.settings, ctx.args.job_id).with_name("fill.js")
+    out.write_text(script)
+    copied = ctx.args.copy and _copy_to_clipboard(script)
+    print(f"Fill script saved to {out}" + (" and copied to the clipboard." if copied else "."))
+    print("Paste it into the DevTools Console on the form. It fills fields and highlights them; it never submits.")
+    print("Review orange fields, upload your resume, complete any CAPTCHA, then click Submit yourself.")
+    ref = job_ref(ctx.args.job_id)
+    print(f"Afterwards: ./run applied {ref}   and optionally: ./run apply learn {ref}")
+    return 0
+
+
+def cmd_apply_learn(ctx: Context) -> int:
+    from .apply.session import learn_from_plan, load_plan
+
+    n = learn_from_plan(load_plan(ctx.settings, ctx.args.job_id), ctx.settings)
+    print(f"Added {n} drafted answers to {ctx.settings.paths.answer_bank} with approved=no. "
+          "Review them and change approved to yes to reuse them.")
+    return 0
+
+
+def _select_for_apply(ctx: Context):
+    from . import autoapply as aa
+
+    s = ctx.settings
+    if ctx.args.refs:
+        states = [ctx.require_job(r) for r in ctx.args.refs]
+    else:
+        min_match = ctx.args.min_match if ctx.args.min_match is not None else s.auto.min_match_pct
+        states = aa.select_jobs(ctx.db, s, min_match=min_match, limit=ctx.args.limit or s.auto.max_per_run,
+                                max_years=getattr(ctx.criteria(), "max_required_years", 0))
+        if getattr(ctx.args, "unattended", False):
+            # a job already parked, filled or finished is not redone; only new or failed ones are
+            # a FAILED job is retried only while it is under the [auto] max_attempts cap
+            cap = s.auto.max_attempts
+            done, capped = set(), 0
+            for r in ctx.db.list_queue():
+                if r["status"] != QueueStatus.FAILED:
+                    done.add(r["job_id"])
+                elif r["attempts"] >= cap:
+                    done.add(r["job_id"])
+                    capped += 1
+            states = [st for st in states if st.job.job_id not in done]
+            if capped:
+                print(f"  {capped} failed job(s) skipped: already tried {cap} times "
+                      "(`./run review --requeue <ref>` to reset one).")
+    return states
+
+
+def _drop_closed(ctx: Context, states):
+    from .pipeline.liveness import verify_live
+
+    verify_live(ctx.db, ctx.http(), company_ids=sorted({st.job.company_id for st in states}))
+    still_open = {st.job.job_id for st in ctx.db.list_jobs(open_only=True)}
+    for st in states:
+        if st.job.job_id not in still_open:
+            print(f"  skipped (posting closed): {st.job.title}")
+            ctx.db.set_queue(st.job.job_id, QueueStatus.FAILED, reason=QueueReason.CLOSED, detail="posting closed")
+    return [st for st in states if st.job.job_id in still_open]
+
+
+def _short_error(e: BaseException) -> str:
+    """Type name plus a short one-line message: enough to diagnose, too short to leak page content."""
+    msg = " ".join(str(e).split())[:200]
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
+def _already_applied(ctx: Context, jid: str) -> bool:
+    """A job with a row in `applications` is done: never open its form again."""
+    if ctx.db.get_application(jid) is None:
+        return False
+    print("  already tracked as applied; not opening it again.")
+    ctx.db.set_queue(jid, QueueStatus.SUBMITTED, detail="already in applications")
+    return True
+
+
+def _prepare_for(ctx: Context, state, llm, *, reuse: bool):
+    """Reuse the packet and resume already on disk when asked; otherwise build them."""
+    from . import autoapply as aa
+
+    if reuse:
+        found = aa.load_prepared(ctx.db, state, ctx.settings, ctx.profile())
+        if found is not None:
+            print("  reusing prepared packet and resume (use `review --regenerate` to rebuild)")
+            return found
+    return aa.prepare(ctx.db, llm, state, ctx.profile(), ctx.criteria(), ctx.settings,
+                      critique=not ctx.args.no_critique)
+
+
+def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, apply_llm, reuse: bool = False) -> None:
+    """One job, start to finish. Unattended: fill as far as possible without a person, park it, never wait.
+
+    Any Exception from prepare or the browser is recorded here and the batch goes on.
+    KeyboardInterrupt is deliberately not caught."""
+    from . import autoapply as aa
+    from .apply.answer_bank import load_bank
+    from .apply.browser import run_application
+    from .apply.mapper import build_plan
+    from .apply.session import save_plan
+
+    s = ctx.settings
+    job = state.job
+    jid = job.job_id
+    company = ctx.db.get_company(job.company_id)
+    name = company.name if company else job.company_id
+    print(f"\n[{i}/{n}] {name} - {job.title}  (ref {job_ref(jid)}, match {(state.match_pct or 0):.0%})")
+    if _already_applied(ctx, jid):
+        return
+    try:
+        prepared = _prepare_for(ctx, state, llm, reuse=reuse)
+    except Exception as e:  # noqa: BLE001 - one job's prepare problem must not stop the batch
+        print(f"  skipped: {_short_error(e)}")
+        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.PREPARE_FAILED, detail=_short_error(e))
+        return
+    for kind, path in prepared.exported.items():
+        print(f"  {kind}: {path}")
+    for note in prepared.notes:
+        print(f"  note: {note}")
+    if getattr(ctx.args, "prepare_only", False):
+        return
+    url = aa.application_url(job, company)
+    if not url:
+        print("  no application URL; apply by hand with the packet")
+        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.NO_URL, detail="no application URL")
+        return
+
+    def make_plan(snapshot):
+        plan = build_plan(snapshot, job=job, company=company, profile=ctx.profile(),
+                          bank=load_bank(s.path(s.paths.answer_bank)), llm=apply_llm, resume_path=prepared.pdf)
+        save_plan(plan, s)
+        return plan
+
+    def approve(summary):
+        print(f"  filled {summary.filled} fields; uploaded: {', '.join(summary.uploaded) or 'none'}")
+        for label, items in (("needs your review", summary.needs_review),
+                             ("still empty (required)", summary.required_empty),
+                             ("you must do", summary.manual)):
+            if items:
+                print(f"  {label}:")
+                for it in items:
+                    print(f"    - {it}")
+        if summary.captcha:
+            print("  CAPTCHA present: solve it in the browser BEFORE approving.")
+        print(f"  screenshot: {summary.screenshot}")
+        print("  Review the browser window; fix anything you like there.")
+        while True:
+            ans = input(f"  Type 'submit' to submit to {name}, 'hold' to finish by hand, 'skip' to abandon: ").strip().lower()
+            if ans in ("submit", "hold", "skip"):
+                return ans
+            print("  please type exactly: submit, hold or skip")
+
+    def learn_cb(snapshot, plan, values):
+        from .apply.learn import learn
+
+        entries = learn(s, plan, snapshot, values, job_id=jid, company_name=name)
+        if entries:
+            ready = sum(e.approved for e in entries)
+            print(f"  learned {len(entries)} answer(s) for next time ({ready} ready to use, "
+                  f"{len(entries) - ready} need your OK in config/answer_bank.csv)")
+
+    if unattended:
+        # nothing may prompt or approve: safe stand-ins that can never submit
+        approve_cb, hold_cb, assist_cb = (lambda summary: "skip"), (lambda: None), (lambda msg: None)
+    else:
+        approve_cb = approve
+        hold_cb = lambda: input("  Press Enter here when you are done with the browser window... ")  # noqa: E731
+        assist_cb = lambda msg: input(f"  {msg} Press Enter here when done... ")  # noqa: E731
+    try:
+        result = run_application(
+            url, s.path(s.auto.browser_profile), make_plan, resume_pdf=prepared.pdf,
+            screenshot_path=prepared.folder / "filled.png", approve=approve_cb,
+            hold=hold_cb, headless=ctx.args.headless, learn=None if unattended else learn_cb,
+            assist=assist_cb, unattended=unattended,
+        )
+    except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
+        print(f"  failed: {_short_error(e)}")
+        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.BROWSER_ERROR, detail=_short_error(e))
+        return
+    print(f"  result: {result.status}" + (f" ({result.reason})" if result.reason else ""))
+    for note in result.summary.notes:
+        print(f"  note: {note}")
+    detail = "; ".join(result.summary.notes[-2:])
+    if result.status == "failed":
+        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=result.reason or QueueReason.BROWSER_ERROR,
+                         detail=detail or result.reason or "failed")
+        print("  failed; it will be retried on a later run (up to the [auto] max_attempts cap)")
+        return
+    if unattended and result.status in ("held", "submit_unconfirmed"):
+        # cannot happen unattended, but never ask a question if it does
+        ctx.db.set_queue(jid, QueueStatus.NEEDS_HUMAN, reason=QueueReason.STUCK, detail=detail or result.status)
+        print("  parked: needs you; handle it with `./run review`")
+        return
+    if result.status == "needs_human":
+        ctx.db.set_queue(jid, QueueStatus.NEEDS_HUMAN, reason=result.reason, detail=detail)
+        print("  parked: needs you; handle it with `./run review`")
+        return
+    if result.status == "ready_to_review":
+        ctx.db.set_queue(jid, QueueStatus.READY_TO_REVIEW, detail=detail)
+        print("  filled and ready: `./run review` to look it over and decide")
+        return
+    done = result.status == "submitted"
+    if result.status in ("submit_unconfirmed", "held"):
+        q = "No confirmation page detected. Did the application go through?" if result.status == "submit_unconfirmed" \
+            else "Did you submit it?"
+        done = input(f"  {q} [y/N]: ").strip().lower() == "y"
+    if done:
+        aa.record_applied(ctx.db, state, prepared, "auto-filled via ./run autoapply")
+        ctx.db.set_queue(jid, QueueStatus.SUBMITTED)
+        print("  tracked as applied")
+    elif result.status == "skipped":
+        ctx.db.set_queue(jid, QueueStatus.SKIPPED)
+    elif result.status == "closed":
+        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.CLOSED, detail=detail)
+    elif result.status in ("needs_login", "no_form"):
+        ctx.db.set_queue(jid, QueueStatus.NEEDS_HUMAN,
+                         reason=QueueReason.LOGIN if result.status == "needs_login" else QueueReason.NO_FORM, detail=detail)
+    else:
+        ctx.db.set_queue(jid, QueueStatus.HELD, detail=detail)
+
+
+def _apply_all(ctx: Context, states, *, unattended: bool, reuse: bool = False) -> int:
+    states = _drop_closed(ctx, states)
+    if not states:
+        print("No eligible jobs: every candidate is closed. Run `./run fetch` for fresh postings.")
+        return 0
+    print(f"{len(states)} job(s) queued" + (" (unattended: nothing waits for you, nothing is submitted)." if unattended else "."))
+    llm = ctx.llm("packet")
+    try:
+        apply_llm = ctx.llm("apply")
+    except LLMUnavailable:
+        apply_llm = None
+    for i, state in enumerate(states, 1):
+        try:
+            _apply_one(ctx, state, i, len(states), unattended=unattended, llm=llm, apply_llm=apply_llm,
+                       reuse=reuse)
+        except Exception as e:  # noqa: BLE001 - belt and braces: one job never stops the loop
+            print(f"  failed: {_short_error(e)}")
+            try:
+                ctx.db.set_queue(state.job.job_id, QueueStatus.FAILED, reason=QueueReason.BROWSER_ERROR,
+                                 detail=_short_error(e))
+            except Exception:  # noqa: BLE001
+                pass
+    if unattended:
+        _print_queue_counts(ctx)
+    return 0
+
+
+def _print_queue_counts(ctx: Context) -> None:
+    rows = ctx.db.list_queue([QueueStatus.NEEDS_HUMAN, QueueStatus.READY_TO_REVIEW])
+    needs = sum(r["status"] == QueueStatus.NEEDS_HUMAN for r in rows)
+    print(f"\nQueue: {needs} need you, {len(rows) - needs} ready to review. Run `./run review`.")
+
+
+def cmd_autoapply(ctx: Context) -> int:
+    """Packet + critique + named resume + browser fill; you approve each submission."""
+    states = _select_for_apply(ctx)
+    if not states:
+        print("No eligible jobs (FIT, not applied). Run `./run score` first, or pass refs.")
+        return 0
+    return _apply_all(ctx, states, unattended=bool(ctx.args.unattended))
+
+
+def _review_requeue(ctx: Context) -> int:
+    """Forget the queue row for these jobs so the next autoapply treats them as new."""
+    for ref in ctx.args.requeue:
+        state = ctx.require_job(ref)
+        ctx.db.reset_queue(state.job.job_id)
+        print(f"  requeued {job_ref(state.job.job_id)}: {state.job.title}")
+    return 0
+
+
+def cmd_review(ctx: Context) -> int:
+    """Your sitting: jobs that need you first, then filled ones, then held ones to reopen."""
+    if getattr(ctx.args, "requeue", None):
+        return _review_requeue(ctx)
+    order = [QueueStatus.NEEDS_HUMAN, QueueStatus.READY_TO_REVIEW, QueueStatus.HELD]
+    rows = ctx.db.list_queue(order)
+    rows.sort(key=lambda r: (order.index(r["status"]), r["updated_at"]))
+    if ctx.args.list or not rows:
+        if not rows:
+            print("Nothing waiting. Run `./run autoapply --unattended` to prepare jobs.")
+        for r in ctx.db.list_queue():
+            st = ctx.db.get_job(r["job_id"])
+            label = f"{st.job.title}" if st else r["job_id"]
+            why = f" ({r['reason']})" if r["reason"] else ""
+            print(f"  {r['status']:16}{why:15} tries={r['attempts']} {job_ref(r['job_id'])}  {label}")
+        return 0
+    states = [st for st in (ctx.db.get_job(r["job_id"]) for r in rows) if st]
+    for r in rows:
+        print(f"  {r['status']:16} ({r['reason'] or 'ok'}) {job_ref(r['job_id'])}")
+    return _apply_all(ctx, states, unattended=False, reuse=not getattr(ctx.args, "regenerate", False))
+
+
+# ------------------------------------------------------------------------ parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="./run", description="Personal job search pipeline (see README.md).")
+    p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
+
+    def add(name: str, func, help_text: str) -> argparse.ArgumentParser:
+        sp = sub.add_parser(name, help=help_text, description=help_text)
+        sp.set_defaults(func=func)
+        return sp
+
+    def add_provider(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--provider", help="override [llm] provider for this run (fake, ollama, gemini, ...)")
+
+    sp = add("dashboard", cmd_dashboard, "write data/dashboard/index.html (today's view) and open it")
+    sp.add_argument("--no-open", action="store_true", help="write the page but do not open it")
+    add("init", cmd_init, "create config/profile.toml and data/")
+    add_provider(add("doctor", cmd_doctor, "check configuration and model setup"))
+
+    sp = add("import", cmd_import, "import companies from your spreadsheet (.xlsx or .csv)")
+    sp.add_argument("--file", help="path to the sheet (default: [paths] companies_source)")
+
+    sp = add("validate", cmd_validate, "check careers links, detect each company's ATS, recover stale links")
+    sp.add_argument("--only-unchecked", action="store_true")
+    sp.add_argument("--company", action="append", help="company_id (repeatable)")
+
+    sp = add("fetch", cmd_fetch, "fetch jobs from every company and apply the rule filter")
+    sp.add_argument("--force", action="store_true", help="ignore the schedule: check every company now")
+    sp.add_argument("--company", action="append", help="company_id (repeatable)")
+
+    sp = add("verify-live", cmd_verify_live, "check each open job is still posted; close the ones that are gone")
+    sp.add_argument("--company", action="append", help="company_id (repeatable)")
+
+    add("refilter", cmd_refilter, "re-run the rule filter after editing config/criteria.toml")
+
+    sp = add("score", cmd_score, "LLM-score jobs that passed the filter (fit / stretch / skip)")
+    sp.add_argument("--limit", type=int)
+    add_provider(sp)
+
+    sp = add("sync", cmd_sync, "read your decisions from data/workbook.xlsx, then rewrite it")
+    sp.add_argument("--include-filtered", action="store_true", help="also list filtered-out jobs")
+
+    sp = add("list", cmd_list, "list jobs in the terminal")
+    sp.add_argument("--stage", action="append", choices=[s.value for s in Stage])
+    sp.add_argument("--tier", action="append", choices=[t.value for t in Tier])
+    sp.add_argument("--all", action="store_true", help="include closed jobs")
+    sp.add_argument("--limit", type=int, default=50)
+
+    sp = add("autoapply", cmd_autoapply, "packet + critique + named resume + browser fill; you approve each submit")
+    sp.add_argument("refs", nargs="*", help="job refs; default: every open FIT job not yet applied to")
+    sp.add_argument("--min-match", type=float, default=None, help="minimum match (0-1), default from [auto]")
+    sp.add_argument("--limit", type=int, default=None, help="max jobs this run, default [auto] max_per_run")
+    sp.add_argument("--prepare-only", action="store_true", help="build packets and resumes, do not open the browser")
+    sp.add_argument("--no-critique", action="store_true", help="skip the critique-and-improve rounds")
+    sp.add_argument("--headless", action="store_true", help="hidden browser (testing only; you cannot review)")
+    sp.add_argument("--unattended", action="store_true",
+                    help="fill as far as possible without you; park jobs that need you (see `review`); never submits")
+    add_provider(sp)
+
+    sp = add("review", cmd_review, "your sitting: do the steps parked for you, then decide on the filled applications")
+    sp.add_argument("--list", action="store_true", help="show the apply queue and exit")
+    sp.add_argument("--regenerate", action="store_true", help="rebuild packet and resume instead of reusing them")
+    sp.add_argument("--requeue", action="append", metavar="REF",
+                    help="forget this job's queue row (and its attempt count) so autoapply retries it; repeatable")
+    sp.add_argument("--no-critique", action="store_true", help="skip the critique-and-improve rounds")
+    sp.add_argument("--headless", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--prepare-only", action="store_true", help=argparse.SUPPRESS)
+    add_provider(sp)
+
+    sp = add("show", cmd_show, "show one job with its score breakdown")
+    sp.add_argument("job_id")
+    sp.add_argument("--description", action="store_true", help="also print the full description")
+
+    for name, func, text in (("shortlist", cmd_shortlist, "mark jobs for a packet"),
+                             ("skip", cmd_skip, "mark jobs as not interested")):
+        sp = add(name, func, text)
+        sp.add_argument("job_ids", nargs="+")
+
+    sp = add("packet", cmd_packet, "generate the application packet + tailored resume for a shortlisted job")
+    sp.add_argument("job_id")
+    sp.add_argument("--force", action="store_true", help="allow jobs that are not shortlisted")
+    sp.add_argument("--feedback", help="style feedback for this packet, e.g. 'shorter bullets, stress testing'")
+    add_provider(sp)
+
+    sp = add("guidance", cmd_guidance, "fetch public resume guides / preview the writing guidance the model sees")
+    sp.add_argument("action", choices=["show", "fetch"], nargs="?", default="show")
+    sp.add_argument("--feedback", help="with 'show': include this feedback in the preview")
+
+    sp = add("resume", cmd_resume, "build resume.pdf from a packet's resume.tex (LaTeX)")
+    sp.add_argument("job_id")
+    sp.add_argument("--regenerate", action="store_true",
+                    help="rebuild resume.tex from packet.json and the current profile first (no AI call)")
+    sp.add_argument("--engine", choices=["auto", *latex.ENGINES], help="override [resume] engine for this run")
+
+    sp = add("latex-check", cmd_latex_check, "verify the LaTeX setup on this machine")
+    sp.add_argument("--engine", choices=["auto", *latex.ENGINES])
+
+    sp = add("applied", cmd_applied, "record that you applied (adds it to the tracker)")
+    sp.add_argument("job_id")
+    sp.add_argument("--date", help="ISO date, default today")
+    sp.add_argument("--resume", help="resume file/version you used")
+    sp.add_argument("--notes")
+
+    sp = add("status", cmd_status, "update an application's status")
+    sp.add_argument("application_id")
+    sp.add_argument("status", choices=[s.value for s in AppStatus])
+    sp.add_argument("--next-action")
+    sp.add_argument("--next-date", help="ISO date for the next action")
+    sp.add_argument("--notes")
+
+    sp = add("digest", cmd_digest, "write the daily digest markdown (and email it if enabled)")
+    sp.add_argument("--since", help="ISO timestamp, default 24h ago")
+    sp.add_argument("--email", action="store_true")
+
+    sp = add("daily", cmd_daily, "fetch, score, sync and digest in one go (for launchd/cron)")
+    sp.add_argument("--score-limit", type=int, default=None)
+    add_provider(sp)
+
+    ap = sub.add_parser("apply", help="human-in-the-loop form filling (never submits)")
+    asub = ap.add_subparsers(dest="apply_command", required=True, metavar="<step>")
+    sp = asub.add_parser("extract-script", help="print the console script that reads a form's fields")
+    sp.add_argument("--copy", action="store_true", help="copy to the clipboard (pbcopy)")
+    sp.set_defaults(func=cmd_apply_extract)
+    sp = asub.add_parser("map", help="map extracted fields (stdin or --file) to answers")
+    sp.add_argument("job_id")
+    sp.add_argument("--file")
+    add_provider(sp)
+    sp.set_defaults(func=cmd_apply_map)
+    sp = asub.add_parser("fill-script", help="generate the console script that fills the form")
+    sp.add_argument("job_id")
+    sp.add_argument("--copy", action="store_true")
+    sp.set_defaults(func=cmd_apply_fill)
+    sp = asub.add_parser("learn", help="add AI-drafted answers to the answer bank for review")
+    sp.add_argument("job_id")
+    sp.set_defaults(func=cmd_apply_learn)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(levelname)s %(name)s: %(message)s")
+    ctx: Context | None = None
+    try:
+        ctx = Context(args)
+        # Every command accepts a short ref (from `list`) wherever a job id is expected.
+        if getattr(args, "job_id", None):
+            args.job_id = ctx.require_job(args.job_id).job.job_id
+        if getattr(args, "job_ids", None):
+            args.job_ids = ctx.resolve_ids(args.job_ids)
+        if getattr(args, "application_id", None):  # application_id == job_id
+            args.application_id = ctx.require_job(args.application_id).job.job_id
+        return args.func(ctx) or 0
+    except (FileNotFoundError, ValueError, LLMError, LatexError) as e:
+        # Expected, user-fixable problems: one clear line, no traceback.
+        log.error("%s", e)
+        if args.verbose:
+            raise
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if ctx is not None:
+            ctx.close()

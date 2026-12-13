@@ -1,0 +1,86 @@
+# Rule filter (no LLM, free). A job must pass ALL of these to reach scoring.
+# Matching is case-insensitive and on whole words/phrases.
+# EDIT THESE to match what you are looking for.
+
+# Title must contain at least one of these words. This list is deliberately
+# BROAD: any technical work a computer science / software engineering new grad
+# could do. Keep level words such as "intern" or "new grad" out of it: on their
+# own they also match roles like "Intern - Video Production".
+# ("engineer" matches "AI Engineer", "Cloud Engineer", "Security Engineer", ...)
+title_include = [
+  # general
+  "software", "developer", "engineer", "engineering", "programmer",
+  # web, services, platform
+  "backend", "back end", "full stack", "fullstack", "frontend", "front end",
+  "web", "platform", "sdk", "api", "devops", "sre", "site reliability",
+  "infrastructure", "cloud", "systems",
+  # data, AI and ML
+  "data", "analytics", "machine learning", "ml", "ai", "llm", "mlops",
+  "research scientist", "applied scientist",
+  # quality, security, mobile, embedded
+  "qa", "sdet", "test automation", "security", "cybersecurity",
+  "mobile", "ios", "android", "embedded", "firmware",
+]
+
+# Title must contain none of these. The first group is seniority (this is a
+# new grad search; delete it to see senior roles). The rest blocks clearly
+# non-software work that the broad include words above would otherwise let in.
+title_exclude = [
+  "senior", "sr", "staff", "principal", "lead", "manager", "director",
+  "head of", "architect", "vp", "ii", "iii", "iv",
+  # business and non-technical families
+  "mba", "marketing", "sales", "account executive", "finance", "accounting",
+  "legal", "counsel", "recruiter", "recruiting", "business development",
+  "corporate development", "strategy", "hr", "people partner", "phd",
+  "data entry", "clerk", "administrative", "coordinator", "customer success", "customer support", "technical writer", "developer advocate",
+  "developer relations", "devrel", "designer", "program manager", "product manager",
+  # engineering that is not software
+  "mechanical", "electrical", "civil", "chemical", "manufacturing", "industrial",
+  "hardware", "facilities", "field", "process engineer", "quality assurance specialist",
+]
+
+# Location must contain at least one of these (empty list = any location).
+# CANADA ONLY: any Canadian location, or a remote role whose location names Canada
+# (for example "Remote - Canada" or "Canada (Remote)"). The word "remote" is
+# deliberately NOT listed: a bare "Remote" or "Remote - US" is dropped.
+# Short ALL-CAPS entries are province codes and match case-sensitively, so "ON"
+# matches "Toronto, ON" but not "on-site". Codes that are also other countries
+# (SK Slovakia, NL Netherlands, PE Peru) are left out; their cities are listed.
+# Postings with no location, or a placeholder such as "2 Locations", are kept
+# because the location cannot be judged. The workbook shows the location column.
+locations_include = [
+  "canada", "canadian",
+  # provinces and territories
+  "ontario", "quebec", "québec", "british columbia", "alberta", "manitoba",
+  "saskatchewan", "nova scotia", "new brunswick", "newfoundland",
+  "prince edward island", "ON", "BC", "AB", "QC", "MB", "NS", "NB",
+  # cities (a city alone is enough when the posting omits the country)
+  "toronto", "ottawa", "montreal", "montréal", "vancouver", "calgary", "edmonton",
+  "waterloo", "kitchener", "mississauga", "brampton", "markham", "oakville",
+  "vaughan", "burnaby", "halifax", "winnipeg", "saskatoon", "regina", "kelowna",
+  "gatineau", "laval", "guelph", "fredericton", "moncton", "st. john's",
+]
+
+# Which work arrangements are acceptable: remote | hybrid | onsite | unknown
+allowed_remote = ["remote", "hybrid", "onsite", "unknown"]
+
+# Skip postings whose description mentions any of these.
+# Reject postings that REQUIRE more years of experience than this (a new grad can stretch to 3, not 8).
+# 0 turns it off. Run `./run refilter` after changing it.
+max_required_years = 3
+description_exclude = ["security clearance", "ts/sci", "must be a us citizen"]
+
+# Ignore postings older than this many days (0 = no limit). Only applies when
+# the source gives a posting date.
+max_age_days = 60
+
+# Tier thresholds: share of REQUIRED items met (a partial match counts as half).
+fit_threshold = 0.8
+stretch_threshold = 0.5
+
+# Workday boards can hold thousands of postings. Instead of paging through all
+# of them, we run one Workday search per term below.
+workday_search_terms = [
+  "software engineer", "software developer", "backend", "machine learning",
+  "data engineer", "cloud", "devops", "security engineer", "new grad", "university", "intern",
+]

@@ -1,0 +1,120 @@
+# MASTER PROFILE: a FICTIONAL example. Copy to config/profile.toml and replace
+# everything with your real experience. Every generated resume bullet, cover
+# note and talking point is built only from what is in this file.
+#
+# Rules that make the AI output trustworthy:
+#   * Every bullet has a unique, stable id. Rewrites must cite it, so you can
+#     always trace a suggestion back to something you actually did.
+#   * Put real numbers in `metrics` and the tech you used in `tags`.
+#   * fixed_answers are copied into forms as-is; the AI never invents them.
+
+name = "Alex Rivera"
+email = "alex.rivera@example.com"
+phone = "+1-555-0100"
+location = "Toronto, ON, Canada"
+summary = "Computer science student with co-op experience building backend services and developer tooling in C# and Python."
+
+[links]
+github = "https://github.com/example"
+linkedin = "https://www.linkedin.com/in/example"
+portfolio = "https://example.com"
+
+[skills]
+languages = ["C#", "Python", "TypeScript", "SQL"]
+frameworks = [".NET", "ASP.NET Core", "React", "FastAPI"]
+tools = ["Git", "Docker", "PostgreSQL", "Redis", "BigQuery", "GitLab CI"]
+concepts = ["REST and JSON-RPC APIs", "rate limiting", "unit and integration testing", "observability"]
+
+[fixed_answers]
+work_authorization = "Authorized to work in Canada"
+sponsorship_required = "No"
+available_from = "January 2027"
+salary_expectation = "Open to discussing; flexible within the posted range"
+willing_to_relocate = "Yes"
+pronouns = ""                       # leave empty to skip
+gender = "Prefer not to say"
+race_ethnicity = "Prefer not to say"
+veteran_status = "Prefer not to say"
+disability_status = "Prefer not to say"
+
+[[experiences]]
+id = "northwind"
+kind = "work"
+title = "Software Developer Co-op"
+org = "Northwind Telematics"
+start = "2026-05"
+end = "2026-12"
+location = "Toronto, ON"
+
+  [[experiences.bullets]]
+  id = "northwind-1"
+  text = "Implemented per-client API rate limiting in a C# ASP.NET Core service handling 40k requests per minute, cutting abusive traffic incidents by 60%."
+  tags = ["C#", "ASP.NET Core", "Redis", "rate limiting"]
+  metrics = ["40k requests per minute", "60%"]
+
+  [[experiences.bullets]]
+  id = "northwind-2"
+  text = "Wrote BigQuery dashboards tracking API error rates across 300 customer databases, used by on-call engineers during incidents."
+  tags = ["BigQuery", "SQL", "observability"]
+  metrics = ["300 customer databases"]
+
+  [[experiences.bullets]]
+  id = "northwind-3"
+  text = "Added reflection-based contract tests that caught 12 breaking changes to the public SDK before release."
+  tags = ["C#", ".NET", "testing", "SDK"]
+  metrics = ["12 breaking changes"]
+
+[[experiences]]
+id = "campus-lab"
+kind = "work"
+title = "Undergraduate Research Assistant"
+org = "University Systems Lab"
+start = "2025-09"
+end = "2026-04"
+location = "Toronto, ON"
+
+  [[experiences.bullets]]
+  id = "campus-lab-1"
+  text = "Built a Python data pipeline that cleaned and loaded 2 million sensor readings into PostgreSQL for a traffic-flow study."
+  tags = ["Python", "PostgreSQL", "data pipelines"]
+  metrics = ["2 million readings"]
+
+  [[experiences.bullets]]
+  id = "campus-lab-2"
+  text = "Containerized the lab's analysis tools with Docker, cutting new-student setup time from two days to one hour."
+  tags = ["Docker", "developer tooling"]
+  metrics = ["two days to one hour"]
+
+[[experiences]]
+id = "transit-app"
+kind = "project"
+title = "Transit Arrival Predictor"
+org = "Personal project"
+start = "2025-01"
+end = "2025-04"
+
+  [[experiences.bullets]]
+  id = "transit-app-1"
+  text = "Built a React and FastAPI web app that predicts bus arrival times from open GTFS data, with a median error of 90 seconds."
+  tags = ["React", "TypeScript", "FastAPI", "Python"]
+  metrics = ["90 seconds median error"]
+
+  [[experiences.bullets]]
+  id = "transit-app-2"
+  text = "Set up GitLab CI with unit tests and linting so every merge request ran 150 tests in under three minutes."
+  tags = ["GitLab CI", "testing"]
+  metrics = ["150 tests", "under three minutes"]
+
+[[experiences]]
+id = "uni"
+kind = "education"
+title = "BSc Computer Science (Co-op)"
+org = "Example University"
+start = "2023-09"
+end = "2027-04"
+
+  [[experiences.bullets]]
+  id = "uni-1"
+  text = "Relevant courses: Data Structures, Operating Systems, Databases, Distributed Systems."
+  tags = ["data structures", "operating systems", "databases", "distributed systems"]
+  metrics = []
