@@ -1,0 +1,44 @@
+# ---------------------------------------------------------------------------
+# NEVER COMMIT: secrets and personal data. This is a deny-list; the pre-commit hook
+# in .git/hooks (set up by scripts/install_git_hooks.py) is the second line of defence.
+# ---------------------------------------------------------------------------
+.env
+config/profile.toml
+# learned answers: your address, city, graduation date...
+config/answer_bank.csv
+# your own voice notes, with your contact details
+config/writing_guidance.md
+config/*.bak*
+# database, browser profile (login cookies), workbook, company sheet, logs
+data/
+# design notes, decisions and improvement lists: personal working documents
+docs/
+# named resumes and cover notes: your name, phone, email
+resume/
+# local assistant settings
+.claude/
+# separate side project; review before ever adding
+jobs-checker-mac/
+*.pdf
+*.xlsx
+!samples/*.xlsx
+
+# ---------------------------------------------------------------------------
+# Clutter
+# ---------------------------------------------------------------------------
+.DS_Store
+Icon?
+.vscode/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# LaTeX build files
+config/resume_template.aux
+config/resume_template.fdb_latexmk
+config/resume_template.fls
+config/resume_template.out
+config/resume_template.pdf

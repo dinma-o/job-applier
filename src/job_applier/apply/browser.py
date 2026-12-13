@@ -1,0 +1,696 @@
+"""Playwright driver: open the application, fill it, upload the resume, wait for approval.
+
+Flow: open page -> find the frame holding the form (embedded Greenhouse/Ashby
+forms live in iframes) -> extract fields -> map to answers -> fill -> upload the
+resume -> list what is still empty -> screenshot -> ask for approval.
+
+The ONLY click on a submit control happens after ``approve()`` returns "submit",
+which the CLI wires to an explicit typed confirmation. Uses a dedicated browser
+profile, never your real Chrome. CAPTCHAs, logins and account creation stay manual.
+"""
+
+from __future__ import annotations
+
+import json
+import dataclasses
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import combobox
+from .extract_js import extract_script
+from .fields import FillPlan, FormField, FormSnapshot, parse_snapshot
+from .fill_js import fill_script
+
+_REAL_CHROME_MARKERS = ("Google/Chrome", "google-chrome", "chromium")
+MIN_FORM_FIELDS = 3
+_RESUME_LABEL = re.compile(r"resume|\bcv\b|curriculum", re.I)
+_COVER_LABEL = re.compile(r"cover", re.I)
+_CONFIRM_TEXT = re.compile(
+    r"thank you for (applying|your application)|application (has been |was )?(submitted|received)|"
+    r"successfully (submitted|applied)|we('| ha)ve received your application", re.I)
+# Buttons that only move to the next step. Deliberately narrow: a bare "Continue" can be a final
+# submit on some sites, so it is never clicked automatically (you are asked to do it).
+_NEXT_RE = re.compile(r"^\s*(next|next step|save (and|&) continue|continue to [\w ]{2,30})\s*$", re.I)
+_SUBMIT_RE = re.compile(r"submit|send application|finish|complete application|\bapply\b", re.I)
+try:
+    from playwright.sync_api import Error as PlaywrightError
+except ImportError:  # Playwright is optional until a browser run
+    PlaywrightError = Exception  # type: ignore[assignment,misc]
+
+# what a site says while a file is going in / once it is in (see _wait_uploaded)
+_UPLOAD_DONE = re.compile(r"successfully uploaded|upload(ed)? (complete|successful)|uploaded successfully", re.I)
+_UPLOAD_BUSY = re.compile(r"loading|uploading|processing|scanning", re.I)
+MAX_STEPS = 12
+MAX_ASSISTS = 6
+_CAPTCHA_SELECTOR = ('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], '
+                     '.g-recaptcha, .h-captcha, .cf-turnstile')
+
+_EMPTY_JS = r"""
+(function (specs) {
+  var out = [];
+  specs.forEach(function (s) {
+    var nodes;
+    try { nodes = Array.prototype.slice.call(document.querySelectorAll(s.selector)); } catch (e) { nodes = []; }
+    if (!nodes.length) { return; }
+    var first = nodes[0], empty;
+    if (first.tagName === "BUTTON") {
+      empty = !String(first.innerText || "").trim() || /^select one$/i.test(String(first.innerText).trim());
+    } else if (first.closest('[data-automation-id="multiselectInputContainer"]')) {
+      var mc = first.closest('[data-automation-id="multiSelectContainer"]');
+      empty = !mc || /^\s*0 items selected/i.test(mc.innerText || "");
+    } else if (first.getAttribute("role") === "combobox") {
+      var box = first.closest(".select__control");
+      empty = !(box && box.querySelector(".select__single-value"));
+    } else if (first.type === "radio" || first.type === "checkbox") {
+      empty = !nodes.some(function (n) { return n.checked; });
+    } else if (first.type === "file") {
+      empty = !(first.files && first.files.length);
+    } else {
+      empty = !String(first.value || "").trim();
+    }
+    if (empty) { out.push(s.label); }
+  });
+  return out;
+})
+"""
+
+
+@dataclass
+class Summary:
+    url: str
+    filled: int = 0
+    needs_review: list[str] = field(default_factory=list)
+    manual: list[str] = field(default_factory=list)
+    required_empty: list[str] = field(default_factory=list)
+    uploaded: list[str] = field(default_factory=list)
+    captcha: bool = False
+    screenshot: str = ""
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BrowserResult:
+    status: str  # submitted | submit_unconfirmed | failed | held | skipped | no_form | closed | needs_login | needs_human | ready_to_review
+    summary: Summary
+    plan: FillPlan | None = None
+    reason: str = ""  # with needs_human: login | captcha | needs_input | form_errors | no_form | stuck
+
+
+class NeedsHuman(Exception):
+    """Raised in unattended mode where an attended run would block waiting for a person."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def classify_assist(message: str) -> str:
+    """Why we need a person, from the message the step loop would have shown."""
+    m = message.lower()
+    if "bot check" in m or "captcha" in m:
+        return "captcha"
+    if m.startswith("sign in") or "create the account" in m:
+        return "login"
+    if "did not advance" in m:
+        return "form_errors"
+    if "still needs you" in m:
+        return "needs_input"
+    if "can't find the application form" in m:
+        return "no_form"
+    return "stuck"
+
+
+def _sync_playwright():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        raise RuntimeError("Playwright is required: pip install playwright && playwright install chromium") from e
+    return sync_playwright
+
+
+def _best_frame(page, min_fields: int = MIN_FORM_FIELDS) -> tuple[object, FormSnapshot] | None:
+    best: tuple[object, FormSnapshot] | None = None
+    for frame in page.frames:
+        try:
+            snap = parse_snapshot(json.dumps(frame.evaluate(extract_script())))
+        except Exception:  # detached or cross-origin-blocked frame
+            continue
+        if best is None or len(snap.fields) > len(best[1].fields):
+            best = (frame, snap)
+    return best if best and len(best[1].fields) >= min_fields else None
+
+
+def _safe_text(page) -> str:
+    try:
+        return page.inner_text("body", timeout=3000)[:4000]
+    except Exception:
+        return ""
+
+
+def _click_apply_entry(page) -> bool:
+    """Landing pages often hide the form behind an Apply button or link."""
+    for role in ("link", "button"):
+        loc = page.get_by_role(role, name=re.compile(r"^\s*(apply|apply now|apply for this job|apply manually|start (your )?application|(continue|resume) (your )?application)\s*$", re.I))
+        try:
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=5000)
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _settle(page, ms: int = 8000) -> None:
+    try:
+        page.wait_for_load_state("networkidle", timeout=ms)
+    except Exception:
+        pass
+
+
+def _already_attached(page, resume_pdf: str) -> bool:
+    """True when the page already lists this resume file (so uploading again would add a duplicate)."""
+    try:
+        body = page.inner_text("body", timeout=3000)
+    except PlaywrightError:
+        return False
+    return bool(resume_pdf) and Path(resume_pdf).name in body
+
+
+def _upload_landed(page, resume_pdf: str, tries: int = 8) -> bool:
+    """Did the file go in even though the call errored? Workday re-renders its file box and the call can hang."""
+    name = Path(resume_pdf).name
+    for _ in range(tries):
+        try:
+            body = page.inner_text("body", timeout=2000)
+            if _UPLOAD_DONE.search(body) or name in body:
+                return True
+        except PlaywrightError:
+            pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def _upload(frame, snapshot: FormSnapshot, resume_pdf: str, problems: list[str] | None = None) -> list[str]:
+    done: list[str] = []
+    files = [f for f in snapshot.fields if f.kind == "file"]
+    candidates = [f for f in files if not _COVER_LABEL.search(f.label + " " + f.name)]
+    explicit = [f for f in candidates if _RESUME_LABEL.search(f.label + " " + f.name)]
+    chosen = explicit[:1] or candidates[:1]  # no label says "resume": the first non-cover file box is it
+    for k, f in enumerate(files):
+        if not resume_pdf or f not in chosen:
+            continue
+        name = f.label or f.name or f.selector
+        if _already_attached(frame.page, resume_pdf):  # a revisited step, or a retry: never attach a second copy
+            done.append(name)
+            continue
+        # recorded selector first, then "the k-th file input on the page" (a position path can go stale)
+        for loc in (frame.locator(f.selector), frame.locator('input[type="file"]').nth(k)):
+            try:
+                loc.set_input_files(resume_pdf, timeout=8000)
+                done.append(name)
+                break
+            except PlaywrightError as e:
+                last = str(e).splitlines()[0][:120]
+                if _upload_landed(frame.page, resume_pdf):
+                    done.append(name)  # it went in despite the error; attaching again would add a second copy
+                    break
+        else:
+            if problems is not None:
+                problems.append(f"could not attach the resume to {name}: {last}")
+    return done
+
+
+def _wait_uploaded(page, resume_pdf: str, seconds: int = 30) -> bool:
+    """Wait until the site is done taking the file. Workday shows the name at once with 'loading' beside it;
+    clicking Next then leaves a 'file required' error. Sites that never echo the name are not held up:
+    with no busy sign after a few seconds the upload is assumed to be in."""
+    name = Path(resume_pdf).name
+    for tick in range(seconds * 2):
+        try:
+            body = page.inner_text("body", timeout=2000)
+            if _UPLOAD_DONE.search(body):
+                return True
+            i = body.find(name)
+            if i >= 0:
+                if not _UPLOAD_BUSY.search(body[i + len(name): i + len(name) + 40]):
+                    page.wait_for_timeout(800)  # settled; make sure it was not just a flicker
+                    body = page.inner_text("body", timeout=2000)
+                    j = body.find(name)
+                    if j >= 0 and not _UPLOAD_BUSY.search(body[j + len(name): j + len(name) + 40]):
+                        return True
+            elif tick >= 6 and not _UPLOAD_BUSY.search(body):
+                return True  # the page never shows file names and nothing says it is still working
+        except PlaywrightError:  # a page that is navigating can fail one read; try again
+            pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def _required_empty(frame, snapshot: FormSnapshot) -> list[str]:
+    specs = [{"selector": f.selector, "label": f.label or f.name} for f in snapshot.fields if f.required]
+    if not specs:
+        return []
+    try:
+        return list(frame.evaluate(_EMPTY_JS + "(" + json.dumps(specs) + ")"))
+    except Exception:
+        return []
+
+
+def _learn(learn, frame, snapshot: FormSnapshot, plan: FillPlan) -> None:
+    if learn is None:
+        return
+    try:
+        learn(snapshot, plan, combobox.read_values(frame, snapshot))
+    except Exception:  # learning must never get in the way of an application
+        pass
+
+
+_SUBMIT_LABEL = re.compile(r"^\s*(submit( (my )?application)?|send application|complete application|finish|apply now)\s*$", re.I)
+_SUBMIT_REJECT = re.compile(r"\b(with|using|via|linkedin|indeed|google|facebook|seek|resume|autofill)\b", re.I)
+
+
+def _control_label(loc) -> str:
+    try:
+        label = (loc.inner_text(timeout=1000) or "").strip()
+        if not label:
+            label = loc.get_attribute("value", timeout=1000) or loc.get_attribute("aria-label", timeout=1000) or ""
+        return label.strip()
+    except Exception:
+        return ""
+
+
+def _in_filled_form(loc) -> bool:
+    try:
+        return bool(loc.evaluate(
+            "el => { const f = el.closest('form'); return !!f && f.querySelectorAll("
+            "'input:not([type=hidden]):not([type=submit]):not([type=button]), select, textarea').length > 0; }"))
+    except Exception:
+        return False
+
+
+def _pick_submit(candidates: list):
+    if len(candidates) == 1:
+        return candidates[0]
+    in_form = [c for c in candidates if _in_filled_form(c)]
+    return in_form[0] if len(in_form) == 1 else None  # ambiguous: the caller holds and you finish by hand
+
+
+def _find_submit(frame):
+    """Only a control that clearly means final submission; ambiguity or login-style buttons give None."""
+    typed = []
+    for sel in ('button[type="submit"]', 'input[type="submit"]'):
+        loc = frame.locator(sel)
+        for i in range(loc.count()):
+            item = loc.nth(i)
+            if item.is_visible() and not _SUBMIT_REJECT.search(_control_label(item)):
+                typed.append(item)
+    if typed:
+        return _pick_submit(typed)
+    named = []
+    loc = frame.get_by_role("button")
+    for i in range(loc.count()):
+        item = loc.nth(i)
+        label = _control_label(item)
+        if item.is_visible() and _SUBMIT_LABEL.match(label) and not _SUBMIT_REJECT.search(label):
+            named.append(item)
+    return _pick_submit(named) if named else None
+
+
+def _login_wall(page) -> bool:
+    """A visible password box means a sign-in / create-account page; that stays manual."""
+    for frame in page.frames:
+        try:
+            if frame.locator('input[type="password"]:visible').count():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _find_next(page):
+    """A visible, enabled button that only advances a multi-step form. Never a submit button."""
+    for frame in page.frames:
+        try:
+            cands = frame.locator('button, input[type="button"], input[type="submit"], [role="button"]')
+            for i in range(min(cands.count(), 80)):
+                c = cands.nth(i)
+                if not c.is_visible() or not c.is_enabled():
+                    continue
+                text = (c.inner_text() or c.get_attribute("value") or c.get_attribute("aria-label") or "").strip()
+                if text and _NEXT_RE.match(text) and not _SUBMIT_RE.search(text):
+                    return c
+        except PlaywrightError:
+            continue
+    return None
+
+
+def _click_next(page) -> bool:
+    """Find the Next button afresh and click it. The page shifts while you edit it, so a button found
+    earlier can be gone by now: look again, and report failure instead of raising."""
+    try:
+        page.keyboard.press("Escape")  # an open dropdown menu can swallow the click
+    except PlaywrightError:
+        pass
+    for _ in range(3):
+        btn = _find_next(page)
+        if btn is None:
+            return False
+        try:
+            btn.click(timeout=5000)
+            return True
+        except PlaywrightError:
+            page.wait_for_timeout(500)
+    return False
+
+
+def _describe(page) -> str:
+    """A one-line description of what the page shows, for the messages that ask you to step in."""
+    try:
+        buttons = []
+        for frame in page.frames:
+            for b in frame.locator("button:visible, [role=button]:visible").all()[:30]:
+                t = (b.inner_text(timeout=500) or "").strip().replace("\n", " ")
+                if t and t not in buttons:
+                    buttons.append(t[:25])
+        return f"{page.title()[:40]!r}, {page.url[-50:]}, buttons: {', '.join(buttons[:8])}"
+    except PlaywrightError:
+        return "unreadable"
+
+
+def _locate_form(page):
+    """The form on the current page, if any (same rules the main loop uses)."""
+    if _login_wall(page):
+        return None
+    found = _best_frame(page)
+    if found is None and _find_next(page) is not None:
+        found = _best_frame(page, min_fields=1)
+    return found
+
+
+def _await_form(page, seconds: int = 15):
+    """Single-page apps render a moment after the URL changes. Look for a few seconds before giving up."""
+    for _ in range(seconds * 2):
+        try:
+            found = _locate_form(page)
+        except PlaywrightError:
+            found = None
+        if found is not None:
+            return found
+        page.wait_for_timeout(500)
+    return None
+
+
+def _wait_step_change(page, sig: tuple, seconds: int = 12) -> None:
+    """After Next, wait for a different page or the site's error list. Judging too early looks like 'did not advance'."""
+    for _ in range(seconds * 2):
+        page.wait_for_timeout(500)
+        if _page_errors(page):
+            return
+        try:
+            now = _best_frame(page, min_fields=1)
+        except PlaywrightError:
+            continue
+        if now is None or _signature(now[1]) != sig:
+            return
+
+
+def _page_errors(page) -> list[str]:
+    """The site's own validation messages ("Error - Upload a file ... is required"), for the pause prompts."""
+    try:
+        body = page.inner_text("body", timeout=3000)
+    except PlaywrightError:
+        return []
+    out: list[str] = []
+    for line in body.splitlines():
+        line = line.strip()
+        if re.match(r"^Error\s*[-:\u2013]", line) and line not in out:
+            out.append(line[:140])
+    return out[:6]
+
+
+def _frame_with_submit(page):
+    for frame in page.frames:
+        try:
+            if _find_submit(frame) is not None:
+                return frame
+        except Exception:
+            continue
+    return None
+
+
+def _signature(snapshot: FormSnapshot) -> tuple:
+    return tuple((f.kind, f.label) for f in snapshot.fields)
+
+
+_EMPTYISH = re.compile(r"^(|select( one)?\.*|choose.*|please select.*|[mdy]{2,4}([/\-.][mdy]{2,4})*|0 items? selected)$", re.I)
+
+
+def _without_filled(frame, snapshot: FormSnapshot, plan: FillPlan, acc: Summary) -> FillPlan:
+    """A copy of ``plan`` minus the fields that already hold a value (a saved draft, or something you typed).
+
+    Re-filling them is slow and would overwrite your own edits. The full ``plan`` is kept for learning."""
+    try:
+        current = combobox.read_values(frame, snapshot)
+    except Exception:
+        return plan
+    keep, skipped = [], 0
+    for f in plan.fills:
+        have = " ".join((current.get(f.selector) or "").split())
+        if have and not _EMPTYISH.match(have) and f.kind != "file":
+            skipped += 1
+        else:
+            keep.append(f)
+    if skipped:
+        acc.notes.append(f"kept {skipped} value(s) already on this page")
+    return dataclasses.replace(plan, fills=keep)
+
+
+def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary) -> FillPlan:
+    """Fill one page of the form and fold what happened into ``acc``."""
+    combobox.populate_options(frame, snapshot)  # custom dropdowns: read their real options
+    plan = make_plan(snapshot)
+    todo = _without_filled(frame, snapshot, plan, acc)  # resumed drafts: leave what is already there alone
+    frame.evaluate(fill_script(todo, alert=False))
+    _settle(page, 2000)
+    _, combo_failed = combobox.fill_comboboxes(frame, todo)
+    if combo_failed:
+        acc.notes.append("dropdowns left for you: " + "; ".join(combo_failed))
+    upload_problems: list[str] = []
+    uploaded = _upload(frame, snapshot, resume_pdf, upload_problems)
+    acc.notes += upload_problems
+    _wait_ok = True
+    if uploaded and not _wait_uploaded(page, resume_pdf):
+        _wait_ok = False
+        acc.notes.append("the resume upload did not finish; check it before continuing")
+    acc.uploaded += uploaded
+    acc.filled += len(todo.fills)
+    acc.needs_review += [f.label for f in plan.fills if f.needs_review]
+    acc.manual += [f"{m.label}: {m.note}" for m in plan.manual if not (m.kind == "file" and m.label in uploaded)]
+    acc.required_empty = _required_empty(frame, snapshot)  # the current page only
+    if upload_problems or (uploaded and not _wait_ok):
+        acc.required_empty.append("the resume upload (attach it yourself)")
+    acc.captcha = acc.captcha or page.locator(_CAPTCHA_SELECTOR).count() > 0
+    return plan
+
+
+def run_application(
+    url: str,
+    profile_dir: Path,
+    make_plan: Callable[[FormSnapshot], FillPlan],
+    *,
+    resume_pdf: str,
+    screenshot_path: Path,
+    approve: Callable[[Summary], str],
+    hold: Callable[[], None],
+    headless: bool = False,
+    learn: Callable[[FormSnapshot, FillPlan, dict[str, str]], None] | None = None,
+    assist: Callable[[str], None] | None = None,
+    unattended: bool = False,
+) -> BrowserResult:
+    """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
+
+    ``approve`` returns "submit", "hold" (you finish by hand) or "skip". ``assist(message)`` blocks while
+    you do something only a person can (sign in, a verification code, a CAPTCHA, a required field);
+    without it ``hold`` is used. Intermediate pages are advanced with Next-type buttons only; the one
+    click on a submit control happens after ``approve`` returns "submit".
+
+    ``unattended=True`` never waits for a person: where an attended run would call ``assist`` it stops with
+    status ``needs_human`` (and a ``reason``), and on reaching the review page it stops with
+    ``ready_to_review`` without asking or submitting. Nothing is ever submitted in this mode.
+    """
+    if any(m in str(profile_dir.resolve()) for m in _REAL_CHROME_MARKERS):
+        raise ValueError("refusing to use a real browser profile; use data/browser-profile")
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    acc = Summary(url=url)
+    ask = assist or (lambda message: hold())
+    if unattended:
+        def ask(message: str) -> None:  # noqa: F811 - replaces the blocking prompt
+            raise NeedsHuman(classify_assist(message), message)
+    with _sync_playwright()() as pw:
+        ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
+        try:
+            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended)
+        except NeedsHuman as nh:
+            acc.notes.append(str(nh))
+            return BrowserResult("needs_human", acc, None, nh.reason)
+        finally:
+            ctx.close()
+
+
+def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended) -> BrowserResult:
+    blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
+    nav_error = None
+    for _attempt in range(2):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            nav_error = None
+            break
+        except Exception as exc:  # unreachable site, DNS failure, timeout: report, never raise
+            nav_error = exc
+    if nav_error is not None:
+        acc.notes.append(f"could not open the page: {type(nav_error).__name__}: {str(nav_error).splitlines()[0][:150] if str(nav_error) else ''}")
+        return BrowserResult("failed", acc, None, "site_error")
+    _settle(page)
+    last: tuple[object, FormSnapshot, FillPlan] | None = None
+    prev_sig: tuple | None = None
+    assists = 0
+    entry_clicks = 0
+    for _step in range(MAX_STEPS * 2):
+        if _login_wall(page):
+            if blocked or assists >= MAX_ASSISTS:
+                acc.notes.append("sign-in required")
+                return BrowserResult("needs_login", acc)
+            assists += 1
+            ask("Sign in or create the account in the browser window (and enter any verification code).")
+            _settle(page)
+            continue
+        found = _locate_form(page)
+        if found is None and entry_clicks < 3 and _click_apply_entry(page):
+            entry_clicks += 1
+            _settle(page)
+            continue  # re-check from the top: Apply often lands on a sign-in or create-account page
+        if found is None and not _login_wall(page):
+            found = _await_form(page)  # a single-page app is still drawing the next step
+        if found is None:
+            if last is None and re.search(
+                    r"error=true|no longer (open|available)|position (has been|is) (filled|closed)",
+                    page.url + " " + _safe_text(page), re.I):
+                acc.notes.append("job closed: the posting is no longer open")
+                return BrowserResult("closed", acc)
+            if _click_next(page):  # an intro/info page with no fields
+                _settle(page)
+                continue
+            sub = _frame_with_submit(page)
+            for _ in range(10 if last is not None else 0):
+                if sub is not None:
+                    break
+                page.wait_for_timeout(500)
+                sub = _frame_with_submit(page)
+            if sub is not None and last is not None:  # a review page: nothing left to fill
+                return _finish(page, sub, last[1], last[2], acc, approve, hold, learn, screenshot_path, unattended)
+            if blocked or assists >= MAX_ASSISTS:
+                acc.notes.append("no application form found (login, account creation or unsupported page)")
+                return BrowserResult("no_form", acc)
+            assists += 1
+            if re.search(r"just a moment|security check|verify (that )?you are (a )?human|checking your browser",
+                         page.title() + " " + _safe_text(page), re.I):
+                ask("The site is showing a bot check. Complete it in the browser window.")
+            else:
+                ask("I can't find the application form. Open it in the browser window. "
+                    f"(page: {_describe(page)})")
+            _settle(page)
+            continue
+
+        frame, snapshot = found
+        sig = _signature(snapshot)
+        if sig == prev_sig:  # Next did not move us on: validation errors, usually
+            if blocked or assists >= MAX_ASSISTS:
+                acc.notes.append("could not get past a step (check the highlighted errors)")
+                return BrowserResult("held", acc, last[2] if last else None)
+            assists += 1
+            errs = _page_errors(page)
+            ask("The form did not advance. Fix the highlighted errors in the browser window"
+                + (": " + " | ".join(errs) if errs else "."))
+            _settle(page)
+            _click_next(page)
+            _settle(page)
+            continue
+        notes_before = len(acc.notes)
+        plan = _fill_step(page, frame, snapshot, make_plan, resume_pdf, acc)
+        last = (frame, snapshot, plan)
+        nxt = _find_next(page)
+        if nxt is None:
+            return _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended)
+        if (acc.required_empty or acc.captcha) and not blocked and assists < MAX_ASSISTS:
+            assists += 1
+            todo = ", ".join(acc.required_empty) or "the CAPTCHA"
+            fresh = acc.notes[notes_before:]  # this step's notes only
+            why = " Details: " + " | ".join(fresh[-2:]) if fresh else ""
+            ask(f"This step still needs you: {todo}. Complete it in the browser window.{why}")
+            now = _locate_form(page)
+            if now is None or _signature(now[1]) != sig:
+                _learn(learn, frame, snapshot, plan)
+                prev_sig = None
+                continue  # you clicked Next yourself: carry on from the new page
+        _learn(learn, frame, snapshot, plan)  # this page's values are gone once we move on
+        prev_sig = sig
+        if _click_next(page):
+            _wait_step_change(page, sig)
+        else:
+            if blocked or assists >= MAX_ASSISTS:
+                acc.notes.append("could not click Next; finish by hand")
+                return BrowserResult("held", acc, plan)
+            assists += 1
+            ask("I could not click the Next button. Click it yourself in the browser window.")
+            prev_sig = None
+        _settle(page, 10000)
+    acc.notes.append(f"gave up after {MAX_STEPS} steps; finish by hand")
+    return BrowserResult("held", acc, last[2] if last else None)
+
+
+_CONFIRM_SEGMENT = re.compile(
+    r"^(confirmation|confirmed|thank-?you|thanks|application-(submitted|received|complete)|submitted|success)$", re.I)
+
+
+def _looks_submitted(url: str, body: str) -> bool:
+    """Confirmation text on the page, or a whole URL path segment that means confirmation."""
+    if _CONFIRM_TEXT.search(body or ""):
+        return True
+    from urllib.parse import urlsplit
+    segments = [seg for seg in urlsplit(url or "").path.split("/") if seg]
+    return any(_CONFIRM_SEGMENT.match(seg) for seg in segments)
+
+
+def _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended=False) -> BrowserResult:
+    """The last page: screenshot, ask for approval, and only then click submit."""
+    screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(screenshot_path), full_page=True)
+    acc.screenshot = str(screenshot_path)
+    if unattended:  # filled and reviewable; the decision (and any submit) belongs to the attended pass
+        return BrowserResult("ready_to_review", acc, plan)
+    decision = approve(acc)
+    if decision == "skip":
+        return BrowserResult("skipped", acc, plan)
+    if decision != "submit":
+        hold()
+        _learn(learn, frame, snapshot, plan)  # you may have filled things in while holding
+        return BrowserResult("held", acc, plan)
+    _learn(learn, frame, snapshot, plan)  # your final answers, read just before submitting
+    button = _find_submit(frame)
+    if button is None:
+        acc.notes.append("could not find a submit button; finish by hand")
+        hold()
+        return BrowserResult("held", acc, plan)
+    button.click(timeout=10000)
+    _settle(page, 12000)
+    try:
+        body = page.inner_text("body", timeout=5000)
+    except Exception:
+        body = ""
+    confirmed = _looks_submitted(page.url, body)
+    return BrowserResult("submitted" if confirmed else "submit_unconfirmed", acc, plan)

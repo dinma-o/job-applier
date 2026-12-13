@@ -1,0 +1,19 @@
+[project]
+name = "job-applier"
+version = "0.1.0"
+description = "Personal job search pipeline: company research, job discovery, scoring, tailored packets, human-reviewed applications."
+requires-python = ">=3.11"
+# Runtime uses ONLY the Python standard library. Nothing to install.
+dependencies = []
+
+[project.optional-dependencies]
+# Install only if you want these features (not required for anything else):
+claude = ["anthropic"]          # [llm] provider = "anthropic"
+browser = ["playwright"]        # apply/browser.py and the careers-site fetcher (then: playwright install chromium)
+google-sheets = ["gspread", "google-auth"]   # sheets/gsheets.py
+
+[project.scripts]
+job-applier = "job_applier.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

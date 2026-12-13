@@ -1,0 +1,23 @@
+Company,Careers URL,Priority,Industry,Why Interested,Notes
+Stripe,https://boards.greenhouse.io/stripe,A,Fintech,Payments infrastructure and API design,Greenhouse board redirects to stripe.com/careers
+Airbnb,https://job-boards.greenhouse.io/airbnb,B,Travel,Large-scale marketplace engineering,Link embedded on name cell
+Databricks,https://job-boards.greenhouse.io/databricks,A,Data / AI,Data platform and ML tooling,
+Figma,https://job-boards.greenhouse.io/figma,B,Design software,Browser-based graphics performance,
+Cloudflare,https://job-boards.greenhouse.io/cloudflare,B,Infrastructure,Networking and edge compute,
+GitLab,https://job-boards.greenhouse.io/gitlab,C,Developer tools,All-remote company,
+Palantir,https://jobs.lever.co/palantir,B,Data analytics,,
+Spotify,https://jobs.lever.co/spotify,B,Media,Recommendation systems,Link embedded on name cell
+Zoox,https://jobs.lever.co/zoox,C,Autonomous vehicles,,
+Outreach,https://jobs.lever.co/outreach,C,Sales software,,
+Ramp,https://jobs.ashbyhq.com/ramp,A,Fintech,Fast-moving product engineering,
+Linear,https://jobs.ashbyhq.com/linear,B,Developer tools,Product craft,Link embedded on name cell
+OpenAI,https://jobs.ashbyhq.com/openai,B,AI,,
+Supabase,https://jobs.ashbyhq.com/supabase,C,Developer tools,Open source Postgres platform,
+NVIDIA,https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite,B,Semiconductors,GPU computing,
+Salesforce,https://salesforce.wd12.myworkdayjobs.com/External_Career_Site,C,Enterprise software,,Link embedded on name cell
+Adobe,https://adobe.wd5.myworkdayjobs.com/external_experienced,C,Software,,
+IBM,https://www.ibm.com/careers,C,Technology,,Company-hosted page
+Shopify,https://www.shopify.com/careers,B,E-commerce,Remote-first commerce platform,Company-hosted page
+Notion,https://job-boards.greenhouse.io/notion,B,Productivity,,"BROKEN ON PURPOSE: dead Greenhouse board, company is on Ashby (slug probe should recover it)"
+No Such Company ZZQQ,https://careers.no-such-company-zzqq.invalid/,C,Test,,BROKEN ON PURPOSE: host does not resolve (expect stale)
+Cohere,,B,AI,,"BROKEN ON PURPOSE: empty URL, name matches an Ashby slug"

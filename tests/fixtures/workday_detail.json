@@ -1,0 +1,49 @@
+{
+ "jobPostingInfo": {
+  "id": "376a5ba42fa0105253778283e7650000",
+  "title": "Software Engineering Intern",
+  "jobDescription": "<p><span style=\"color:#000000\">NVIDIA&#39;s technology is at the heart of AI revolution, touching people across the planet by powering everything from self-driving cars, robotics, and voice-powered intelligent assistants! Join a diverse applied research team that is building a next generation of AI systems! We work on new reasoning  models for code, science and math . Our team crafted the math reasoning model which won IMO and IOI competition. .",
+  "location": "Armenia, Yerevan",
+  "additionalLocations": [
+   "Armenia, Remote"
+  ],
+  "postedOn": "Posted 7 Days Ago",
+  "startDate": "2026-11-23",
+  "timeType": "Full time",
+  "jobReqId": "JR2030226",
+  "jobPostingId": "Software-Engineering-Intern_JR2030226",
+  "jobPostingSiteId": "NVIDIAExternalCareerSite",
+  "country": {
+   "descriptor": "Armenia",
+   "id": "db69b632446c11de98360015c5e6daf6"
+  },
+  "canApply": true,
+  "posted": true,
+  "includeResumeParsing": true,
+  "jobRequisitionLocation": {
+   "descriptor": "Armenia, Yerevan",
+   "country": {
+    "descriptor": "Armenia",
+    "id": "db69b632446c11de98360015c5e6daf6",
+    "alpha2Code": "AM"
+   }
+  },
+  "externalUrl": "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite/job/Armenia-Yerevan/Software-Engineering-Intern_JR2030226",
+  "questionnaireId": "2f2764b3a82910064296831695150000"
+ },
+ "hiringOrganization": {
+  "name": "AM01 NVIDIA Armenia LLC",
+  "url": ""
+ },
+ "similarJobs": [
+  {
+   "title": "Applied Research Intern - 2027",
+   "externalPath": "/job/Armenia-Yerevan/Applied-Research-Intern---2027_JR2030233",
+   "timeType": "Full time",
+   "locationsText": "Armenia, Yerevan",
+   "postedOn": "Posted 6 Days Ago",
+   "startDate": "2026-11-24"
+  }
+ ],
+ "userAuthenticated": false
+}

@@ -1,0 +1,210 @@
+{
+ "jobs": [
+  {
+   "absolute_url": "https://stripe.com/jobs/search?gh_jid=8172510",
+   "education": "education_required",
+   "internal_job_id": 3537063,
+   "location": {
+    "name": "Seattle, San Francisco, New York City"
+   },
+   "metadata": null,
+   "id": 8172510,
+   "updated_at": "2026-11-19T12:12:24-05:00",
+   "requisition_id": "See Opening ID",
+   "title": "Abuse Investigator",
+   "company_name": "Stripe",
+   "first_published": "2026-09-09T10:50:29-04:00",
+   "language": "en",
+   "application_deadline": null,
+   "content": "&lt;h2&gt;&lt;strong&gt;Who we are &lt;/strong&gt;&lt;/h2&gt;\n&lt;h3&gt;&lt;strong&gt;About Stripe&lt;/strong&gt;&lt;/h3&gt;\n&lt;p&gt;&lt;span style=&quot;font-weight: 400;&quot;&gt;",
+   "departments": [
+    {
+     "id": 81946,
+     "name": "8611 Security Analytics",
+     "child_ids": [],
+     "parent_id": 78876
+    }
+   ],
+   "offices": [
+    {
+     "id": 65234,
+     "name": "US",
+     "location": null,
+     "child_ids": [
+      89623,
+      249942
+     ],
+     "parent_id": 673
+    }
+   ],
+   "ai_disclaimer": null,
+   "include_ai_disclaimer": false,
+   "ai_opt_out_request_url": "http://app.greenhouse.io/ai_opt_out_request/job_post/8172510/ai_opt_out",
+   "data_compliance": [
+    {
+     "type": "gdpr",
+     "requires_consent": false,
+     "requires_processing_consent": false,
+     "requires_retention": false,
+     "retention_period": null,
+     "demographic_data_consent_applies": false
+    }
+   ]
+  },
+  {
+   "absolute_url": "https://stripe.com/jobs/search?gh_jid=8138044",
+   "education": "education_required",
+   "internal_job_id": 3522152,
+   "location": {
+    "name": "San Francisco, CA"
+   },
+   "metadata": null,
+   "id": 8138044,
+   "updated_at": "2026-11-19T12:12:23-05:00",
+   "requisition_id": "See Opening ID",
+   "title": "Account Executive, AI Sales",
+   "company_name": "Stripe",
+   "first_published": "2026-09-18T13:27:51-04:00",
+   "language": "en",
+   "application_deadline": null,
+   "content": "&lt;div class=&quot;JobPostPage-content ⚙ ⚙1opjj73&quot;&gt;\n&lt;h3 id=&quot;about-stripe&quot;&gt;About Stripe&lt;/h3&gt;\n&lt;p&gt;",
+   "departments": [
+    {
+     "id": 380786,
+     "name": "1654 Account Executives (AI)",
+     "child_ids": [],
+     "parent_id": 297997
+    }
+   ],
+   "offices": [
+    {
+     "id": 65234,
+     "name": "US",
+     "location": null,
+     "child_ids": [
+      89623,
+      249942
+     ],
+     "parent_id": 673
+    }
+   ],
+   "ai_disclaimer": null,
+   "include_ai_disclaimer": false,
+   "ai_opt_out_request_url": "http://app.greenhouse.io/ai_opt_out_request/job_post/8138044/ai_opt_out",
+   "data_compliance": [
+    {
+     "type": "gdpr",
+     "requires_consent": false,
+     "requires_processing_consent": false,
+     "requires_retention": false,
+     "retention_period": null,
+     "demographic_data_consent_applies": false
+    }
+   ]
+  },
+  {
+   "absolute_url": "https://stripe.com/jobs/search?gh_jid=8332467",
+   "education": "education_required",
+   "internal_job_id": 3601697,
+   "location": {
+    "name": "San Francisco, CA"
+   },
+   "metadata": null,
+   "id": 8332467,
+   "updated_at": "2026-11-19T12:12:30-05:00",
+   "requisition_id": "See Opening ID",
+   "title": "Account Executive, AI Sales",
+   "company_name": "Stripe",
+   "first_published": "2026-11-06T10:32:55-05:00",
+   "language": "en",
+   "application_deadline": null,
+   "content": "&lt;h2&gt;Who we are&lt;/h2&gt;\n&lt;h3&gt;About Stripe&lt;/h3&gt;\n&lt;p&gt;",
+   "departments": [
+    {
+     "id": 380786,
+     "name": "1654 Account Executives (AI)",
+     "child_ids": [],
+     "parent_id": 297997
+    }
+   ],
+   "offices": [
+    {
+     "id": 65234,
+     "name": "US",
+     "location": null,
+     "child_ids": [
+      89623,
+      249942
+     ],
+     "parent_id": 673
+    }
+   ],
+   "ai_disclaimer": null,
+   "include_ai_disclaimer": false,
+   "ai_opt_out_request_url": "http://app.greenhouse.io/ai_opt_out_request/job_post/8332467/ai_opt_out",
+   "data_compliance": [
+    {
+     "type": "gdpr",
+     "requires_consent": false,
+     "requires_processing_consent": false,
+     "requires_retention": false,
+     "retention_period": null,
+     "demographic_data_consent_applies": false
+    }
+   ]
+  },
+  {
+   "absolute_url": "https://stripe.com/jobs/search?gh_jid=7930343",
+   "internal_job_id": 3445959,
+   "location": {
+    "name": "US-SF, US-Seattle, US-West-Remote"
+   },
+   "metadata": null,
+   "id": 7930343,
+   "updated_at": "2026-11-23T18:38:04-05:00",
+   "requisition_id": "See Opening ID",
+   "title": "Account Executive, Enterprise - Hunter",
+   "company_name": "Stripe",
+   "first_published": "2026-11-23T18:38:04-05:00",
+   "language": "en",
+   "application_deadline": null,
+   "content": "&lt;h2&gt;&lt;strong&gt;Who we are&lt;/strong&gt;&lt;/h2&gt;\n&lt;h3&gt;&lt;strong&gt;About Stripe&lt;/strong&gt;&lt;/h3&gt;\n&lt;p&gt;",
+   "departments": [
+    {
+     "id": 81430,
+     "name": "1175 Enterprise - Account Executives (NA)",
+     "child_ids": [],
+     "parent_id": 81961
+    }
+   ],
+   "offices": [
+    {
+     "id": 65234,
+     "name": "US",
+     "location": null,
+     "child_ids": [
+      89623,
+      249942
+     ],
+     "parent_id": 673
+    }
+   ],
+   "ai_disclaimer": null,
+   "include_ai_disclaimer": false,
+   "ai_opt_out_request_url": "http://app.greenhouse.io/ai_opt_out_request/job_post/7930343/ai_opt_out",
+   "data_compliance": [
+    {
+     "type": "gdpr",
+     "requires_consent": false,
+     "requires_processing_consent": false,
+     "requires_retention": false,
+     "retention_period": null,
+     "demographic_data_consent_applies": false
+    }
+   ]
+  }
+ ],
+ "meta": {
+  "total": 4
+ }
+}

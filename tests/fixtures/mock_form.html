@@ -1,0 +1,13 @@
+<!doctype html><html><head><title>Apply - Acme</title></head><body>
+<form id="f" onsubmit="event.preventDefault(); document.body.innerHTML='<h1>Thank you for applying</h1>';">
+  <label for="first_name">First Name *</label><input id="first_name" name="first_name" required>
+  <label for="last_name">Last Name *</label><input id="last_name" name="last_name" required>
+  <label for="email">Email *</label><input id="email" name="email" type="email" required>
+  <label for="phone">Phone</label><input id="phone" name="phone" type="tel">
+  <label for="resume">Resume/CV *</label><input id="resume" name="resume" type="file" required>
+  <fieldset><legend>Are you legally authorized to work in Canada? *</legend>
+    <label><input type="radio" name="auth" value="yes" required> Yes</label>
+    <label><input type="radio" name="auth" value="no"> No</label></fieldset>
+  <label for="fav">Favourite obscure framework? *</label><input id="fav" name="fav" required>
+  <button type="submit">Submit Application</button>
+</form></body></html>

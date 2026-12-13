@@ -1,0 +1,98 @@
+% =============================================================================
+% job-applier resume template (one page, plain single column).
+%
+% HOW IT WORKS
+%   The program fills the line "%%JA_BODY%%" below with calls to the JA... macros
+%   defined here. Every piece of text it inserts is escaped first and appears only
+%   as a macro ARGUMENT. To change the look, edit what the macros do. To use your
+%   own resume design, keep your preamble and define the macros below in terms of
+%   your own commands. Do not remove the %%JA_BODY%% line.
+%
+%   Macros the program calls (all must be defined; `./run latex-check` verifies):
+%     \JAname{name}                       the heading
+%     \JAcontact{line}                    email, phone, links (uses \JAsep, \JAlink)
+%     \JAsep                              separator between contact items
+%     \JAlink{url}{label}                 a link (plain label if hyperref is absent)
+%     \JAsection{title}                   a section heading
+%     \JAsummary{text}                    the summary paragraph
+%     \JAskill{category}{items}           one skills line
+%     \JArole{title}{organisation}{dates} one job / project / school header
+%     \begin{JAbullets} ... \end{JAbullets}   list wrapper
+%     \JAbullet{text}                     one bullet inside JAbullets
+%
+%   Optional macros. Define ALL of these and you get the richer layout (location line, icons, the tech
+%   stack beside each title, a separate Projects section, "Expected May 2027" for education); leave any
+%   out and the simpler layout above is used.
+%     \JAlocation{text}                   the line under the name
+%     \JAicon{phone|email|linkedin|github|link}   a small icon (empty when the font is not installed)
+%     \JAjob{title}{tech}{dates}{org}{place}      a job: two lines
+%     \JAproject{title}{tech}             a project heading
+%     \JAschool{school}{degree}{dates}    an education line
+%
+%   Packages: only fontenc/inputenc/lmodern/geometry (and hyperref if present).
+%   If a compile says "File `xyz.sty' not found", install that package
+%   (TeX Live: sudo tlmgr install xyz). Tectonic fetches packages itself.
+% =============================================================================
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}   % ignored with a harmless warning on xelatex/lualatex
+\usepackage[left=0.5in,right=0.5in,top=0.4in,bottom=0.4in]{geometry}
+\usepackage[usenames,dvipsnames]{xcolor}
+\IfFileExists{hyperref.sty}{\usepackage[hidelinks]{hyperref}}{}
+% Icons beside the contact details. Without fontawesome5 the icons are simply left out.
+\IfFileExists{fontawesome5.sty}{\usepackage{fontawesome5}}{}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0pt}
+\raggedbottom
+\raggedright
+\urlstyle{same}
+
+% --- macros the program calls ------------------------------------------------
+\newcommand{\JAname}[1]{{\centering{\Huge\scshape #1}\par}\vspace{1pt}}
+\newcommand{\JAlocation}[1]{{\centering #1\par}\vspace{1pt}}
+\newcommand{\JAcontact}[1]{{\centering\small #1\par}\vspace{1pt}}
+\newcommand{\JAsep}{\ \textbar\ }
+\newcommand{\JAlink}[2]{\ifdefined\href\href{#1}{\underline{#2}}\else #2\fi}
+\newcommand{\JAsection}[1]{\vspace{5pt}{\raggedright\large\scshape #1}\par\nobreak\vspace{0pt}\hrule\vspace{3pt}\nobreak}
+\newcommand{\JAsummary}[1]{{\leftskip=0.15in\small #1\par}}
+\newcommand{\JAskill}[2]{{\leftskip=0.15in\small\textbf{#1}: #2\par}}
+\newcommand{\JArole}[3]{\vspace{4pt}\noindent\textbf{#1}, #2\hfill #3\par}
+
+% bullets: small text, tight, indented like the rest of the section
+\newenvironment{JAbullets}
+  {\begin{list}{$\bullet$}{\setlength{\leftmargin}{0.3in}\setlength{\labelwidth}{0.15in}\setlength{\labelsep}{0.08in}%
+     \setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}\setlength{\topsep}{1pt}\setlength{\partopsep}{0pt}\small}}
+  {\end{list}\vspace{3pt}}
+\newcommand{\JAbullet}[1]{\item #1}
+
+% --- optional macros: the richer layout --------------------------------------
+\newcommand{\JAicon}[1]{\csname JAicon#1\endcsname}
+\ifdefined\faPhone
+  \newcommand{\JAiconphone}{\raisebox{-0.1\height}{\faPhone}\ }
+  \newcommand{\JAiconemail}{\raisebox{-0.2\height}{\faEnvelope}\ }
+  \newcommand{\JAiconlinkedin}{\raisebox{-0.2\height}{\faLinkedin}\ }
+  \newcommand{\JAicongithub}{\raisebox{-0.2\height}{\faGithub}\ }
+  \newcommand{\JAiconlink}{\raisebox{-0.2\height}{\faLink}\ }
+\else
+  \newcommand{\JAiconphone}{}\newcommand{\JAiconemail}{}\newcommand{\JAiconlinkedin}{}
+  \newcommand{\JAicongithub}{}\newcommand{\JAiconlink}{}
+\fi
+
+% two lines: bold title | italic tech ... dates, then italic organisation ... place
+\newcommand{\JAjob}[5]{\vspace{2pt}\hspace*{0.15in}%
+  \begin{tabular*}{\dimexpr\textwidth-0.15in\relax}[t]{@{}l@{\extracolsep{\fill}}r@{}}
+    \textbf{#1}\if\relax\detokenize{#2}\relax\else\ $|$ \textmd{\emph{#2}}\fi & #3 \\
+    \emph{\small #4} & \emph{\small #5} \\
+  \end{tabular*}\vspace{-1pt}\par}
+\newcommand{\JAproject}[2]{\vspace{2pt}\hspace*{0.15in}\small #1\if\relax\detokenize{#2}\relax\else\ $|$ \emph{#2}\fi\par\vspace{-1pt}}
+\newcommand{\JAschool}[3]{\hspace*{0.15in}%
+  \begin{tabular*}{\dimexpr\textwidth-0.15in\relax}[t]{@{}l@{\extracolsep{\fill}}r@{}}
+    \textbf{#1}, #2 & #3 \\
+  \end{tabular*}\par}
+
+\begin{document}
+%%JA_BODY%%
+\end{document}

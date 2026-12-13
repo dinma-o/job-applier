@@ -1,0 +1,441 @@
+"""Fetch every active company, store the jobs, and run the rule filter.
+
+Safety properties (see ``fetchers.base``):
+
+* A failed fetch never closes jobs: ``mark_missing`` runs only after success.
+* A board that suddenly returns zero jobs (while it had some) is treated as a
+  probable broken fetcher: nothing is closed and a warning is raised.
+* One company failing never stops the run.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+from ..config import IngestSettings
+from ..db import SUSPECT_ZERO, Database
+from ..fetchers.base import Fetcher
+from ..fetchers.browser import BrowserFallbackFetcher, start_shared_renderer, stop_shared_renderer
+from ..fetchers.registry import get_fetcher
+from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, Stage
+from ..net import HttpClient
+from .filter import check_description, check_listing, location_ok
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class IngestReport:
+    companies_ok: int = 0
+    companies_failed: list[tuple[str, str]] = field(default_factory=list)  # (company_id, error)
+    skipped_unsupported: list[str] = field(default_factory=list)
+    new_jobs: int = 0
+    closed_jobs: int = 0
+    passed_filter: int = 0
+    filtered_out: int = 0
+    enriched: int = 0
+    dropped_location: int = 0
+    canary_warnings: list[str] = field(default_factory=list)
+    skipped_schedule: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why)
+    skipped_no_url: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why): nothing to fetch
+    partial_companies: list[str] = field(default_factory=list)  # fetched incompletely: nothing closed
+    timings: list[tuple[str, float]] = field(default_factory=list)  # (company_id, seconds)
+
+    def summary_lines(self) -> list[str]:
+        lines = [
+            f"Companies fetched OK: {self.companies_ok}",
+            f"New jobs: {self.new_jobs}, closed jobs: {self.closed_jobs}",
+            f"Filter: {self.passed_filter} passed, {self.filtered_out} filtered out"
+            f" ({self.enriched} descriptions fetched)",
+        ]
+        if self.dropped_location:
+            lines.append(f"Not stored (location outside criteria): {self.dropped_location}")
+        if self.skipped_no_url:
+            lines.append(f"Cannot fetch ({len(self.skipped_no_url)}): no working careers URL; add one to the sheet "
+                         f"(first: {', '.join(c for c, _ in self.skipped_no_url[:6])})")
+        if self.skipped_schedule:
+            lines.append(f"Not due this run (schedule): {len(self.skipped_schedule)} companies")
+        if self.partial_companies:
+            lines.append(f"Incomplete lists (kept, nothing closed): {', '.join(self.partial_companies)}")
+        if self.timings:
+            slow = sorted(self.timings, key=lambda t: -t[1])[:5]
+            lines.append("Slowest: " + ", ".join(f"{c} {sec}s" for c, sec in slow))
+        if self.skipped_unsupported:
+            lines.append(f"Skipped (no fetcher for their ATS): {', '.join(self.skipped_unsupported)}")
+        lines += [f"FAILED {cid}: {err}" for cid, err in self.companies_failed]
+        lines += [f"WARNING {w}" for w in self.canary_warnings]
+        return lines
+
+
+_API_TYPES = frozenset({AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.WORKDAY})
+RETRY_COOLDOWN_SECONDS = 20.0  # let a rate limit (HTTP 429) cool down before the second try
+RETRY_SPACING_SECONDS = 3.0
+SUSPECT_ZERO_LIMIT = 3  # this many 'suddenly empty' runs in a row and the empty board is believed
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _priority_rank(company: Company) -> int:
+    return {"A": 0, "B": 1, "C": 2, "P1": 0, "P2": 1, "P3": 2}.get(company.priority.strip().upper(), 3)
+
+
+def due_companies(
+    db: Database, companies: list[Company], settings: IngestSettings, now: datetime
+) -> tuple[list[Company], list[tuple[str, str]]]:
+    """Split into (due now, [(company_id, why skipped)]).
+
+    API boards (Greenhouse, Lever, Ashby, Workday) are cheap and are always due. Careers sites that need a
+    browser are re-checked every few days by priority, and a site that keeps returning nothing (or failing)
+    is checked ever less often. A company whose careers link is dead is skipped until the link is fixed.
+    Skipping never closes a job: jobs close by counting successful *fetches*, not days."""
+    due: list[Company] = []
+    skipped: list[tuple[str, str]] = []
+    for c in companies:
+        if c.ats_type in _API_TYPES:
+            due.append(c)
+            continue
+        if c.link_status == LinkStatus.STALE:
+            skipped.append((c.company_id, "careers link is dead; add a working Careers URL"))
+            continue
+        days = (settings.browser_days_p1, settings.browser_days_p2, settings.browser_days_p3,
+                settings.browser_days_p3)[_priority_rank(c)]
+        outcomes = db.recent_fetch_outcomes(c.company_id, 3)
+        if len(outcomes) == 3 and all((not ok) or count == 0 for ok, count in outcomes):
+            days = min(days * 2, settings.backoff_max_days)
+        last = db.last_fetch_started(c.company_id)
+        if last:
+            try:
+                age = now - datetime.fromisoformat(last)
+            except ValueError:
+                age = None
+            if age is not None and age < timedelta(days=days):
+                skipped.append((c.company_id, f"checked {last[:10]}; next in {days}d schedule"))
+                continue
+        due.append(c)
+    return due, skipped
+
+
+@dataclass
+class _Fetched:
+    company: Company
+    fetcher: Fetcher | None
+    started: str = ""
+    jobs: list[Job] | None = None
+    error: str = ""
+    seconds: float = 0.0
+
+
+def _gate_for(fetcher: Fetcher | None, gates: dict[str, threading.Semaphore]):
+    if isinstance(fetcher, BrowserFallbackFetcher):
+        return gates.get("browser") or contextlib.nullcontext()
+    if fetcher is not None and getattr(fetcher, "ats_type", None) == AtsType.WORKDAY:
+        return gates.get("workday") or contextlib.nullcontext()
+    return contextlib.nullcontext()
+
+
+def _fetch_one(company: Company, http: HttpClient, criteria: Criteria, gates: dict[str, threading.Semaphore]) -> _Fetched:
+    """Network only: safe to run on a worker thread. Never touches the database."""
+    try:
+        fetcher = get_fetcher(company.ats_type)
+    except Exception as e:
+        return _Fetched(company, None, error=f"{type(e).__name__}: {e}")
+    out = _Fetched(company, fetcher)
+    if fetcher is None:
+        return out
+    out.started = _utc_iso()
+    t0 = time.monotonic()
+    try:
+        with _gate_for(fetcher, gates):
+            out.jobs = fetcher.fetch(company, http, search_terms=criteria.workday_search_terms)
+    except Exception as e:  # FetchError, HttpError or an adapter bug: all mean "do not close jobs"
+        out.error = str(e)
+    out.seconds = time.monotonic() - t0
+    return out
+
+
+def ingest_all(
+    db: Database,
+    http: HttpClient,
+    criteria: Criteria,
+    ingest_settings: IngestSettings,
+    *,
+    company_ids: list[str] | None = None,
+    now: datetime | None = None,
+    force: bool = False,
+) -> IngestReport:
+    now = now or datetime.now(timezone.utc)
+    report = IngestReport()
+    companies = db.list_companies(active_only=True)
+    if company_ids is not None:
+        wanted = set(company_ids)
+        known = {c.company_id for c in companies}
+        report.companies_failed += [(i, "unknown or inactive company") for i in company_ids if i not in known]
+        companies = [c for c in companies if c.company_id in wanted]
+    elif ingest_settings.scheduled and not force:
+        companies, report.skipped_schedule = due_companies(db, companies, ingest_settings, datetime.now(timezone.utc))
+    companies, unfetchable = _split_unfetchable(companies)
+    report.skipped_no_url = unfetchable
+    companies.sort(key=lambda c: (_priority_rank(c), c.name))  # your priority companies first
+
+    workers = max(1, ingest_settings.workers)
+    gates = {"workday": threading.Semaphore(max(1, ingest_settings.workday_concurrency)),
+             "browser": threading.Semaphore(max(1, ingest_settings.browser_workers))}
+    enrich_pool = ThreadPoolExecutor(max(1, ingest_settings.enrich_workers)) if workers > 1 else None
+    service = None
+    try:
+        if workers > 1 and any(isinstance(_safe_fetcher(c), BrowserFallbackFetcher) for c in companies):
+            service = start_shared_renderer(ingest_settings.browser_workers)
+        if workers == 1:
+            for company in companies:
+                _safe_apply(db, http, criteria, ingest_settings, _fetch_one(company, http, criteria, gates), now, report, None)
+        else:
+            retry: list[Company] = []
+            with ThreadPoolExecutor(workers) as pool:
+                futures = [pool.submit(_fetch_one, c, http, criteria, gates) for c in companies]
+                for fut in as_completed(futures):  # database work happens here, on this one thread
+                    fetched = fut.result()
+                    if fetched.jobs is None and "429" in fetched.error:
+                        retry.append(fetched.company)  # rate limited: try again below, after things calm down
+                        continue
+                    _safe_apply(db, http, criteria, ingest_settings, fetched, now, report, enrich_pool)
+            if retry:
+                log.info("retrying %d rate-limited companies one at a time", len(retry))
+                time.sleep(RETRY_COOLDOWN_SECONDS)
+                for company in retry:
+                    _safe_apply(db, http, criteria, ingest_settings, _fetch_one(company, http, criteria, gates), now, report, enrich_pool)
+                    time.sleep(RETRY_SPACING_SECONDS)
+    finally:
+        if service is not None:
+            stop_shared_renderer(service)
+        if enrich_pool is not None:
+            enrich_pool.shutdown(wait=True)
+    return report
+
+
+def _split_unfetchable(companies: list[Company]) -> tuple[list[Company], list[tuple[str, str]]]:
+    """Careers sites with no usable link cannot be fetched: say so once, instead of failing every day."""
+    ok: list[Company] = []
+    skipped: list[tuple[str, str]] = []
+    for c in companies:
+        fetcher = _safe_fetcher(c)
+        if isinstance(fetcher, BrowserFallbackFetcher):
+            url = (c.resolved_url or c.careers_url).strip()
+            if not url.lower().startswith(("http://", "https://")):
+                skipped.append((c.company_id, "no careers URL"))
+                continue
+            if c.link_status == LinkStatus.STALE:
+                skipped.append((c.company_id, "careers link is dead"))
+                continue
+        ok.append(c)
+    return ok, skipped
+
+
+def _safe_fetcher(company: Company):
+    try:
+        return get_fetcher(company.ats_type)
+    except Exception:
+        return None
+
+
+def _safe_apply(db, http, criteria, settings, fetched: _Fetched, now, report, enrich_pool) -> None:
+    try:
+        _apply_fetched(db, http, criteria, settings, fetched, now, report, enrich_pool)
+    except Exception as e:  # one company must never stop the run
+        log.exception("ingest failed for %s", fetched.company.company_id)
+        report.companies_failed.append((fetched.company.company_id, f"{type(e).__name__}: {e}"))
+
+
+def _apply_fetched(
+    db: Database,
+    http: HttpClient,
+    criteria: Criteria,
+    settings: IngestSettings,
+    fetched: _Fetched,
+    now: datetime,
+    report: IngestReport,
+    enrich_pool,
+) -> None:
+    """Everything that touches the database for one fetched company (single-threaded)."""
+    company, fetcher = fetched.company, fetched.fetcher
+    if fetcher is None:
+        if fetched.error:
+            report.companies_failed.append((company.company_id, fetched.error))
+        else:
+            report.skipped_unsupported.append(company.company_id)
+        return
+    started = fetched.started or _utc_iso()
+    if fetched.jobs is None:
+        log.warning("fetch failed for %s: %s", company.company_id, fetched.error)
+        db.record_fetch_run(company.company_id, started_at=started, ok=False, error=fetched.error)
+        report.companies_failed.append((company.company_id, fetched.error))
+        return
+    jobs = fetched.jobs
+    partial = bool(getattr(jobs, "partial", False))
+    report.timings.append((company.company_id, round(fetched.seconds, 1)))
+    if partial:
+        report.partial_companies.append(company.company_id)
+
+    prev = db.last_successful_job_count(company.company_id)
+    if not jobs and prev:
+        streak = db.suspect_zero_streak(company.company_id)
+        if streak + 1 < SUSPECT_ZERO_LIMIT:
+            # Probably a broken fetcher or a changed page, not a company that closed every job. Record it as
+            # NOT ok so the 'last good count' stays armed for the next run, and close nothing.
+            report.canary_warnings.append(
+                f"{company.company_id} returned 0 jobs (last run: {prev}) - possible broken fetcher "
+                "or changed board; open jobs NOT closed this run"
+            )
+            db.record_fetch_run(company.company_id, started_at=started, ok=False,
+                                error=f"{SUSPECT_ZERO}: returned 0 jobs (last good run: {prev})")
+            report.companies_ok += 1
+            return
+        # the board stayed empty for several runs in a row: believe it
+    ratio = settings.canary_drop_ratio
+    if ratio > 0 and prev and len(jobs) < prev * ratio:
+        report.canary_warnings.append(
+            f"{company.company_id} returned {len(jobs)} jobs (last run: {prev}) - large drop, "
+            "check the board"
+        )
+
+    # Jobs outside the allowed locations are never stored. ``jobs`` stays whole for the
+    # canary checks and for mark_missing, so nothing is closed by mistake.
+    storable = [j for j in jobs if location_ok(j, criteria)]
+    report.dropped_location += len(jobs) - len(storable)
+    new_ids, _ = db.upsert_seen_jobs(storable, now=_iso(now))
+    closed: list[str] = []
+    if not partial:  # an incomplete list is not evidence that a missing job was closed
+        closed = db.mark_missing(
+            company.company_id, {j.job_id for j in jobs}, close_after=settings.close_after_missed_runs
+        )
+    db.record_fetch_run(company.company_id, started_at=started, ok=True, job_count=len(jobs))
+    report.companies_ok += 1
+    report.new_jobs += len(new_ids)
+    report.closed_jobs += len(closed)
+
+    _triage_company(db, http, criteria, fetcher, company, now, report, enrich_pool)
+
+
+def _triage_company(db, http, criteria, fetcher, company, now, report, enrich_pool) -> None:
+    """NEW -> FILTERED_OUT or PASSED_FILTER. Descriptions are downloaded (in parallel) only for jobs that
+    already pass the cheap title/location rules."""
+    pending: list[JobState] = []
+    for state in db.list_jobs(stages=[Stage.NEW], company_id=company.company_id):
+        job = state.job
+        ok, reason = check_listing(job, criteria, now=now)
+        if ok and not job.description_text and hasattr(fetcher, "enrich"):
+            pending.append(state)
+        else:
+            _settle(db, criteria, job, ok, reason, report)
+    if not pending:
+        return
+
+    def work(state: JobState):
+        try:
+            return fetcher.enrich(state.job, company, http), None
+        except Exception as e:
+            return None, e
+
+    results = list(enrich_pool.map(work, pending)) if enrich_pool is not None else [work(s) for s in pending]
+    for state, (enriched, err) in zip(pending, results):
+        job = state.job
+        if err is not None:
+            log.warning("enrich failed for %s: %s", job.job_id, err)
+            _settle(db, criteria, job, True, "", report)  # keep the job; it still passes on list data
+            continue
+        db.upsert_seen_jobs([enriched], now=_iso(now))  # preserves stage
+        report.enriched += 1
+        ok, reason = check_listing(enriched, criteria, now=now)  # detail data can carry a better location
+        _settle(db, criteria, enriched, ok, reason, report)
+
+
+def _settle(db, criteria, job: Job, ok: bool, reason: str, report: IngestReport) -> None:
+    if ok:
+        ok, reason = check_description(job, criteria)
+    if ok:
+        db.set_stage(job.job_id, Stage.PASSED_FILTER)
+        report.passed_filter += 1
+    else:
+        db.set_stage(job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
+        report.filtered_out += 1
+
+
+def refilter(db: Database, criteria: Criteria, *, now: datetime | None = None) -> tuple[int, int]:
+    """Re-run the rule filter on open FILTERED_OUT / PASSED_FILTER jobs.
+
+    Used after the user edits criteria.toml. Scored and user-decided jobs are
+    never touched. Returns (passed, filtered).
+    """
+    now = now or datetime.now(timezone.utc)
+    passed = filtered = 0
+    for state in db.list_jobs(stages=[Stage.FILTERED_OUT, Stage.PASSED_FILTER]):
+        ok, reason = check_listing(state.job, criteria, now=now)
+        if ok:
+            ok, reason = check_description(state.job, criteria)
+        stage = Stage.PASSED_FILTER if ok else Stage.FILTERED_OUT
+        if stage != state.stage or reason != state.filter_reason:
+            db.set_stage(state.job.job_id, stage, filter_reason=reason)
+        passed += ok
+        filtered += not ok
+    return passed, filtered
+
+
+def _iso(now: datetime) -> str:
+    return now.replace(microsecond=0).isoformat()
+
+
+ENRICH_PAUSE_SECONDS = 2.0
+
+
+def enrich_missing(db: Database, http: HttpClient, *, now: datetime | None = None) -> tuple[int, int]:
+    """Fetch descriptions for live jobs that have none (an earlier enrich failed).
+
+    Scores made from an empty description are meaningless, so those scores are
+    cleared and the job returns to PASSED_FILTER (only if you had not decided on it).
+    Returns (enriched, still_missing).
+    """
+    now = now or datetime.now(timezone.utc)
+    enriched = missing = 0
+    fetchers: dict[str, Fetcher | None] = {}
+    for state in db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED]):
+        job = state.job
+        if job.description_text.strip():
+            continue
+        company = db.get_company(job.company_id)
+        if company is None:
+            missing += 1
+            continue
+        if company.company_id not in fetchers:
+            try:
+                fetchers[company.company_id] = get_fetcher(company.ats_type)
+            except Exception:
+                fetchers[company.company_id] = None
+        fetcher = fetchers[company.company_id]
+        if fetcher is None or not hasattr(fetcher, "enrich"):
+            missing += 1
+            continue
+        new = None
+        for attempt in range(4):  # Workday answers bursts with HTTP 429: pause and retry
+            time.sleep(ENRICH_PAUSE_SECONDS * (attempt + 1) if attempt else ENRICH_PAUSE_SECONDS)
+            try:
+                new = fetcher.enrich(job, company, http)
+                break
+            except Exception as e:
+                if "429" not in str(e) or attempt == 3:
+                    log.warning("enrich failed for %s: %s", job.job_id, e)
+                    break
+        if new is None:
+            missing += 1
+            continue
+        db.upsert_seen_jobs([new], now=_iso(now))
+        enriched += 1
+        if state.score_json:  # scored without a description: discard the score
+            db.clear_score(job.job_id)
+    return enriched, missing

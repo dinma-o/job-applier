@@ -1,0 +1,25 @@
+<!doctype html><html><head><title>Apply</title></head><body>
+<div id="landing" style="display:none"><h1>Job posting</h1><button id="apply" type="button" onclick="document.getElementById('landing').style.display='none';document.getElementById('s1').style.display='none';document.getElementById('login').style.display='block'">Apply</button></div>
+<div id="login" style="display:none"><h1>Sign in</h1><input type="email" name="e" aria-label="Email address"><input type="text" name="u" aria-label="Verify email"><input type="text" name="v" aria-label="Phone"><input type="password" name="p" aria-label="Password"><button>Sign in</button></div>
+<div id="s1"><h1>My Information</h1>
+  <label for="fn">First Name</label><input id="fn" name="fn" required>
+  <label for="ln">Last Name</label><input id="ln" name="ln" required>
+  <label for="em">Email</label><input id="em" name="em" type="email" required>
+  <button id="next" type="button" onclick="go(2)">Save and Continue</button></div>
+<div id="s2" style="display:none"><h1>Questions</h1>
+  <label for="a1">Favourite colour</label><input id="a1" name="a1">
+  <label for="a2">Nickname</label><input id="a2" name="a2">
+  <label for="a3">City</label><input id="a3" name="a3">
+  <button id="cont" type="button" onclick="go(3)">Continue</button></div>
+<div id="s3" style="display:none"><h1>Review</h1><p>Everything looks good.</p>
+  <button id="submit" type="button" onclick="document.body.setAttribute('data-submitted','1');document.getElementById('s3').innerHTML='<p>Thank you for applying. We have received your application.</p>'">Submit Application</button></div>
+<script>
+ if (location.hash === '#landing') { document.getElementById('s1').style.display='none'; document.getElementById('landing').style.display='block'; }
+ if (location.hash === '#next') { document.getElementById('cont').textContent = 'Next'; }
+ function go(n){['s1','s2','s3'].forEach(function(i){document.getElementById(i).style.display='none'});
+   document.getElementById('s'+n).style.display='block';}
+ if (location.hash === '#login') { document.getElementById('s1').style.display='none';
+   document.getElementById('login').style.display='block';
+   setTimeout(function(){document.getElementById('login').style.display='none';
+     document.getElementById('s1').style.display='block';}, 3500); }
+</script></body></html>

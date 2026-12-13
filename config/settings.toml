@@ -1,0 +1,145 @@
+# job-applier settings. Paths are relative to the project root.
+# Secrets never go in this file: each provider names an environment variable
+# (api_key_env) that you set in your shell or in the git-ignored .env file.
+
+[paths]
+data_dir = "data"
+profile = "config/profile.toml"          # your master resume (git-ignored)
+criteria = "config/criteria.toml"
+answer_bank = "config/answer_bank.csv"
+companies_source = "data/Companies.csv"   # point this at YOUR sheet export (.xlsx or .csv)
+workbook = "data/workbook.xlsx"          # generated: Companies / Jobs / Applications tabs
+packets_dir = "data/applications"
+digests_dir = "data/digests"
+
+[http]
+timeout = 20.0
+retries = 2
+min_interval_per_host = 0.5   # seconds between requests to the same host
+
+[ingest]
+close_after_missed_runs = 2   # a job absent from 2 successful fetches is marked closed
+canary_drop_ratio = 0.3       # warn when a board drops below 30% of its last count (0 = never)
+# --- speed
+workers = 6                   # companies fetched at once (1 = one after another)
+workday_concurrency = 2       # Workday tenants hit at once; they answer bursts with HTTP 429
+browser_workers = 3           # headless Chromium instances; each company gets its own tab
+enrich_workers = 3            # job descriptions downloaded at once
+# --- schedule: OFF. Every company is checked on every run. (Set scheduled = true to re-render careers sites
+# that need a browser only every few days; `./run fetch --force` ignores the schedule for one run.)
+scheduled = false
+browser_days_p1 = 2           # used only when scheduled = true
+browser_days_p2 = 4
+browser_days_p3 = 7
+backoff_max_days = 14         # a site that keeps returning nothing is checked ever less often, up to this
+
+[search]
+# Fallback when a careers link is dead. "none" = only free probing of ATS slugs
+# and /careers paths. "brave" = also use the Brave Search API (free tier, needs a key).
+provider = "brave"
+api_key_env = "BRAVE_API_KEY"
+
+[email]
+enabled = false               # true = also email the daily digest (smtplib, stdlib)
+smtp_host = "smtp.gmail.com"
+smtp_port = 465
+username_env = "DIGEST_SMTP_USER"
+password_env = "DIGEST_SMTP_PASSWORD"   # use an app password, never your account password
+to_address_env = "DIGEST_TO"
+
+[notify]
+enabled = true                # local alert after each digest: macOS notification + data/status.md
+macos_notification = true
+status_file = "data/status.md"
+
+[guidance]
+# Writing guidance for resume bullets and the cover note. It changes STYLE only
+# (tone, length, what to emphasize); the fact check still blocks any added fact.
+# 1. Your own standing preferences: write them in the file below.
+# 2. Per-application feedback:      ./run packet <ref> --feedback "shorter, stress testing"
+# 3. Public resume guides: replace the two PLACEHOLDER links with real URLs, then run
+#    ./run guidance fetch   (pages are downloaded only when you run that command).
+#    PDFs and JavaScript-only pages cannot be fetched: paste the advice into
+#    data/guidance/<name>.md instead. Check what the model will see: ./run guidance show
+file = "config/writing_guidance.md"
+urls = [
+   "https://career.uwo.ca/resources/resume_cv/accomplishment_statements.html",
+   "https://ocs.yale.edu/resources/writing-impactful-resume-bullets/"
+]
+max_chars_per_source = 2500   # per guide excerpt sent to the model
+max_total_chars = 30000       # everything combined: your guidance file (~19k) plus guide excerpts
+
+[resume]
+# LaTeX resume: each packet also gets resume.tex, and resume.pdf when a LaTeX
+# engine is installed. Without an engine you still get resume.tex and the
+# HTML resume; nothing breaks. See README, "LaTeX resume".
+latex = true
+template = "config/resume_template.tex"   # copy and edit to change the design
+engine = "auto"        # auto | pdflatex | xelatex | lualatex | tectonic
+compile = true         # false = only write the .tex file
+timeout = 120.0        # seconds before a compile is stopped
+page_limit = 1         # warn when the PDF is longer than this (0 = no check)
+
+# ----------------------------------------------------------------------------- LLM
+[llm]
+# Which backend every task uses: fake | openai_compat | gemini | anthropic (ollama if installed)
+#   fake          offline placeholder output, for demos/tests only (results are NOT real)
+#   openai_compat any OpenAI-style endpoint: LM Studio, Groq, OpenRouter, llama.cpp server
+#   gemini        Google Gemini API (free tier exists; check its data-use terms)
+#   anthropic     Claude API (paid; needs `pip install anthropic`)
+# Local default: LM Studio (free, private). Start its local server and load the model
+# named in [llm.openai_compat] model below. See README "Choosing an AI model" or `lms server start`.
+provider = "gemini"
+
+# Cloud providers (openai_compat to a remote host, gemini, anthropic) receive your
+# resume text. They are blocked until you flip this on deliberately.
+allow_cloud_providers = true
+
+[llm.tasks]
+# Optional per-task overrides. Example: cheap local model for scoring, better
+# model only for the few packets you generate.
+# score = "openai_compat"
+# packet = "anthropic"   # enable once you have an Anthropic key (pip package is installed)
+# apply = "openai_compat"
+
+[llm.limits]
+requests_per_minute = 10      # stay under free-tier per-minute limits
+requests_per_day = 500        # hard local budget; extra jobs wait until tomorrow
+max_input_chars = 30000       # longer job descriptions are cut, and the cut is flagged
+min_keyword_score = 2         # free pre-score: skip the LLM for jobs matching < 2 profile skills
+max_scored_per_run = 60       # best keyword matches first; the rest wait for the next run
+
+[llm.fake]
+model = "fake-1"
+
+[llm.openai_compat]
+# LM Studio local server (OpenAI-compatible). Start it in LM Studio -> Developer,
+# or `lms server start`, with model "qwen/qwen3.5-9b" loaded. No API key needed.
+base_url = "http://localhost:1234/v1"
+model = "qwen/qwen3.5-9b"
+api_key_env = ""                            # LM Studio needs no key; set OPENAI_COMPAT_API_KEY for hosted services
+timeout = 300.0                             # local models can be slow on a laptop
+# Cloud example: base_url = "https://api.groq.com/openai/v1", api_key_env = "OPENAI_COMPAT_API_KEY"
+
+[llm.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-3.5-flash-lite"   # verified working against the API on 2026-12-07
+api_key_env = "GEMINI_API_KEY"
+
+[llm.anthropic]
+model = "claude-haiku-5-5"    # cheap and good enough for packets
+effort = "low"                # low | medium | high; low is plenty for scoring
+api_key_env = "ANTHROPIC_API_KEY"
+timeout = 300.0
+
+# ------------------------------------------------------------------------ autoapply
+[auto]
+resume_dir = "resume"          # named resume PDFs/TeX are copied here
+min_match_pct = 0.8            # auto-apply to FIT jobs at or above this match
+include_stretch = true          # also apply to STRETCH jobs: a reach costs nothing
+stretch_min_match_pct = 0.5   # ...at or above this match (STRETCH scores run about 0.5 to 0.7)
+critique_rounds = 2            # improve-the-draft rounds after the first packet
+critique_min_score = 8         # stop improving once the critic scores >= this (1-10)
+browser_profile = "data/browser-profile"   # dedicated profile; never your real Chrome
+max_per_run = 10               # applications opened per run
+max_attempts = 3               # unattended runs stop retrying a failed job after this many tries
