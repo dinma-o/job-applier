@@ -42,3 +42,6 @@ config/resume_template.fdb_latexmk
 config/resume_template.fls
 config/resume_template.out
 config/resume_template.pdf
+
+# personal notes for the AI assistant
+CLAUDE.md
