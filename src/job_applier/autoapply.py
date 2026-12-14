@@ -6,8 +6,10 @@ type the word ``submit`` for that specific application.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -65,13 +67,25 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
 
 
 def application_url(job, company) -> str:
-    """Where the form lives. Greenhouse jobs on a company's own site (stripe.com/jobs?gh_jid=...)
-    embed the form in a way that is hard to drive, so go straight to the hosted board."""
+    """Where the form lives: the per-posting page, not a shared list URL. Greenhouse goes straight to the
+    hosted board (job-boards.greenhouse.io); HiBob / UKG / Collage list URLs and a bare /apply are rewritten
+    by the enrichment helper (fetchers.browser.posting_url) so the two stay in step."""
     if job.source == "greenhouse" and company is not None:
         token = str((company.ats_config or {}).get("token", "")).strip()
         if token.replace("-", "").replace("_", "").isalnum() and job.source_job_id.isdigit():
             return f"https://job-boards.greenhouse.io/{token}/jobs/{job.source_job_id}"
-    return job.apply_url or job.url
+    url = job.apply_url or job.url
+    if not url:
+        return url
+    m = re.match(r"^(https?://)(?:boards|job-boards)\.greenhouse\.io(/[^/?#]+/jobs/\d+)(?:[/?#].*)?$", url)
+    if m:
+        return f"https://job-boards.greenhouse.io{m.group(2)}"
+    from .fetchers.browser import posting_url
+    try:
+        rewritten = posting_url(dataclasses.replace(job, url=url), company)
+    except Exception:  # noqa: BLE001 - a list URL or unknown shape: keep what the job has
+        rewritten = url
+    return rewritten
 
 
 def prepare(

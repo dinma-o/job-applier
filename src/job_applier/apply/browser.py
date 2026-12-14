@@ -413,6 +413,20 @@ def page_verdict(status: int, title: str, text: str, url: str = "") -> tuple[str
     return "", ""
 
 
+_HTML_WALL = re.compile(r"captcha-delivery\.com|datadome|challenges\.cloudflare\.com|px-captcha|perimeterx", re.I)
+
+
+def html_bot_wall(page) -> bool:
+    """A bot-wall challenge drawn with no visible text (DataDome, PerimeterX, Cloudflare): the page markup names
+    the vendor while the body is empty. A human clears it; it is never worked around."""
+    try:
+        if len((_safe_text(page) or "").strip()) > 200:
+            return False
+        return bool(_HTML_WALL.search(page.content()[:20000]))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def looks_like_listing(url: str, text: str) -> bool:
     """A careers home / search-results page rather than one posting: no Apply entry, a list of openings."""
     from urllib.parse import urlsplit

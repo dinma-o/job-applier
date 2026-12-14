@@ -104,6 +104,34 @@ class Judge(unittest.TestCase):
         res = self._judge([FormField("#n", "textarea", "Type your response", required=True)])
         self.assertEqual(res[:2], ("partial", "label_noise"))
 
+    def test_ack_checkbox_is_ready_but_gpa_still_missing(self):
+        lab = "This role is a Hybrid position. I acknowledge"
+        res = self._judge([FormField("#a", "checkbox", lab, required=True)])
+        self.assertEqual(res[:2], ("ready", "ack_tick_at_review"))
+        self.assertIn(f"ack: {lab}", res[3])
+        res = self._judge([FormField("#a", "checkbox", lab, required=True),
+                           FormField("#g", "text", "GPA (Undergraduate)", required=True)])
+        self.assertEqual(res[:2], ("partial", "profile_missing"))
+
+
+class HtmlWallTests(unittest.TestCase):
+    class _P:
+        def __init__(self, text, html):
+            self._t, self._h = text, html
+
+        def content(self):
+            return self._h
+
+        def inner_text(self, sel, timeout=0):
+            return self._t
+
+    def test_datadome_empty_body(self):
+        from job_applier.apply import browser as b
+        html = "<script>var dd={'host':'geo.captcha-delivery.com'}</script>"
+        self.assertTrue(b.html_bot_wall(self._P("", html)))
+        self.assertFalse(b.html_bot_wall(self._P("x" * 500, html)))
+        self.assertFalse(b.html_bot_wall(self._P("", "<p>plain</p>")))
+
 
 class RunAndSummary(unittest.TestCase):
     def test_run_isolates_failures_and_pauses(self):

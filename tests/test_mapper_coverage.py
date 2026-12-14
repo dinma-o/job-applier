@@ -346,5 +346,95 @@ class LinksTests(unittest.TestCase):
         self.assertFalse(filled)
 
 
+class ChoiceLLM:
+    model_label = "stub"
+
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def call_json(self, **kw):
+        self.calls.append(kw)
+        return DraftAnswer(self.answer, [], Confidence.HIGH)
+
+
+class ChoiceQuestionTests(unittest.TestCase):
+    YEARS = "How many years of experience working for a SaaS or healthcare technology company?"
+    RANGES = ["0", "1-4", "5-9", "10+"]
+    EHR = "Have you implemented or supported an EHR system in a clinical setting?"
+
+    def test_without_model_is_needs_model(self):
+        for label, opts in ((self.YEARS, self.RANGES), (self.EHR, ["Yes", "No"])):
+            for kind in ("select", "radio"):
+                fill, filled = _one(_f(label, kind, opts))
+                self.assertFalse(filled, label)
+                self.assertIn("needs_model", fill.note)
+
+    def test_model_answer_is_validated_and_flagged(self):
+        llm = ChoiceLLM("No")
+        fill, filled = _one(_f(self.EHR, "radio", ["Yes", "No"]), llm=llm)
+        self.assertEqual((filled, fill.value, fill.needs_review, fill.source), (True, "No", True, "llm"))
+        self.assertIn("[src:model]", fill.note)
+        self.assertIn("EXACTLY ONE", llm.calls[0]["system"])
+
+    def test_answer_not_in_options_stays_blank(self):
+        fill, filled = _one(_f(self.EHR, "radio", ["Yes", "No"]), llm=ChoiceLLM("Maybe"))
+        self.assertFalse(filled)
+        fill, filled = _one(_f(self.YEARS, "select", self.RANGES), llm=ChoiceLLM("lots"))
+        self.assertFalse(filled)
+
+    def test_years_never_exceed_profile_evidence(self):
+        # the base fake profile has no work experience: a claimed range is lowered to the lowest option
+        fill, filled = _one(_f(self.YEARS, "select", self.RANGES), llm=ChoiceLLM("10+"))
+        self.assertEqual((filled, fill.value), (True, "0"))
+        self.assertIn("lowered", fill.note)
+        prof = _profile()
+        prof.experiences.append(Experience(id="w", kind="work", title="Dev", org="Northwind", start="2025-05",
+                                           end="2026-12"))
+        fill, _ = _one(_f(self.YEARS, "select", self.RANGES), llm=ChoiceLLM("1-4"), profile=prof)
+        self.assertEqual(fill.value, "1-4")
+        fill, _ = _one(_f(self.YEARS, "select", self.RANGES), llm=ChoiceLLM("5-9"), profile=prof)
+        self.assertEqual(fill.value, "0")  # about 2 years evidenced: 5-9 is not supported
+
+    def test_checkbox_yes_no_only(self):
+        fill, filled = _one(_f("Do you have experience training clinicians on workflow changes?", "checkbox",
+                               ["Yes", "No"]), llm=ChoiceLLM("Yes"))
+        self.assertEqual((filled, fill.value), (True, "true"))
+        _, filled = _one(_f(self.YEARS, "checkbox", self.RANGES), llm=ChoiceLLM("0"))
+        self.assertFalse(filled)
+
+    def test_consent_and_sensitive_choices_never_reach_model(self):
+        llm = ChoiceLLM("Yes")
+        for label, kind in (("I acknowledge the privacy policy and terms", "checkbox"),
+                            ("Are you a citizen of this country?", "radio"),
+                            ("Do you hold an active security clearance?", "radio"),
+                            ("Gender identity of the applicant?", "radio")):
+            _one(_f(label, kind, ["Yes", "No"]), llm=llm)
+        self.assertEqual(llm.calls, [])
+
+    def test_llm_budget_limit(self):
+        plan = _plan([_f(self.EHR, "radio", ["Yes", "No"]), _f(self.EHR + " Again", "radio", ["Yes", "No"])],
+                     llm=ChoiceLLM("No"))
+        self.assertEqual(len(plan.fills), 2)
+
+
+class SalaryFitTests(unittest.TestCase):
+    LABEL = "Does the salary range on this job meet your expectations?"
+    OPTS = ["Yes", "No, I am looking for a higher range"]
+
+    def test_defaults_to_yes_flagged(self):
+        fill, filled = _one(_f(self.LABEL, "radio", self.OPTS))
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "Yes", True))
+        self.assertIn("[src:default]", fill.note)
+
+    def test_profile_no_overrides(self):
+        fill, filled = _one(_f(self.LABEL, "radio", self.OPTS), fixed={"salary_ok": "No"})
+        self.assertEqual((filled, fill.value), (True, "No, I am looking for a higher range"))
+        self.assertIn("[src:fixed_answer]", fill.note)
+
+    def test_salary_expectation_question_still_blank_without_profile(self):
+        _, filled = _one(_f("What are your salary expectations?"))
+        self.assertFalse(filled)
+
+
 if __name__ == "__main__":
     unittest.main()

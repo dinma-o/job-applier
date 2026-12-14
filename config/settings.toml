@@ -108,7 +108,7 @@ requests_per_minute = 10      # stay under free-tier per-minute limits
 requests_per_day = 500        # hard local budget; extra jobs wait until tomorrow
 max_input_chars = 30000       # longer job descriptions are cut, and the cut is flagged
 min_keyword_score = 2         # free pre-score: skip the LLM for jobs matching < 2 profile skills
-max_scored_per_run = 60       # best keyword matches first; the rest wait for the next run
+max_scored_per_run = 120      # best keyword matches first; the rest wait for the next run (raised from 60 on 2026-12-14, see A12)
 
 [llm.fake]
 model = "fake-1"

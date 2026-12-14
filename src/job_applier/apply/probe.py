@@ -54,6 +54,10 @@ _PROFILE_MISSING = re.compile(r"in fixed_answers|not stored in the profile|profi
 _NOISE_LABEL = re.compile(r"svgs? not supported|^\W*(type|enter) your (response|answer)\W*$|^\W*(select|choose)\W*(one|\.+)?\W*$|"
                           r"^\(unlabelled\)$|^[\W\d_]*$", re.I)
 
+# a required checkbox that only acknowledges / consents: ticked by the owner at review (decision D44)
+_ACK_LABEL = re.compile(r"\b(acknowledg\w*|consent\w*|agree\w*|terms|privacy|certify|i have read|i understand|"
+                        r"i confirm|accept)\b", re.I)
+
 # job-level reason priority when several required fields are unfilled (a model would fix needs_model, so last)
 _REASON_PRIORITY = ("profile_missing", "option_mismatch", "consent_checkbox", "demographic", "file_other",
                     "unsupported_type", "no_answer", "other_manual", "label_noise")
@@ -204,6 +208,7 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
     unverified = model = 0
     pm_labels: list[str] = []
     noise: list[str] = []
+    ack: list[str] = []
     for f in snapshot.fields:
         if not f.required or f.selector in filled:
             continue
@@ -215,6 +220,9 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
             unverified += 1  # the real run opens the menu; the probe may not, so this is unknown, not a miss
             continue
         raw = f.label or f.name
+        if f.kind == "checkbox" and _ACK_LABEL.search(raw or "") and reason != "resume_upload":
+            ack.append(_label(raw))  # an acknowledgement the owner ticks at review (D44), not a missing fact
+            continue
         if reason == "needs_model" and not _NOISE_LABEL.search(raw or ""):
             model += 1
             continue
@@ -226,6 +234,9 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
             pm_labels.append(_label(raw))
         unfilled.append((_label(raw), reason))
     notes = []
+    if ack:
+        notes.append(f"ack_tick_at_review x{len(ack)}")
+        notes += [f"ack: {lb}" for lb in ack]
     if unverified:
         notes.append(f"dropdown_unverified x{unverified}")
     if model:
@@ -237,6 +248,8 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
         return "partial", primary, [lb for lb, _ in unfilled][:3], notes, pm_labels, noise
     if model:
         return "ready", "needs_model", [], notes, pm_labels, noise
+    if ack and not unverified:
+        return "ready", "ack_tick_at_review", [], notes, pm_labels, noise
     return "ready", "ready_dropdown_unverified" if unverified else "ready", [], notes, pm_labels, noise
 
 
@@ -312,6 +325,8 @@ def probe_page(page, url: str, make_plan: Callable[[FormSnapshot], FillPlan], *,
                 return "broken", why, [], ["blocked by the site (not a missing form)"]
             if kind == "closed":
                 return "broken", why, [], []
+            if _b.html_bot_wall(page):
+                return "human_expected", "captcha", [], ["bot wall: a human must clear it, the probe does not try"]
             if _EMAIL_CODE.search(text):
                 return "human_expected", "email_code", [], []
             host = (urlsplit(page.url).hostname or "").lower()
@@ -397,6 +412,12 @@ def summarize(results: list[ProbeResult], pages_visited: int | None = None) -> s
     lines.append(f"  ready_if_model_answers: {sum(r.bucket == 'ready' for r in results)}   "
                  f"ready_without_model: {sum(r.bucket == 'ready' for r in results) - ready_model}   "
                  f"(model never called; {ready_model} job(s) need it for free-text questions)")
+    ack = Counter(n[5:] for r in results for n in r.notes if n.startswith("ack: "))
+    n_ack = sum(r.reason == "ack_tick_at_review" for r in results)
+    if ack or n_ack:
+        lines.append(f"  ack_tick_at_review: {n_ack} job(s) ready only because the owner ticks "
+                     f"{sum(ack.values())} acknowledgement checkbox(es) at review; labels:")
+        lines += [f"    {n:3}  {lb}" for lb, n in ack.most_common(10)]
     pm = Counter(lb for r in results for lb in r.profile_missing_labels)
     if pm:
         lines += ["", "Profile facts missing (label: jobs it blocks fill-once candidates):"]
