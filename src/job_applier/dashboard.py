@@ -23,6 +23,7 @@ from .tracker import due_followups
 
 MATCH_CAP = 25
 FAILED_CAP = 10
+WORTH_CAP = 5
 STALE_HOURS = 36
 BATCH_GAP = timedelta(hours=3)  # fetch runs further apart than this belong to different daily runs
 
@@ -190,17 +191,35 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
     d["app_counts"], d["awaiting"] = by_status, awaiting
     d["reminders"] = [{"company": a.company, "role": a.role, "action": a.next_action or "Follow up",
                        "date": a.next_action_date} for a in due_followups(db, now.date().isoformat())]
-    d["events"] = []  # filled by a future email tracker: dicts with when / kind / company / role
+    d["events"], d["mail"] = _mail_events(db)
 
     # health
-    failed = sorted({cname(r["company_id"]) for r in batch if not r["ok"]})
-    d["fetch_ok"] = len({r["company_id"] for r in batch if r["ok"]})
+    latest: dict[str, object] = {}  # batch is newest first: the first row per company is its latest run
+    for r in batch:
+        latest.setdefault(r["company_id"], r)
+    failed = sorted({cname(c) for c, r in latest.items() if not r["ok"]})
+    d["fetch_ok"] = sum(1 for r in latest.values() if r["ok"])
     d["fetch_failed_names"] = failed
     d["fetch_problems"] = len(failed)
-    d["canary"] = sorted({cname(r["company_id"]) for r in batch if (r["error"] or "").startswith(SUSPECT_ZERO)})
+    d["canary"] = sorted({cname(c) for c, r in latest.items() if (r["error"] or "").startswith(SUSPECT_ZERO)})
+    d["rate_limited"] = sum(1 for r in latest.values() if not r["ok"] and "rate limited" in (r["error"] or "").lower())
     d["new_jobs"] = (db.conn.execute("SELECT COUNT(*) FROM jobs WHERE first_seen >= ?", (start.isoformat(),)).fetchone()[0]
                      if start else 0)
-    d["closed_jobs"] = db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 0").fetchone()[0]
+    d["closed_jobs"] = (db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 0 AND closed_at >= ?",
+                                        (start.isoformat(),)).fetchone()[0] if start else 0)
+
+    # worth a look: best-scoring open jobs nobody has queued or applied to yet
+    queued = {q["job_id"] for q in db.list_queue()}
+    applied = {a.job_id for a in apps}
+    worth = []
+    for st in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):  # best match first
+        if st.tier not in (Tier.FIT, Tier.STRETCH) or st.job.job_id in queued | applied:
+            continue
+        worth.append({"tier": st.tier.value, "pct": st.match_pct or 0.0, "company": cname(st.job.company_id),
+                      "title": st.job.title, "location": st.job.location, "url": st.job.url or st.job.apply_url})
+        if len(worth) == WORTH_CAP:
+            break
+    d["worth"] = worth
     d["no_link"] = db.conn.execute(
         "SELECT COUNT(*) FROM companies WHERE active = 1 AND (link_status = 'stale' OR (careers_url = '' AND resolved_url = ''))"
     ).fetchone()[0]
@@ -282,6 +301,14 @@ def render(d: dict) -> str:
         more = f'<p class="mut">+{len(m) - MATCH_CAP} more (run <code>./run list</code>)</p>' if len(m) > MATCH_CAP else ""
         out.append(_section("New matches since the last run", "<ul>" + "".join(rows) + "</ul>" + more, "matches"))
 
+    # worth a look
+    w = d["worth"]
+    if w:
+        rows = [f'<li><span class="badge {escape(x["tier"])}">{escape(x["tier"].upper())}</span>'
+                f'<strong>{x["pct"]:.0%}</strong> {escape(x["company"])}, {_link(x["url"], x["title"])}'
+                f'<span class="mut"> - {escape(x["location"] or "location n/a")}</span></li>' for x in w]
+        out.append(_section("Worth a look", "<ul>" + "".join(rows) + "</ul>", "worth"))
+
     # reminders and events
     rem = [f'<li>{escape(r["company"])}, {escape(r["role"])}: {escape(r["action"])} '
            f'<span class="mut">(due {escape(r["date"])})</span></li>' for r in d["reminders"]]
@@ -307,9 +334,11 @@ def render(d: dict) -> str:
     h = [("Last daily run", f'<span{stale_cls}>{escape(last_txt)}{stale_note}</span>'),
          ("Companies fetched ok", str(d["fetch_ok"])),
          ("Companies failed", str(d["fetch_problems"])),
-         ("New jobs", str(d["new_jobs"])), ("Closed jobs", str(d["closed_jobs"])),
+         ("New jobs", str(d["new_jobs"])), ("Closed since the last run", str(d["closed_jobs"])),
          ("Companies with no working careers link", str(d["no_link"])),
          ("Jobs still lacking a description (cannot be scored)", str(d["no_description"]))]
+    if d["rate_limited"]:
+        h.append(("Rate limited (HTTP 429), retried next run", str(d["rate_limited"])))
     names = d["fetch_failed_names"]
     if names:
         shown = ", ".join(escape(n) for n in names[:FAILED_CAP])
@@ -329,6 +358,30 @@ def render(d: dict) -> str:
         f"<header><h1>{escape(date_txt)}</h1><p class=\"lede\">{escape(summary)}</p></header>"
         + "".join(out) + "</main></body></html>\n"
     )
+
+
+def _mail_events(db: Database) -> tuple[list[dict], dict | None]:
+    """Upcoming assessments, interviews and rejections from the Gmail tracker; empty if it was never synced."""
+    try:
+        has = db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='mail_events'").fetchone()
+        if not has:
+            return [], None
+        from .mailtrack import sync as mail
+
+        m = mail.summary(db.conn)
+    except Exception:  # noqa: BLE001 - the tracker must never break the dashboard
+        return [], None
+    events: list[dict] = []
+    for r in m["assessments"]:
+        events.append({"when": r.get("deadline", ""), "kind": "assessment due", "company": r.get("company", ""),
+                       "role": r.get("role", "")})
+    for r in m["interviews"][:10]:
+        events.append({"when": r.get("received", "")[:10], "kind": "interview", "company": r.get("company", ""),
+                       "role": r.get("role", "")})
+    for r in m["rejections"][:5]:
+        events.append({"when": r.get("received", "")[:10], "kind": "rejection", "company": r.get("company", ""),
+                       "role": r.get("role", "")})
+    return events, {"awaiting": len(m["awaiting"]), "unmatched": len(m["unmatched"]), "last_sync": m["last_sync"]}
 
 
 def build_dashboard_html(db: Database, *, now: datetime | None = None, root: Path | None = None) -> tuple[str, dict]:

@@ -32,12 +32,18 @@ _FILL_JS = r"""
   // Controls this script refuses to write to, whatever the plan says.
   var BLOCKED_TYPES = { submit: 1, button: 1, reset: 1, image: 1, password: 1, hidden: 1, file: 1 };
 
-  function find(selector) {
-    try { return document.querySelector(selector); } catch (e) { return null; }
-  }
+  // Selectors are looked up in the document and in every OPEN shadow root (closed roots are unsupported).
   function findAll(selector) {
-    try { return Array.prototype.slice.call(document.querySelectorAll(selector)); } catch (e) { return []; }
+    var out = [];
+    try {
+      (function walk(root) {
+        Array.prototype.forEach.call(root.querySelectorAll(selector), function (n) { out.push(n); });
+        Array.prototype.forEach.call(root.querySelectorAll("*"), function (e) { if (e.shadowRoot) { walk(e.shadowRoot); } });
+      })(document);
+    } catch (e) { return []; }
+    return out;
   }
+  function find(selector) { return findAll(selector)[0] || null; }
   function norm(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim().toLowerCase(); }
   function notify(el) {
     el.dispatchEvent(new Event("input", { bubbles: true }));

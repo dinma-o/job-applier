@@ -352,10 +352,59 @@ def _companies_sheet(db: Database) -> list[list[Any]]:
     return rows
 
 
+def _orphan_decision_rows(db: Database, path: Path) -> list[list[Any]]:
+    """Rows of the existing workbook that carry a user decision/notes for a job the DB no
+    longer stores. Rewriting the file must not silently destroy those; rows without a
+    decision are dropped (the job is gone, nothing of the user's is lost)."""
+    if not path.exists():
+        return []
+    try:
+        jobs = _find_sheet(xlsx.read_xlsx(path), "Jobs")
+    except (xlsx.XlsxError, OSError):
+        return []
+    if not jobs:
+        return []
+    header = [_norm_header(c.value) for c in jobs[0]]
+    index = {h: i for i, h in enumerate(header) if h}
+    id_col = index.get("jobid")
+    if id_col is None:
+        return []
+    keep: list[list[Any]] = []
+    seen: set[str] = set()
+    for cells in jobs[1:]:
+        def cell(name: str) -> Cell | None:
+            i = index.get(name)
+            return cells[i] if i is not None and i < len(cells) else None
+
+        jid_cell = cell("jobid")
+        jid = unescape_cell(jid_cell.value).strip() if jid_cell else ""
+        if not jid or jid in seen or db.get_job(jid) is not None:
+            continue
+        if not any((c := cell(n)) and c.value.strip() for n in ("decision", "usernotes")):
+            continue
+        seen.add(jid)
+        row: list[Any] = []
+        for col in JOB_COLUMNS:
+            c = cell(_norm_header(col))
+            if c is None or not c.value and not c.hyperlink:
+                row.append("")
+            elif c.hyperlink:
+                row.append(Link(unescape_cell(c.value), c.hyperlink))
+            else:
+                row.append(unescape_cell(c.value))
+        keep.append(row)
+    return keep
+
+
 def export_workbook(db: Database, path: str | Path, *, include_filtered: bool = False) -> None:
-    """Write the Jobs / Applications / Companies workbook (see module docstring)."""
+    """Write the Jobs / Applications / Companies workbook (see module docstring).
+
+    Rows for jobs no longer stored are dropped unless they carry a user decision or notes.
+    """
+    jobs_rows = _jobs_sheet(db, include_filtered)
+    jobs_rows.extend(_orphan_decision_rows(db, Path(path)))
     xlsx.write_xlsx(path, {
-        "Jobs": _jobs_sheet(db, include_filtered),
+        "Jobs": jobs_rows,
         "Applications": _applications_sheet(db),
         "Companies": _companies_sheet(db),
     })
@@ -371,7 +420,9 @@ class DecisionReport:
     applied: int = 0
     notes_updated: int = 0
     apps_updated: int = 0
-    unknown: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)  # lines worth showing to the user
+    stale_ids: list[str] = field(default_factory=list)  # de-duplicated ids of jobs no longer stored (verbose)
+    stale_with_decision: list[str] = field(default_factory=list)  # subset carrying a decision/notes
 
 
 _DECISIONS = {
@@ -409,21 +460,41 @@ def import_decisions(db: Database, path: str | Path) -> DecisionReport:
     jobs = _find_sheet(sheets, "Jobs")
     if jobs:
         _apply_job_rows(db, _sheet_dicts(jobs), report)
+        _summarize_stale(report)
     apps = _find_sheet(sheets, "Applications")
     if apps:
         _apply_application_rows(db, _sheet_dicts(apps), report)
     return report
 
 
+def _summarize_stale(report: DecisionReport) -> None:
+    """One summary line for rows whose job is gone, plus one line if any carry a decision."""
+    if report.stale_ids:
+        report.unknown.append(
+            f"{len(report.stale_ids)} workbook rows refer to jobs no longer stored; ignored"
+        )
+    if report.stale_with_decision:
+        report.unknown.append(
+            f"{len(report.stale_with_decision)} of those carry a decision or notes that could not "
+            "be applied; the rows are kept in the workbook"
+        )
+
+
 def _apply_job_rows(db: Database, rows: list[dict[str, str]], report: DecisionReport) -> None:
     today = date.today()
+    stale: set[str] = set()
     for row in rows:
         job_id = row.get("jobid", "").strip()
         if not job_id:
             continue
         state = db.get_job(job_id)
         if state is None:
-            report.unknown.append(f"job {job_id}: not in database")
+            if job_id not in stale:
+                stale.add(job_id)
+                report.stale_ids.append(job_id)
+            if (row.get("decision", "").strip() or row.get("usernotes", "").strip()) \
+                    and job_id not in report.stale_with_decision:
+                report.stale_with_decision.append(job_id)
             continue
 
         decision = row.get("decision", "").strip().lower()

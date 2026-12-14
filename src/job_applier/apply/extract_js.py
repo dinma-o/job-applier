@@ -23,8 +23,27 @@ _EXTRACT_JS = r"""
     var r = el.getBoundingClientRect(), cs = window.getComputedStyle(el);
     return cs.visibility !== "hidden" && cs.display !== "none" && (r.width > 0 || r.height > 0);
   }
+  // Open shadow roots only (closed roots are invisible to scripts): every element in document order,
+  // each host's shadow content right after the host. Ids are scoped per root, so look them up in the control's root.
+  function deepAll(sel, root) {
+    var out = [];
+    (function walk(r) {
+      var all = r.querySelectorAll("*"), i, e;
+      for (i = 0; i < all.length; i++) {
+        e = all[i];
+        try { if (e.matches(sel)) { out.push(e); } } catch (err) { return; }
+        if (e.shadowRoot) { walk(e.shadowRoot); }
+      }
+    })(root || document);
+    return out;
+  }
+  function byId(el, id) {
+    var r = el.getRootNode ? el.getRootNode() : document;
+    return (r && r.getElementById ? r.getElementById(id) : null) || document.getElementById(id);
+  }
+  function inShadow(el) { var r = el.getRootNode && el.getRootNode(); return !!(r && r.host); }
   function uniq(sel) {
-    try { return document.querySelectorAll(sel).length === 1; } catch (e) { return false; }
+    try { return deepAll(sel).length === 1; } catch (e) { return false; }
   }
   function selectorFor(el) {
     if (el.id) {
@@ -48,47 +67,98 @@ _EXTRACT_JS = r"""
       parts.unshift(node.tagName.toLowerCase() + ":nth-of-type(" + idx + ")");
       node = node.parentElement;
     }
+    if (inShadow(el)) {
+      // Playwright CSS pierces open shadow roots; the path starts at the root's first child. Add the host when ambiguous.
+      var inner = parts.join(" > ");
+      return uniq(inner) ? inner : selectorFor(el.getRootNode().host) + " " + inner;
+    }
     return "body > " + parts.join(" > ");
   }
-  function labelOf(el) {
+  // ---- label text hygiene: icons, hidden helpers, required markers, generic placeholders
+  var reqSeen = false;
+  var GENERIC = /^(type (your|a) (response|answer|here)|type here|enter (your )?(response|answer|text)|your (response|answer)|select\s*(one|\.\.\.|…)?|select an? (option|answer)|choose( one| an option)?(\.\.\.|…)?|please select|search|search\.\.\.|yes required|no required|(select one )?required|month|day|year|mm|dd|yyyy|\.\.\.|[\s\/\-.,:;|]+)$/i;
+  function tidy(s) {
+    var t = text(s).replace(/\bSVGs? not supported by this browser\.?/gi, " ");
+    t = text(t);
+    var prev;
+    do {
+      prev = t;
+      t = t.replace(/\s*\(\s*required\s*\)\s*$/i, "").replace(/\s*[*✱∗]+\s*$/, "")
+           .replace(/(^|\s)required\s*$/i, "").replace(/^\s*[*✱]+\s*/, "");
+      if (t !== prev) { reqSeen = true; }
+    } while (t !== prev);
+    return text(t);
+  }
+  function isGeneric(s) { var t = tidy(s); return !t || GENERIC.test(t); }
+  // text of a node without icons (svg and its <title>), styles/scripts, aria-hidden bits, nested controls
+  function nodeText(n) {
+    if (!n) { return ""; }
+    var c = n.cloneNode(true);
+    Array.prototype.forEach.call(c.querySelectorAll(
+      'svg, style, script, noscript, template, select, textarea, input, [aria-hidden="true"], [hidden], i[class*="icon"], span[class*="icon"]'),
+      function (x) { if (x.parentNode) { x.parentNode.removeChild(x); } });
+    return tidy(c.textContent);
+  }
+  function labelFor(el) {
     var out = "", i;
     if (el.labels && el.labels.length) {
-      for (i = 0; i < el.labels.length; i++) { out += " " + el.labels[i].textContent; }
+      for (i = 0; i < el.labels.length; i++) { out += " " + nodeText(el.labels[i]); }
     }
-    if (!text(out) && el.getAttribute("aria-labelledby")) {
+    if (isGeneric(out) && el.getAttribute("aria-labelledby")) {
+      var o2 = "";
       el.getAttribute("aria-labelledby").split(/\s+/).forEach(function (id) {
-        var n = document.getElementById(id);
-        if (n) { out += " " + n.textContent; }
+        var n = byId(el, id);
+        if (n) { o2 += " " + nodeText(n); }
       });
+      if (!isGeneric(o2)) { out = o2; }
     }
-    if (!text(out)) { out = el.getAttribute("aria-label") || ""; }
-    if (!text(out)) {
+    if (isGeneric(out)) {
       var wrap = el.closest("label");
-      if (wrap) { out = wrap.textContent; }
+      if (wrap) { var w = nodeText(wrap); if (!isGeneric(w)) { out = w; } }
     }
-    if (!text(out)) { out = el.getAttribute("placeholder") || ""; }
-    return text(out).replace(/\s*\*\s*$/, "");
+    return isGeneric(out) ? "" : tidy(out);
+  }
+  function labelOf(el) {
+    return labelFor(el) || tidy(el.getAttribute("aria-label")) || tidy(el.getAttribute("placeholder"));
+  }
+  function describedBy(el) {
+    var ids = (el.getAttribute("aria-describedby") || "").split(/\s+/), out = "";
+    ids.forEach(function (id) { var n = id && byId(el, id); if (n && !out) { var t = nodeText(n); if (!isGeneric(t) && t.length < 200) { out = t; } } });
+    return out;
+  }
+  function hasControl(n) {
+    return !!(n.matches && n.matches("input, select, textarea, button")) ||
+      !!n.querySelector('input:not([type="hidden"]), select, textarea');
   }
   function groupLabel(el) {
     var fs = el.closest("fieldset");
     if (fs) {
       var lg = fs.querySelector("legend");
-      if (lg && text(lg.textContent)) { return text(lg.textContent).replace(/\s*\*\s*$/, ""); }
+      var lt = lg && nodeText(lg);
+      if (lt && !isGeneric(lt)) { return lt; }
     }
     var g = el.closest('[role="radiogroup"],[role="group"]');
     if (g) {
-      var al = g.getAttribute("aria-label");
-      if (al) { return text(al); }
+      var al = tidy(g.getAttribute("aria-label"));
+      if (al && !isGeneric(al)) { return al; }
       var lb = g.getAttribute("aria-labelledby");
-      var n = lb && document.getElementById(lb.split(/\s+/)[0]);
-      if (n) { return text(n.textContent).replace(/\s*\*\s*$/, ""); }
+      var n = lb && byId(el, lb.split(/\s+/)[0]);
+      var nt = n && nodeText(n);
+      if (nt && !isGeneric(nt)) { return nt; }
     }
-    var p = el.parentElement, hops = 0;
-    while (p && hops < 4) {
-      var prev = p.previousElementSibling;
-      if (prev && /^(label|legend|p|div|span|h\d)$/i.test(prev.tagName) &&
-          text(prev.textContent).length > 0 && text(prev.textContent).length < 200) {
-        return text(prev.textContent).replace(/\s*\*\s*$/, "");
+    return blockAbove(el);
+  }
+  // nearest preceding question-like text block within the field's container
+  function blockAbove(el) {
+    var p = el, hops = 0;
+    while (p && p !== document.body && hops < 5) {
+      var prev = p.previousElementSibling, steps = 0;
+      while (prev && steps < 3) {
+        if (/^(label|legend|p|div|span|h\d|dt|strong|b)$/i.test(prev.tagName) && !hasControl(prev)) {
+          var t = nodeText(prev);
+          if (t && t.length < 250 && !isGeneric(t)) { return t; }
+        } else if (hasControl(prev)) { break; }
+        prev = prev.previousElementSibling; steps++;
       }
       p = p.parentElement; hops++;
     }
@@ -102,11 +172,11 @@ _EXTRACT_JS = r"""
     while (c && hops < 6) {
       var ctl = c.querySelectorAll('button[aria-haspopup="listbox"], input:not([type="hidden"]), select, textarea');
       if (ctl.length <= (maxCtl || 2)) {
-        var lines = String(c.innerText || "").split("\n").map(text).filter(function (t) {
-          return t && t !== own && !/^(select one|required|month|day|year|mm|dd|yyyy|current value.*|\d{1,4}|[mdy]{2,4}([\/\-.][mdy]{2,4})*)$/i.test(t) && !/^[\/\-.,:\s]+$/.test(t) &&
+        var lines = String(c.innerText || "").split("\n").map(tidy).filter(function (t) {
+          return t && t !== own && !GENERIC.test(t) && !/^(current value.*|\d{1,4}|[mdy]{2,4}([\/\-.][mdy]{2,4})*)$/i.test(t) && !/^[\/\-.,:\s]+$/.test(t) &&
                  !/^error\b/i.test(t);
         });
-        if (lines.length && lines[0].length < 300) { return lines[0].replace(/\s*\*\s*$/, ""); }
+        if (lines.length && lines[0].length < 300) { return lines[0]; }
       }
       c = c.parentElement; hops++;
     }
@@ -118,7 +188,7 @@ _EXTRACT_JS = r"""
   }
 
   var fields = [], seenGroups = {};
-  var nodes = document.querySelectorAll('input, select, textarea, button[aria-haspopup="listbox"]');
+  var nodes = deepAll('input, select, textarea, button[aria-haspopup="listbox"]');
   Array.prototype.forEach.call(nodes, function (el) {
     var type = (el.type || "").toLowerCase();
     // Workday's dropdowns are buttons that open a list; its page menus are buttons too (skipped)
@@ -144,15 +214,15 @@ _EXTRACT_JS = r"""
     if ((kind === "radio" || kind === "checkbox") && el.name) {
       var gk = kind + ":" + el.name;
       var peers = Array.prototype.filter.call(
-        document.querySelectorAll('input[type="' + kind + '"]'),
+        deepAll('input[type="' + kind + '"]'),
         function (n) { return n.name === el.name; });
       if (peers.length > 1) {
         if (seenGroups[gk]) { return; }
         seenGroups[gk] = true;
         fields.push({
           selector: 'input[type="' + kind + '"][name="' + el.name.replace(/"/g, '\\"') + '"]',
-          kind: kind, label: groupLabel(el) || labelOf(el), name: el.name,
-          required: peers.some(isRequired),
+          kind: kind, label: (reqSeen = false, groupLabel(el) || labelOf(el)), name: el.name,
+          required: peers.some(isRequired) || reqSeen,
           options: peers.map(function (n) { return labelOf(n) || n.value; }),
           max_length: -1
         });
@@ -164,23 +234,27 @@ _EXTRACT_JS = r"""
       options = Array.prototype.map.call(el.options, function (o) { return text(o.text); })
         .filter(function (t) { return t && !/^(select|choose|please select|--)/i.test(t); });
     }
-    var lbl = labelOf(el) || groupLabel(el) || el.name || "";
-    // A button's own name is its current value ("Yes Required") when no <label for> names it: use the question beside it.
-    // date parts ("Month", "Day", "Year") are named by the question around them
-    if (/^(month|day|year)$/i.test(lbl)) {
-      var dq = containerLabel(el, 6);
-      if (dq) { lbl = dq + " " + lbl; }
+    reqSeen = false;
+    var aria = tidy(el.getAttribute("aria-label")), ph = tidy(el.getAttribute("placeholder"));
+    var lbl = labelFor(el) || (isGeneric(aria) ? "" : aria) || groupLabel(el) ||
+      (isGeneric(ph) ? "" : ph) || describedBy(el);
+    if (isCombo && !labelFor(el)) { lbl = containerLabel(el) || lbl; }  // the question beside a custom dropdown
+    // date parts (Month/Day/Year inputs) are named by the question around them plus the part name
+    var PART = /^(month|day|year|mm|dd|yyyy)$/i;
+    var part = PART.test(labelFor(el)) ? labelFor(el) : (PART.test(aria) ? aria : (PART.test(ph) ? ph : ""));
+    if (part || !lbl) {
+      var dq = containerLabel(el, part ? 6 : 2);
+      if (dq) { lbl = part ? dq + " " + part : dq; }
+      else if (part && !lbl) { lbl = part; }
     }
-    if (isCombo && (!lbl || /^select one\b/i.test(lbl) || !(el.labels && el.labels.length))) {
-      lbl = containerLabel(el) || lbl;
-    }
+    if (!lbl) { lbl = (isGeneric(aria) ? "" : aria) || aria || ph || el.name || ""; }
     if (kind === "file" && /^(attach|upload|choose|browse|select file|enter manually|drop)/i.test(lbl)) {
       lbl = groupLabel(el) || lbl;  // "Attach" says nothing; the heading above it says Resume/CV or Cover Letter
     }
     fields.push({
       selector: selectorFor(el), kind: kind,
       label: lbl,
-      name: el.name || "", required: isRequired(el), options: options,
+      name: el.name || "", required: isRequired(el) || reqSeen, options: options,
       max_length: el.maxLength > 0 ? el.maxLength : -1
     });
   });

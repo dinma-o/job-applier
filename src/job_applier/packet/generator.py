@@ -20,6 +20,7 @@ from ..scoring import scorer
 from ..textutil import strip_citations, truncate
 from ..validation import ValidationError, from_dict
 from . import guidance, latex, prompts
+from .export import write_job_summary
 from .faithfulness import build_vocabulary, check_rewrite
 from .models import BulletRewrites, CoverAndPoints, FaithfulnessResult, InterviewPrep, Packet
 from .render import write_packet
@@ -103,6 +104,10 @@ def generate_packet(
     )
     path = write_packet(settings, packet, job, company, score, profile)
     db.set_packet_path(job_id, str(path))
+    try:  # posting.txt + match.md beside the resume; best effort, never loses the packet
+        write_job_summary(settings, job, company.name if company else job.company_id, score)
+    except (OSError, ValueError) as e:
+        log.warning("job folder summary skipped: %s", e)
     if settings.resume.latex:
         # After the core files and the DB record, so a template problem never loses a packet.
         try:

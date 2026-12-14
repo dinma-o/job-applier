@@ -387,7 +387,9 @@ class IngestLifecycleTests(IngestTestBase):
         bad = mkjob("Backend Engineer", cid="missing-company")  # FK violation on insert
         good = mkjob("Backend Engineer", cid="beta")
         fetcher = FakeFetcher({"acme": [[bad]], "beta": [[good]]})
-        report = self.run_ingest(fetcher)
+        with self.assertLogs("job_applier.pipeline.ingest", level="ERROR") as logs:
+            report = self.run_ingest(fetcher)
+        self.assertIn("ingest failed for acme", logs.output[0])
         self.assertEqual([c for c, _ in report.companies_failed], ["acme"])
         self.assertEqual(self.stage(good), Stage.PASSED_FILTER)
 

@@ -303,7 +303,8 @@ class WorkbookRoundTripTests(unittest.TestCase):
         self._edit("Jobs", "job_id", "acme:greenhouse:ghost", "decision", "skip")
         rep = sync.import_decisions(self.db, self.path)
         self.assertEqual((rep.shortlisted, rep.skipped, rep.applied, rep.notes_updated), (1, 1, 1, 1))
-        self.assertEqual(len(rep.unknown), 1)
+        self.assertEqual(len(rep.unknown), 2)  # summary + "carries a decision" line
+        self.assertEqual(rep.stale_with_decision, ["acme:greenhouse:ghost"])
         self.assertEqual(self.db.get_job(self.a.job_id).stage, Stage.SHORTLISTED)
         self.assertEqual(self.db.get_job(self.b.job_id).stage, Stage.SKIPPED)
         self.assertEqual(self.db.get_job(self.c.job_id).user_notes, "=call them")
@@ -330,6 +331,32 @@ class WorkbookRoundTripTests(unittest.TestCase):
         self.assertTrue(any("invalid status" in u for u in rep.unknown))
         app = self.db.get_application(self.c.job_id)
         self.assertEqual((app.status, app.contact), (AppStatus.INTERVIEW, "kim@example.com"))
+
+    def test_stale_rows_summarized_and_decisions_preserved(self):
+        sync.export_workbook(self.db, self.path)
+        for i in range(3):  # no decision: reported once, dropped on rewrite
+            self._edit("Jobs", "job_id", f"gone:workday:/job/{i}", "title", "Old")
+        self._edit("Jobs", "job_id", "gone:workday:/job/keep", "decision", "shortlist")
+        self._edit("Jobs", "job_id", "gone:workday:/job/note", "user_notes", "call them")
+        rep = sync.import_decisions(self.db, self.path)
+        self.assertEqual(len(rep.stale_ids), 5)
+        self.assertEqual(sorted(rep.stale_with_decision),
+                         ["gone:workday:/job/keep", "gone:workday:/job/note"])
+        self.assertEqual(sum("no longer stored" in u for u in rep.unknown), 1)
+        self.assertIn("5 workbook rows refer to jobs no longer stored; ignored", rep.unknown)
+        self.assertFalse(any("not in database" in u for u in rep.unknown))
+        sync.export_workbook(self.db, self.path)
+        rows = vals(read_xlsx(self.path)["Jobs"])
+        ids = {r[0]: r for r in rows[1:]}
+        self.assertIn("gone:workday:/job/keep", ids)
+        self.assertIn("gone:workday:/job/note", ids)
+        self.assertFalse(any(f"gone:workday:/job/{i}" in ids for i in range(3)))
+        self.assertEqual(ids["gone:workday:/job/keep"][1], "shortlist")
+        self.assertEqual(ids["gone:workday:/job/note"][-1], "call them")
+        rep2 = sync.import_decisions(self.db, self.path)
+        self.assertEqual(len(rep2.stale_ids), 2)
+        sync.export_workbook(self.db, self.path)
+        self.assertEqual(len(read_xlsx(self.path)["Jobs"]), len(rows))
 
     def test_companies_tab(self):
         self.db.upsert_company(Company("z", "Z", careers_url="https://z.example", ats_type=AtsType.LEVER,

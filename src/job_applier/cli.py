@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -20,11 +21,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config
+from .llm.base import LLMRateLimited
 from .db import Database
 from .llm.base import LLMError, LLMUnavailable
 from .models import AppStatus, QueueReason, QueueStatus, Stage, Tier
 from .net import HttpClient
-from .packet import guidance, latex
+from .packet import export, guidance, latex
 from .packet.latex import CompileResult, LatexError
 
 log = logging.getLogger("job_applier")
@@ -286,7 +288,50 @@ def cmd_refilter(ctx: Context) -> int:
     return 0
 
 
+def _cmd_rescore(ctx: Context) -> int:
+    from .scoring.scorer import rescore_stale
+
+    a = ctx.args
+    tiers = ("fit", "stretch") if a.tier == "all" else (a.tier,)
+    kw = dict(max_input_chars=ctx.settings.llm.max_input_chars, tiers=tiers, limit=a.limit,
+              max_per_run=ctx.settings.llm.max_scored_per_run)
+    if a.dry_run:
+        r = rescore_stale(ctx.db, None, ctx.profile(), ctx.criteria(), dry_run=True, **kw)
+        typ, worst = r.est_calls
+        print(f"Dry run: {r.candidates} job(s) scored under an older prompt ({'+'.join(tiers)}); "
+              f"{r.selected} would be re-scored this run ({r.deferred} deferred).")
+        print(f"Estimated model calls: ~{typ} typical, up to {worst} with repairs. No model was called.")
+        return 0
+    r = rescore_stale(ctx.db, ctx.llm("score"), ctx.profile(), ctx.criteria(), **kw)
+    print(f"Re-scored {r.rescored} of {r.selected} job(s) ({r.deferred} deferred to a later run)")
+    moves: dict[tuple[str, str], int] = {}
+    for c in r.changes:
+        moves[(c.old_tier, c.new_tier)] = moves.get((c.old_tier, c.new_tier), 0) + 1
+    print(f"  tier changed: {len(r.tier_changed)}")
+    for (o, n), k in sorted(moves.items()):
+        print(f"    {o:8} -> {n:8} {k}{'' if o != n else '  (unchanged)'}")
+    if r.dropped:
+        print("  dropped:")
+        for c in r.dropped:
+            print(f"    {job_ref(c.job_id)}  {c.old_tier} {c.old_pct:.0%} -> {c.new_tier} {c.new_pct:.0%}")
+    for job_id, err in r.failed:
+        print(f"  ! {job_ref(job_id)}: {err}")
+    if r.stopped_reason:
+        print(f"  stopped early: {r.stopped_reason}")
+    return 0
+
+
 def cmd_score(ctx: Context) -> int:
+    if getattr(ctx.args, "retier", False):
+        from .scoring.scorer import retier
+
+        changes = retier(ctx.db, ctx.profile(), ctx.criteria())
+        print(f"Re-derived tiers from stored scores (no model calls): {len(changes)} changed")
+        for jid, old_t, new_t, old_p, new_p in changes:
+            print(f"  {job_ref(jid)}  {old_t} {old_p:.0%} -> {new_t} {new_p:.0%}")
+        return 0
+    if getattr(ctx.args, "rescore", False):
+        return _cmd_rescore(ctx)
     report = _run_score(ctx, limit=ctx.args.limit)
     _print_score_report(report)
     return 0
@@ -296,7 +341,8 @@ def _run_score(ctx: Context, *, limit: int | None):
     from .pipeline.ingest import enrich_missing
     from .scoring.scorer import score_pending
 
-    enriched, missing = enrich_missing(ctx.db, ctx.http())
+    enriched, missing = enrich_missing(ctx.db, ctx.http(),
+                                      browser_limit=ctx.settings.ingest.browser_enrich_per_run)
     if enriched or missing:
         print(f"Descriptions: fetched {enriched} missing, {missing} still unavailable")
     ctx.description_summary = (enriched, missing)
@@ -335,6 +381,9 @@ def _run_sync(ctx: Context) -> None:
           f"{rep.notes_updated} notes, {rep.apps_updated} application updates")
     for item in rep.unknown:
         print(f"  ! {item}")
+    if getattr(ctx.args, "verbose", False):
+        for job_id in rep.stale_ids:
+            print(f"    stale: {job_id}")
     export_workbook(ctx.db, path, include_filtered=getattr(ctx.args, "include_filtered", False))
     print(f"Wrote {path}")
 
@@ -511,6 +560,27 @@ def _run_dashboard(ctx: Context, *, notify: bool = False) -> Path | None:
         except (OSError, subprocess.SubprocessError) as e:
             log.warning("notification failed: %s", type(e).__name__)
     return path
+
+
+def cmd_track_sync(ctx: Context) -> int:
+    from .mailtrack import track
+
+    print(track.cmd_track_sync(ctx.db, dict(os.environ)))
+    return 0
+
+
+def cmd_track_review(ctx: Context) -> int:
+    from .mailtrack import track
+
+    print(track.cmd_track_review(ctx.db))
+    return 0
+
+
+def cmd_track_match(ctx: Context) -> int:
+    from .mailtrack import track
+
+    print(track.cmd_track_match(ctx.db, ctx.args.message_id, ctx.args.job_ref_or_id))
+    return 0
 
 
 def cmd_dashboard(ctx: Context) -> int:
@@ -739,14 +809,26 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
     jid = job.job_id
     company = ctx.db.get_company(job.company_id)
     name = company.name if company else job.company_id
+
+    def _q(status, **kw):
+        """Set the queue status and keep the job folder's application.json in step (best effort)."""
+        ctx.db.set_queue(jid, status, **kw)
+        try:
+            aa.sync_status(ctx.db, s, state, name)
+        except Exception:  # noqa: BLE001 - a status file must never break an application run
+            log.debug("could not update application.json for %s", jid, exc_info=True)
     print(f"\n[{i}/{n}] {name} - {job.title}  (ref {job_ref(jid)}, match {(state.match_pct or 0):.0%})")
     if _already_applied(ctx, jid):
         return
     try:
         prepared = _prepare_for(ctx, state, llm, reuse=reuse)
+    except LLMRateLimited as e:
+        # the model provider is busy or briefly down: not this job's fault, so it does not use up one of its tries
+        print(f"  provider busy ({_short_error(e)}); left for the next run")
+        return
     except Exception as e:  # noqa: BLE001 - one job's prepare problem must not stop the batch
         print(f"  skipped: {_short_error(e)}")
-        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.PREPARE_FAILED, detail=_short_error(e))
+        _q(QueueStatus.FAILED, reason=QueueReason.PREPARE_FAILED, detail=_short_error(e))
         return
     for kind, path in prepared.exported.items():
         print(f"  {kind}: {path}")
@@ -757,13 +839,23 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
     url = aa.application_url(job, company)
     if not url:
         print("  no application URL; apply by hand with the packet")
-        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.NO_URL, detail="no application URL")
+        _q(QueueStatus.FAILED, reason=QueueReason.NO_URL, detail="no application URL")
         return
 
     def make_plan(snapshot):
+        cover_path = prepared.exported.get("cover")
+        try:
+            cover_note = Path(cover_path).read_text(encoding="utf-8") if cover_path else ""
+        except OSError:
+            cover_note = ""
         plan = build_plan(snapshot, job=job, company=company, profile=ctx.profile(),
-                          bank=load_bank(s.path(s.paths.answer_bank)), llm=apply_llm, resume_path=prepared.pdf)
+                          bank=load_bank(s.path(s.paths.answer_bank)), llm=apply_llm, resume_path=prepared.pdf,
+                          cover_note=cover_note)
         save_plan(plan, s)
+        try:
+            export.write_fill_plan(s, job, name, plan)
+        except Exception:  # noqa: BLE001
+            log.debug("could not write fill-plan.md", exc_info=True)
         return plan
 
     def approve(summary):
@@ -804,34 +896,34 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
     try:
         result = run_application(
             url, s.path(s.auto.browser_profile), make_plan, resume_pdf=prepared.pdf,
-            screenshot_path=prepared.folder / "filled.png", approve=approve_cb,
+            screenshot_path=export.job_folder(s, job, name) / "filled.png", approve=approve_cb,
             hold=hold_cb, headless=ctx.args.headless, learn=None if unattended else learn_cb,
             assist=assist_cb, unattended=unattended,
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")
-        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.BROWSER_ERROR, detail=_short_error(e))
+        _q(QueueStatus.FAILED, reason=QueueReason.BROWSER_ERROR, detail=_short_error(e))
         return
     print(f"  result: {result.status}" + (f" ({result.reason})" if result.reason else ""))
     for note in result.summary.notes:
         print(f"  note: {note}")
     detail = "; ".join(result.summary.notes[-2:])
     if result.status == "failed":
-        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=result.reason or QueueReason.BROWSER_ERROR,
+        _q(QueueStatus.FAILED, reason=result.reason or QueueReason.BROWSER_ERROR,
                          detail=detail or result.reason or "failed")
         print("  failed; it will be retried on a later run (up to the [auto] max_attempts cap)")
         return
     if unattended and result.status in ("held", "submit_unconfirmed"):
         # cannot happen unattended, but never ask a question if it does
-        ctx.db.set_queue(jid, QueueStatus.NEEDS_HUMAN, reason=QueueReason.STUCK, detail=detail or result.status)
+        _q(QueueStatus.NEEDS_HUMAN, reason=QueueReason.STUCK, detail=detail or result.status)
         print("  parked: needs you; handle it with `./run review`")
         return
     if result.status == "needs_human":
-        ctx.db.set_queue(jid, QueueStatus.NEEDS_HUMAN, reason=result.reason, detail=detail)
+        _q(QueueStatus.NEEDS_HUMAN, reason=result.reason, detail=detail)
         print("  parked: needs you; handle it with `./run review`")
         return
     if result.status == "ready_to_review":
-        ctx.db.set_queue(jid, QueueStatus.READY_TO_REVIEW, detail=detail)
+        _q(QueueStatus.READY_TO_REVIEW, detail=detail)
         print("  filled and ready: `./run review` to look it over and decide")
         return
     done = result.status == "submitted"
@@ -841,17 +933,17 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         done = input(f"  {q} [y/N]: ").strip().lower() == "y"
     if done:
         aa.record_applied(ctx.db, state, prepared, "auto-filled via ./run autoapply")
-        ctx.db.set_queue(jid, QueueStatus.SUBMITTED)
+        _q(QueueStatus.SUBMITTED)
         print("  tracked as applied")
     elif result.status == "skipped":
-        ctx.db.set_queue(jid, QueueStatus.SKIPPED)
+        _q(QueueStatus.SKIPPED)
     elif result.status == "closed":
-        ctx.db.set_queue(jid, QueueStatus.FAILED, reason=QueueReason.CLOSED, detail=detail)
+        _q(QueueStatus.FAILED, reason=QueueReason.CLOSED, detail=detail)
     elif result.status in ("needs_login", "no_form"):
-        ctx.db.set_queue(jid, QueueStatus.NEEDS_HUMAN,
+        _q(QueueStatus.NEEDS_HUMAN,
                          reason=QueueReason.LOGIN if result.status == "needs_login" else QueueReason.NO_FORM, detail=detail)
     else:
-        ctx.db.set_queue(jid, QueueStatus.HELD, detail=detail)
+        _q(QueueStatus.HELD, detail=detail)
 
 
 def _apply_all(ctx: Context, states, *, unattended: bool, reuse: bool = False) -> int:
@@ -894,6 +986,17 @@ def cmd_autoapply(ctx: Context) -> int:
         print("No eligible jobs (FIT, not applied). Run `./run score` first, or pass refs.")
         return 0
     return _apply_all(ctx, states, unattended=bool(ctx.args.unattended))
+
+
+def cmd_probe(ctx: Context) -> int:
+    """Read-only measurement of how many application pages the form automation can handle."""
+    from .apply import probe
+    from .apply.answer_bank import load_bank
+
+    a = ctx.args
+    return probe.run_command(
+        ctx.db, ctx.profile(), load_bank(ctx.settings.path(ctx.settings.paths.answer_bank)), ref_of=job_ref,
+        limit=a.limit, ats=a.ats or "", tier=a.tier, seed=a.seed, json_path=a.json or "", compare_path=a.compare or "", refs=a.refs or "")
 
 
 def _review_requeue(ctx: Context) -> int:
@@ -943,6 +1046,11 @@ def build_parser() -> argparse.ArgumentParser:
     def add_provider(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--provider", help="override [llm] provider for this run (fake, ollama, gemini, ...)")
 
+    add("track-sync", cmd_track_sync, "read job emails from your Gmail tracker feed and update application status")
+    add("track-review", cmd_track_review, "list tracker emails that matched no job, and the last sync status")
+    sp = add("track-match", cmd_track_match, "link one tracker email to a job")
+    sp.add_argument("message_id")
+    sp.add_argument("job_ref_or_id", help="the job's id (see ./run show)")
     sp = add("dashboard", cmd_dashboard, "write data/dashboard/index.html (today's view) and open it")
     sp.add_argument("--no-open", action="store_true", help="write the page but do not open it")
     add("init", cmd_init, "create config/profile.toml and data/")
@@ -966,6 +1074,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("score", cmd_score, "LLM-score jobs that passed the filter (fit / stretch / skip)")
     sp.add_argument("--limit", type=int)
+    sp.add_argument("--retier", action="store_true",
+                    help="re-derive tiers from stored scores after a rule change (no model calls)")
+    sp.add_argument("--rescore", action="store_true",
+                    help="re-score fit/stretch jobs scored under an older prompt version")
+    sp.add_argument("--tier", choices=["fit", "stretch", "all"], default="all", help="with --rescore")
+    sp.add_argument("--dry-run", action="store_true", help="with --rescore: count only, no model calls")
     add_provider(sp)
 
     sp = add("sync", cmd_sync, "read your decisions from data/workbook.xlsx, then rewrite it")
@@ -1046,6 +1160,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("daily", cmd_daily, "fetch, score, sync and digest in one go (for launchd/cron)")
     sp.add_argument("--score-limit", type=int, default=None)
     add_provider(sp)
+
+    sp = add("probe", cmd_probe, "read-only check of how many open jobs' application forms the automation can handle")
+    sp.add_argument("--limit", type=int, default=30, help="jobs to visit (default 30, hard max 60)")
+    sp.add_argument("--ats", help="only this ATS: greenhouse, lever, ashby, workday, smartrecruiters, workable, browser")
+    sp.add_argument("--tier", choices=["fit", "stretch", "any"], default="any")
+    sp.add_argument("--seed", type=int, default=0, help="sampling seed (same seed, same sample)")
+    sp.add_argument("--compare", help="a previous --json file: report improved/regressed/unchanged per job and ATS")
+    sp.add_argument("--refs", help="re-probe these jobs: a previous --json file, or comma-separated refs")
+    sp.add_argument("--json", help="also write results (companies, refs, reason codes only) to this path")
 
     ap = sub.add_parser("apply", help="human-in-the-loop form filling (never submits)")
     asub = ap.add_subparsers(dest="apply_command", required=True, metavar="<step>")

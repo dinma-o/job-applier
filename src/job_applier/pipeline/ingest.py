@@ -17,9 +17,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from ..config import IngestSettings
 from ..db import SUSPECT_ZERO, Database
+from ..fetchers._common import RateLimitedError
 from ..fetchers.base import Fetcher
 from ..fetchers.browser import BrowserFallbackFetcher, start_shared_renderer, stop_shared_renderer
 from ..fetchers.registry import get_fetcher
@@ -40,6 +42,7 @@ class IngestReport:
     passed_filter: int = 0
     filtered_out: int = 0
     enriched: int = 0
+    enrich_rate_limited: int = 0  # descriptions skipped on HTTP 429; retried on the next run
     dropped_location: int = 0
     canary_warnings: list[str] = field(default_factory=list)
     skipped_schedule: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why)
@@ -54,6 +57,8 @@ class IngestReport:
             f"Filter: {self.passed_filter} passed, {self.filtered_out} filtered out"
             f" ({self.enriched} descriptions fetched)",
         ]
+        if self.enrich_rate_limited:
+            lines.append(f"Descriptions rate limited (HTTP 429), left for the next run: {self.enrich_rate_limited}")
         if self.dropped_location:
             lines.append(f"Not stored (location outside criteria): {self.dropped_location}")
         if self.skipped_no_url:
@@ -76,6 +81,9 @@ class IngestReport:
 _API_TYPES = frozenset({AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.WORKDAY})
 RETRY_COOLDOWN_SECONDS = 20.0  # let a rate limit (HTTP 429) cool down before the second try
 RETRY_SPACING_SECONDS = 3.0
+RETRY_COOLDOWN_WORKDAY_SECONDS = 90.0  # Workday limits per host for minutes: wait longer before its second try
+RETRY_SPACING_WORKDAY_SECONDS = 8.0
+_sleep = time.sleep  # indirection so tests can run the retry pass without waiting
 SUSPECT_ZERO_LIMIT = 3  # this many 'suddenly empty' runs in a row and the empty board is believed
 
 
@@ -208,10 +216,12 @@ def ingest_all(
                     _safe_apply(db, http, criteria, ingest_settings, fetched, now, report, enrich_pool)
             if retry:
                 log.info("retrying %d rate-limited companies one at a time", len(retry))
-                time.sleep(RETRY_COOLDOWN_SECONDS)
+                _sleep(RETRY_COOLDOWN_WORKDAY_SECONDS if any(c.ats_type == AtsType.WORKDAY for c in retry)
+                       else RETRY_COOLDOWN_SECONDS)
                 for company in retry:
                     _safe_apply(db, http, criteria, ingest_settings, _fetch_one(company, http, criteria, gates), now, report, enrich_pool)
-                    time.sleep(RETRY_SPACING_SECONDS)
+                    _sleep(RETRY_SPACING_WORKDAY_SECONDS if company.ats_type == AtsType.WORKDAY
+                           else RETRY_SPACING_SECONDS)
     finally:
         if service is not None:
             stop_shared_renderer(service)
@@ -347,6 +357,8 @@ def _triage_company(db, http, criteria, fetcher, company, now, report, enrich_po
     for state, (enriched, err) in zip(pending, results):
         job = state.job
         if err is not None:
+            if isinstance(err, RateLimitedError):
+                report.enrich_rate_limited += 1  # not a permanent failure: enrich_missing/next run retries it
             log.warning("enrich failed for %s: %s", job.job_id, err)
             _settle(db, criteria, job, True, "", report)  # keep the job; it still passes on list data
             continue
@@ -394,23 +406,71 @@ def _iso(now: datetime) -> str:
 ENRICH_PAUSE_SECONDS = 2.0
 
 
-def enrich_missing(db: Database, http: HttpClient, *, now: datetime | None = None) -> tuple[int, int]:
+BROWSER_ENRICH_PER_RUN = 60  # default for [ingest] browser_enrich_per_run
+
+
+@dataclass
+class EnrichReport:
+    """What one ``enrich_missing`` run did, with the reasons for jobs that stay without text."""
+
+    enriched: int = 0
+    missing: int = 0
+    reasons: dict[str, int] = field(default_factory=dict)  # no_text | wall | listing | rate_limited | over_cap | unsupported
+    browser_attempts: int = 0
+
+    def count(self, reason: str) -> None:
+        self.missing += 1
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+    def summary(self) -> str:
+        why = ", ".join(f"{k} {v}" for k, v in sorted(self.reasons.items())) or "none"
+        return f"descriptions: {self.enriched} fetched, {self.missing} still missing ({why}); browser pages tried {self.browser_attempts}"
+
+
+LAST_ENRICH_REPORT: EnrichReport | None = None  # the most recent run, for callers that want the breakdown
+
+
+def _title_priority(title: str, terms: list[str]) -> int:
+    low = title.lower()
+    return sum(1 for t in terms if t and t.lower() in low)
+
+
+def enrich_missing(
+    db: Database,
+    http: HttpClient,
+    *,
+    now: datetime | None = None,
+    browser_limit: int | None = None,
+    priority_terms: list[str] | None = None,
+    report: EnrichReport | None = None,
+) -> tuple[int, int]:
     """Fetch descriptions for live jobs that have none (an earlier enrich failed).
 
     Scores made from an empty description are meaningless, so those scores are
     cleared and the job returns to PASSED_FILTER (only if you had not decided on it).
-    Returns (enriched, still_missing).
+    Jobs on browser-only sites are read at most ``browser_limit`` per run (default 60), those whose title
+    matches ``priority_terms`` (the owner's title keywords) first, then by company and recency; the rest
+    wait for the next run. Returns (enriched, still_missing); the per-reason breakdown goes to ``report``
+    (and ``LAST_ENRICH_REPORT``).
     """
+    global LAST_ENRICH_REPORT
     now = now or datetime.now(timezone.utc)
-    enriched = missing = 0
+    rep = report if report is not None else EnrichReport()
+    LAST_ENRICH_REPORT = rep
+    cap = BROWSER_ENRICH_PER_RUN if browser_limit is None else max(0, browser_limit)
+    terms = priority_terms or []
     fetchers: dict[str, Fetcher | None] = {}
-    for state in db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED]):
+    pending = [s for s in db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED])
+               if not s.job.description_text.strip()]
+    pending.sort(key=lambda s: (-_title_priority(s.job.title, terms), s.job.company_id, _neg(s.last_seen)))
+    shared_urls: dict[str, int] = {}
+    for s in pending:  # one URL for many jobs is a list of openings, not a posting
+        shared_urls[s.job.url] = shared_urls.get(s.job.url, 0) + 1
+    for state in pending:
         job = state.job
-        if job.description_text.strip():
-            continue
         company = db.get_company(job.company_id)
         if company is None:
-            missing += 1
+            rep.count("unsupported")
             continue
         if company.company_id not in fetchers:
             try:
@@ -419,23 +479,59 @@ def enrich_missing(db: Database, http: HttpClient, *, now: datetime | None = Non
                 fetchers[company.company_id] = None
         fetcher = fetchers[company.company_id]
         if fetcher is None or not hasattr(fetcher, "enrich"):
-            missing += 1
+            rep.count("unsupported")
             continue
+        is_browser = isinstance(fetcher, BrowserFallbackFetcher) and job.source == "browser"
+        if is_browser:
+            if rep.browser_attempts >= cap:
+                rep.count("over_cap")
+                continue
+            if shared_urls.get(job.url, 0) > 1 and not _has_own_page(job):
+                rep.count("listing")
+                continue
+            rep.browser_attempts += 1
         new = None
-        for attempt in range(4):  # Workday answers bursts with HTTP 429: pause and retry
-            time.sleep(ENRICH_PAUSE_SECONDS * (attempt + 1) if attempt else ENRICH_PAUSE_SECONDS)
+        if company.ats_type == AtsType.WORKDAY:
+            # The Workday fetcher paces itself per host (Retry-After, adaptive delay, bounded retries).
+            # A 429 that survives that is simply left for the next run: it counts as 'still unavailable'.
             try:
                 new = fetcher.enrich(job, company, http)
-                break
             except Exception as e:
-                if "429" not in str(e) or attempt == 3:
-                    log.warning("enrich failed for %s: %s", job.job_id, e)
+                log.warning("enrich failed for %s: %s", job.job_id, e)
+                rep.count("rate_limited" if "429" in str(e) else "no_text")
+                continue
+        else:
+            reason = "no_text"
+            for attempt in range(4):  # other hosts: pause and retry on HTTP 429
+                _sleep(ENRICH_PAUSE_SECONDS * (attempt + 1) if attempt else ENRICH_PAUSE_SECONDS)
+                try:
+                    new = fetcher.enrich(job, company, http)
                     break
-        if new is None:
-            missing += 1
+                except Exception as e:
+                    reason = getattr(e, "reason", "") or ("rate_limited" if "429" in str(e) else "no_text")
+                    if "429" not in str(e) or attempt == 3:
+                        log.warning("enrich failed for %s: %s", job.job_id, e)
+                        break
+            if new is None:
+                rep.count(reason)
+                continue
+        if not new.description_text.strip():  # the fetcher returned the job unchanged
+            rep.count("no_text")
             continue
         db.upsert_seen_jobs([new], now=_iso(now))
-        enriched += 1
+        rep.enriched += 1
         if state.score_json:  # scored without a description: discard the score
             db.clear_score(job.job_id)
-    return enriched, missing
+    log.info(rep.summary())
+    return rep.enriched, rep.missing
+
+
+def _neg(ts: str) -> tuple[int, ...]:
+    """Sort key putting the most recent timestamp first (ISO strings: compare by negated code points)."""
+    return tuple(-ord(c) for c in ts)
+
+
+def _has_own_page(job: Job) -> bool:
+    """A shared URL is still fine when the job id can build its own page (HiBob, UKG boards)."""
+    host = (urlsplit(job.url).hostname or "").lower()
+    return host.endswith(".careers.hibob.com") or host.startswith("recruiting.ultipro.")

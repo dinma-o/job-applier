@@ -25,6 +25,7 @@ workers = 6                   # companies fetched at once (1 = one after another
 workday_concurrency = 2       # Workday tenants hit at once; they answer bursts with HTTP 429
 browser_workers = 3           # headless Chromium instances; each company gets its own tab
 enrich_workers = 3            # job descriptions downloaded at once
+browser_enrich_per_run = 60   # at most this many posting pages read per `score` run for jobs on browser-only sites (0 = none); the rest wait for the next run
 # --- schedule: OFF. Every company is checked on every run. (Set scheduled = true to re-render careers sites
 # that need a browser only every few days; `./run fetch --force` ignores the schedule for one run.)
 scheduled = false
@@ -134,7 +135,7 @@ timeout = 300.0
 
 # ------------------------------------------------------------------------ autoapply
 [auto]
-resume_dir = "resume"          # named resume PDFs/TeX are copied here
+resume_dir = "resume"          # one folder per job: resume/<company>/<role> (<ref>)/
 min_match_pct = 0.8            # auto-apply to FIT jobs at or above this match
 include_stretch = true          # also apply to STRETCH jobs: a reach costs nothing
 stretch_min_match_pct = 0.5   # ...at or above this match (STRETCH scores run about 0.5 to 0.7)

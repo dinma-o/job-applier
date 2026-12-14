@@ -1,0 +1,52 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Synthetic remote-search comboboxes</title>
+<style>.select__menu{border:1px solid #888;width:320px}.select__option{padding:3px}.select__control{width:320px;border:1px solid #444}</style>
+</head><body>
+<h1>Education (synthetic form)</h1>
+<!-- Each combobox mimics react-select with a remote index: nothing is listed until something is typed
+     (preload=false), results arrive after DELAY ms, and the server only matches substrings of the option text. -->
+<div id="host"></div>
+<script>
+window.DELAY = 500;
+window.DATA = {
+  school: {preload: false, options: ["Waterloo, University of", "Ottawa, University of", "Example University", "Example University of Technology", "Other"]},
+  degree: {preload: true,  options: ["High School", "Associate's Degree", "Bachelor's Degree", "Master's Degree", "Doctor of Philosophy (Ph.D.)", "Other"]},
+  discipline: {preload: false, options: ["Computer Engineering", "Computer Science", "Computer Software Engineering", "Mathematics", "Other"]},
+  city: {preload: false, options: ["Toronto, Ontario, Canada", "London, Ontario, Canada", "London, United Kingdom", "Portland, Maine", "Portland, Oregon"]},
+};
+function build(id, label) {
+  const host = document.getElementById('host');
+  const wrap = document.createElement('div');
+  wrap.innerHTML = '<label for="' + id + '">' + label + '</label><div><div class="select__control"><div class="sv"></div>' +
+    '<input id="' + id + '" role="combobox" aria-autocomplete="list" autocomplete="off"></div><div class="menuhost"></div></div>';
+  host.appendChild(wrap);
+  const input = wrap.querySelector('input'), menuhost = wrap.querySelector('.menuhost'), sv = wrap.querySelector('.sv');
+  let timer = null, seq = 0;
+  function render(list) {
+    menuhost.innerHTML = '';
+    if (!list.length) return;
+    const menu = document.createElement('div'); menu.className = 'select__menu';
+    list.forEach((t, n) => {
+      const o = document.createElement('div'); o.className = 'select__option'; o.id = 'react-select-' + id + '-option-' + n;
+      o.setAttribute('role', 'option'); o.textContent = t;
+      o.addEventListener('click', () => { sv.className = 'select__single-value'; sv.textContent = t; input.value = ''; menuhost.innerHTML = ''; });
+      menu.appendChild(o);
+    });
+    menuhost.appendChild(menu);
+  }
+  function search() {
+    const q = input.value.trim().toLowerCase(), d = window.DATA[id], my = ++seq;
+    clearTimeout(timer);
+    if (!q && !d.preload) { render([]); return; }
+    menuhost.innerHTML = '<div class="select__menu-notice--loading">Loading...</div>';
+    timer = setTimeout(() => {
+      if (my !== seq) return;
+      render(d.options.filter(t => !q || t.toLowerCase().includes(q)));
+    }, window.DELAY);
+  }
+  input.addEventListener('input', search);
+  input.addEventListener('focus', search);
+  input.addEventListener('click', search);
+}
+build('school', 'School'); build('degree', 'Degree'); build('discipline', 'Discipline'); build('city', 'Location (City)');
+</script></body></html>

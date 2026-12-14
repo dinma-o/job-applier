@@ -123,7 +123,9 @@ class HttpClient:
         max_bytes: int = DEFAULT_MAX_BYTES,
         allow_private: bool = False,
         user_agent: str = USER_AGENT,
+        retry_statuses: frozenset[int] | set[int] = frozenset(RETRY_STATUSES),
     ):
+        self.retry_statuses = set(retry_statuses)
         self.timeout = timeout
         self.retries = retries
         self.backoff = backoff
@@ -139,6 +141,15 @@ class HttpClient:
         )
 
     # -- public API ------------------------------------------------------------
+
+    def without_429_retry(self) -> "HttpClient":
+        """A view of this client that hands HTTP 429 straight back to the caller (which paces itself).
+
+        Shares the per-host throttle state, so politeness spacing still applies across both views."""
+        import copy
+        view = copy.copy(self)
+        view.retry_statuses = self.retry_statuses - {429}
+        return view
 
     def get(
         self,
@@ -188,7 +199,7 @@ class HttpClient:
                     )
             except urllib.error.HTTPError as e:
                 # 4xx/5xx still carry a useful response; retry only the transient ones.
-                if e.code in RETRY_STATUSES and attempt < self.retries:
+                if e.code in self.retry_statuses and attempt < self.retries:
                     attempt += 1
                     self._sleep_before_retry(attempt, e.headers.get("Retry-After"))
                     continue
@@ -245,6 +256,9 @@ def _retry_after_seconds(value: str | None) -> float | None:
     if when.tzinfo is None:
         return None
     return max(0.0, when.timestamp() - time.time())
+
+
+parse_retry_after = _retry_after_seconds  # public name: seconds from a Retry-After header, or None
 
 
 def _read_capped(resp: Any, limit: int, url: str) -> bytes:

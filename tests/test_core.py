@@ -237,3 +237,31 @@ class ConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DescriptionKeptTests(unittest.TestCase):
+    """A listing-only re-fetch must not erase a description that was fetched earlier."""
+
+    def setUp(self):
+        self.db = Database(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.upsert_company(Company(company_id="acme", name="Acme"))
+
+    def test_empty_refetch_keeps_the_stored_text(self):
+        job = _job(1)
+        self.db.upsert_seen_jobs([job])
+        self.db.set_description(job.job_id, "Real posting text") if hasattr(self.db, "set_description") else \
+            self.db.upsert_seen_jobs([_with_text(job, "Real posting text")])
+        self.db.upsert_seen_jobs([job])  # the next fetch returns no description
+        self.assertEqual(self.db.get_job(job.job_id).job.description_text, "Real posting text")
+
+    def test_a_new_description_replaces_the_old_one(self):
+        job = _job(2)
+        self.db.upsert_seen_jobs([_with_text(job, "old text")])
+        self.db.upsert_seen_jobs([_with_text(job, "new text")])
+        self.assertEqual(self.db.get_job(job.job_id).job.description_text, "new text")
+
+
+def _with_text(job: Job, text: str) -> Job:
+    from dataclasses import replace as _replace
+    return _replace(job, description_text=text)

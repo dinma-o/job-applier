@@ -34,7 +34,8 @@ def load_profile() -> Profile:
 def req(text="x", status=ReqStatus.MET, required=True, ids=None, dealbreaker=False):
     return RequirementAssessment(
         requirement=text, required=required, status=status,
-        evidence_bullet_ids=ids or [], evidence="e", dealbreaker=dealbreaker,
+        # default: a MET item cites a real bullet (code downgrades uncited MET); pass ids=[] to override
+        evidence_bullet_ids=(["northwind-1"] if ids is None and status == ReqStatus.MET else (ids or [])), evidence="e", dealbreaker=dealbreaker,
     )
 
 
@@ -51,7 +52,7 @@ class StubLLM:
         self.answers = answers
         self.calls: list[dict] = []
 
-    def call_json(self, *, task, prompt_version, system, user, result_type, cache_parts, max_tokens=4096):
+    def call_json(self, *, task, prompt_version, system, user, result_type, cache_parts, max_tokens=4096, max_repairs=None):
         self.calls.append(dict(task=task, user=user, system=system, cache_parts=cache_parts))
         ans = self.answers[task]
         if callable(ans):
@@ -126,20 +127,20 @@ class SanitizeTests(unittest.TestCase):
     def test_met_without_valid_evidence_downgraded(self):
         a = assess(req("Experience with Kubernetes operators", ids=["ghost-1"]))
         out, notes = scorer.sanitize_assessment(a, self.profile)
-        self.assertEqual(out.requirements[0].status, ReqStatus.PARTIAL)
+        self.assertEqual(out.requirements[0].status, ReqStatus.GAP)
         self.assertTrue(any("downgraded: no evidence" in n for n in notes))
 
-    def test_met_kept_when_skill_in_requirement(self):
-        a = assess(req("Strong C# skills"), req("Docker experience"))
+    def test_skill_listed_without_bullet_is_only_partial(self):
+        a = assess(req("Strong C# skills", ids=[]), req("Docker experience", ids=[]))
         out, notes = scorer.sanitize_assessment(a, self.profile)
-        self.assertEqual([r.status for r in out.requirements], [ReqStatus.MET, ReqStatus.MET])
-        self.assertEqual(notes, [])
+        self.assertEqual([r.status for r in out.requirements], [ReqStatus.PARTIAL, ReqStatus.PARTIAL])
+        self.assertEqual(len(notes), 2)
 
     def test_skill_match_is_whole_word(self):
         # "C" is not a profile skill, and "C#" must not be matched by a plain "SQL" substring rule
-        a = assess(req("Experience with NoSQLish stores"))
+        a = assess(req("Experience with NoSQLish stores", ids=[]))
         out, _ = scorer.sanitize_assessment(a, self.profile)
-        self.assertEqual(out.requirements[0].status, ReqStatus.PARTIAL)
+        self.assertEqual(out.requirements[0].status, ReqStatus.GAP)
 
     def test_input_not_mutated(self):
         a = assess(req("K8s", ids=["bad"]))
@@ -157,14 +158,14 @@ class ScoreJobTests(unittest.TestCase):
     def setUp(self):
         self.profile = load_profile()
         self.crit = Criteria()
-        self.good = assess(req("C# services", ids=["northwind-1"]), req("Docker"))
+        self.good = assess(req("C# services", ids=["northwind-1"]), req("Docker", ids=["northwind-1"]))
 
     def test_basic(self):
         llm = StubLLM({"score": self.good})
         r = scorer.score_job(llm, make_job(), None, self.profile, self.crit, max_input_chars=10000)
         self.assertEqual(r.tier, Tier.FIT)
         self.assertEqual(r.model, "stub:test")
-        self.assertEqual(r.prompt_version, "score-v1")
+        self.assertEqual(r.prompt_version, "score-v2")
         self.assertEqual(r.profile_hash, self.profile.version_hash())
         self.assertEqual(llm.calls[0]["cache_parts"], ["acme:greenhouse:1", self.profile.version_hash()])
         self.assertIn("<job_posting>", llm.calls[0]["user"])
@@ -212,7 +213,7 @@ class ScorePendingTests(unittest.TestCase):
         order: list[str] = []
 
         def answer(_n):
-            return assess(req("C#"))
+            return assess(req("C#", ids=["northwind-1"]))
 
         llm = StubLLM({"score": answer})
         rep = self.run_pending(llm)
@@ -227,13 +228,13 @@ class ScorePendingTests(unittest.TestCase):
     def test_limit(self):
         for i in range(3):
             self.add("ca", i)
-        rep = self.run_pending(StubLLM({"score": assess(req("C#"))}), limit=2)
+        rep = self.run_pending(StubLLM({"score": assess(req("C#", ids=["northwind-1"]))}), limit=2)
         self.assertEqual(rep.scored, 2)
 
     def test_budget_exceeded_stops(self):
         for i in range(3):
             self.add("ca", i)
-        llm = StubLLM({"score": lambda n: assess(req("C#")) if n == 1 else LLMBudgetExceeded("daily cap")})
+        llm = StubLLM({"score": lambda n: assess(req("C#", ids=["northwind-1"])) if n == 1 else LLMBudgetExceeded("daily cap")})
         rep = self.run_pending(llm)
         self.assertEqual(rep.scored, 1)
         self.assertEqual(len(llm.calls), 2)
@@ -252,7 +253,7 @@ class ScorePendingTests(unittest.TestCase):
     def test_other_error_continues(self):
         for i in range(3):
             self.add("ca", i)
-        llm = StubLLM({"score": lambda n: LLMBadOutput("bad json") if n == 2 else assess(req("C#"))})
+        llm = StubLLM({"score": lambda n: LLMBadOutput("bad json") if n == 2 else assess(req("C#", ids=["northwind-1"]))})
         rep = self.run_pending(llm)
         self.assertEqual(rep.scored, 2)
         self.assertEqual(len(rep.failed), 1)
@@ -263,7 +264,7 @@ class ScorePendingTests(unittest.TestCase):
         shortlisted = self.add("ca", 1, stage=Stage.SHORTLISTED)
         skipped = self.add("ca", 2, stage=Stage.SKIPPED)
         pending = self.add("ca", 3)
-        llm = StubLLM({"score": assess(req("C#"))})
+        llm = StubLLM({"score": assess(req("C#", ids=["northwind-1"]))})
         rep = self.run_pending(llm)
         self.assertEqual(rep.scored, 1)
         self.assertEqual(self.db.get_job(shortlisted).stage, Stage.SHORTLISTED)

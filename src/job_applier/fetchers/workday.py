@@ -19,12 +19,13 @@ from __future__ import annotations
 import dataclasses
 import logging
 import re
+import threading
 from datetime import date, datetime, timedelta, timezone
 
 from ..models import AtsType, Company, Job
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
-from ._common import as_str, config_value, get_json
+from ._common import HostPacer, RateLimitedError, as_str, config_value
 from .base import FetchError, FetchResult
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,40 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$")
 _HOST_SUFFIXES = (".myworkdayjobs.com", ".myworkdaysite.com")
 # externalPath is untrusted and gets appended to a URL: allow only path characters.
 _PATH_RE = re.compile(r"^/[A-Za-z0-9._~%+,()=@-]+(/[A-Za-z0-9._~%+,()=@-]+)*$")
+
+
+FIRST_REQUEST_RETRIES = 5  # a 429 on a company's first search: backoff + retry this many times...
+FIRST_REQUEST_BUDGET = 300.0  # ...but never spend more than this many seconds on it
+LATER_PAGE_RETRIES = 1  # mid-pagination 429: one patient retry, else keep the partial list
+LATER_PAGE_BUDGET = 60.0
+DETAIL_RETRIES = 2
+DETAIL_BUDGET = 90.0
+
+_pacer_lock = threading.Lock()
+
+
+def pacer_for(http) -> HostPacer:
+    """The HostPacer shared by everything using this HttpClient (one per run), created on first use."""
+    with _pacer_lock:
+        pacer = getattr(http, "_workday_pacer", None)
+        if pacer is None:
+            pacer = HostPacer()
+            try:
+                http._workday_pacer = pacer
+            except AttributeError:
+                pass
+        return pacer
+
+
+def set_pacer(http, pacer: HostPacer) -> None:
+    """Install a specific pacer (tests inject fake sleep/clock/jitter this way)."""
+    http._workday_pacer = pacer
+
+
+def _no_429_retry(http):
+    """HttpClient retries 429 on its own, quickly; the pacer does it properly, so hand 429s straight back."""
+    view = getattr(http, "without_429_retry", None)
+    return view() if callable(view) else http
 
 
 class WorkdayFetcher:
@@ -54,11 +89,13 @@ class WorkdayFetcher:
         by_path: dict[str, Job] = {}
         terms = list(search_terms) or [""]
 
-        first = _page(http, url, {}, terms[0], 0, label=label)  # also tells us which facets exist
+        ctx = _Ctx(http, host, tenant)
+        first = _page(ctx, url, {}, terms[0], 0, label=label, retries=FIRST_REQUEST_RETRIES,
+                      budget=FIRST_REQUEST_BUDGET)  # also tells us which facets exist
         facet = _canada_facet(first)
         partial = False
         if facet:
-            postings, partial = _paged(http, url, {facet[0]: [facet[1]]}, "", label=label, first=None)
+            postings, partial = _paged(ctx, url, {facet[0]: [facet[1]]}, "", label=label, first=None)
             mode = "canada facet"
             for posting in postings:
                 job = _to_job(company, host, site, posting, today)
@@ -69,7 +106,7 @@ class WorkdayFetcher:
             errors: list[str] = []
             for i, term in enumerate(terms):
                 try:
-                    postings, term_partial = _paged(http, url, {}, term, label=label, first=first if i == 0 else None)
+                    postings, term_partial = _paged(ctx, url, {}, term, label=label, first=first if i == 0 else None)
                 except FetchError as e:
                     errors.append(str(e))
                     partial = True
@@ -89,12 +126,23 @@ class WorkdayFetcher:
         path = job.source_job_id
         if not _PATH_RE.fullmatch(path) or ".." in path:
             raise FetchError(f"workday {tenant}: unsafe job path {path!r}")
-        data = get_json(
-            http,
-            f"https://{host}/wday/cxs/{tenant}/{site}{path}",
-            what=f"workday {tenant} detail",
-            headers={"Accept": "application/json"},
-        )
+        pacer = pacer_for(http)
+        if pacer.is_tripped(host):
+            raise RateLimitedError(f"workday {tenant} detail: HTTP 429, host cooling down (left for the next run)")
+        what = f"workday {tenant} detail"
+        durl = f"https://{host}/wday/cxs/{tenant}/{site}{path}"
+        raw = _no_429_retry(http)
+        try:
+            resp = pacer.request(host, tenant, lambda: raw.get(durl, headers={"Accept": "application/json"}),
+                                 retries=DETAIL_RETRIES, budget=DETAIL_BUDGET)
+            if resp.status == 429:
+                raise RateLimitedError(f"{what}: HTTP 429 for {durl} (rate limited; left for the next run)")
+            resp.raise_for_status()
+            data = resp.json()
+        except HttpError as e:
+            raise FetchError(f"{what}: {e}") from e
+        except ValueError as e:
+            raise FetchError(f"{what}: response is not valid JSON ({e})") from e
         info = data.get("jobPostingInfo") if isinstance(data, dict) else None
         if not isinstance(info, dict):
             raise FetchError(f"workday {tenant} detail: no jobPostingInfo")
@@ -124,10 +172,21 @@ def _config(company: Company) -> tuple[str, str, str]:
 FACET_MAX_PAGES = 25  # 500 Canadian postings; more than that is reported as a partial list
 
 
-def _page(http: HttpClient, url: str, facets: dict, term: str, page: int, *, label: str) -> dict:
+class _Ctx:
+    """What a list request needs: the client plus the Workday host/tenant that key the pacer."""
+
+    def __init__(self, http, host: str, tenant: str) -> None:
+        self.http, self.host, self.tenant = http, host, tenant
+        self.raw = _no_429_retry(http)
+        self.pacer = pacer_for(http)
+
+
+def _page(ctx: _Ctx, url: str, facets: dict, term: str, page: int, *, label: str,
+          retries: int = 0, budget: float = 0.0) -> dict:
     payload = {"appliedFacets": facets, "limit": PAGE_SIZE, "offset": page * PAGE_SIZE, "searchText": term}
     try:
-        resp = http.post_json(url, payload)
+        resp = ctx.pacer.request(ctx.host, ctx.tenant, lambda: ctx.raw.post_json(url, payload),
+                                 retries=retries, budget=budget)
         resp.raise_for_status()
         data = resp.json()
     except HttpError as e:
@@ -139,7 +198,7 @@ def _page(http: HttpClient, url: str, facets: dict, term: str, page: int, *, lab
     return data
 
 
-def _paged(http: HttpClient, url: str, facets: dict, term: str, *, label: str, first: dict | None,
+def _paged(ctx: _Ctx, url: str, facets: dict, term: str, *, label: str, first: dict | None,
            max_pages: int | None = None) -> tuple[list[dict], bool]:
     """Postings for one query, paging until a short page. Returns (postings, partial).
 
@@ -149,7 +208,14 @@ def _paged(http: HttpClient, url: str, facets: dict, term: str, *, label: str, f
     out: list[dict] = []
     for page in range(cap):
         try:
-            data = first if (page == 0 and first is not None) else _page(http, url, facets, term, page, label=label)
+            if page == 0 and first is not None:
+                data = first
+            elif page == 0:  # the first request of this query; the very first of the company got its retries
+                data = _page(ctx, url, facets, term, page, label=label, retries=FIRST_REQUEST_RETRIES if facets else 0,
+                             budget=FIRST_REQUEST_BUDGET)
+            else:
+                data = _page(ctx, url, facets, term, page, label=label, retries=LATER_PAGE_RETRIES,
+                             budget=LATER_PAGE_BUDGET)
         except FetchError:
             if not out:
                 raise

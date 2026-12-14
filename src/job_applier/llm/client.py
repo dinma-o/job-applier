@@ -50,6 +50,7 @@ class LLMClient:
         usage_log_path: Path,
         *,
         max_rate_limit_retries: int = 6,
+        max_repairs: int = 1,
         sleep: Callable[[float], None] = time.sleep,
     ):
         self.provider = provider
@@ -57,6 +58,7 @@ class LLMClient:
         self.limiter = limiter
         self.usage_log_path = Path(usage_log_path)
         self.max_rate_limit_retries = max_rate_limit_retries
+        self.max_repairs = max_repairs  # default repair rounds after invalid JSON
         self._sleep = sleep
 
     @property
@@ -75,6 +77,7 @@ class LLMClient:
         result_type: type[T],
         cache_parts: list[str],
         max_tokens: int = 4096,
+        max_repairs: int | None = None,
     ) -> T:
         self._guard_size(system, user)
         schema = schema_of(result_type)
@@ -95,27 +98,29 @@ class LLMClient:
 
         messages = [LLMMessage("user", user)]
         resp = self._call_provider(task, full_system, messages, schema, max_tokens)
-        try:
-            obj = from_dict(result_type, extract_json(resp.text))
-            self._log_usage(task, resp, ok=True)
-        except ValidationError as first:
-            self._log_usage(task, resp, ok=False, error_type="ValidationError")
-            messages = [
-                *messages,
-                LLMMessage("assistant", resp.text),
-                LLMMessage(
-                    "user",
-                    f"Your previous reply was not valid: {self._describe(first, resp)}. "
-                    "Reply again with ONLY the corrected JSON object.",
-                ),
-            ]
-            resp = self._call_provider(task, full_system, messages, schema, max_tokens)
+        repairs_left = max(0, self.max_repairs if max_repairs is None else max_repairs)
+        while True:
             try:
                 obj = from_dict(result_type, extract_json(resp.text))
-            except ValidationError as second:
+                self._log_usage(task, resp, ok=True)
+                break
+            except ValidationError as err:
                 self._log_usage(task, resp, ok=False, error_type="ValidationError")
-                raise LLMBadOutput(f"{task}: model output failed validation: {second}") from None
-            self._log_usage(task, resp, ok=True)
+                if repairs_left <= 0:
+                    raise LLMBadOutput(f"{task}: model output failed validation: {err}") from None
+                repairs_left -= 1  # every repair is a real provider call: it spends budget
+                messages = [
+                    *messages,
+                    LLMMessage("assistant", resp.text),
+                    LLMMessage(
+                        "user",
+                        f"Your previous reply was not valid: it failed validation: "
+                        f"{self._describe(err, resp)}. Reply with the full JSON object "
+                        "(every required field) and nothing else.",
+                    ),
+                ]
+                resp = self._call_provider(task, full_system, messages, schema, max_tokens)
+        # Only a reply that validated is cached; invalid ones never reach this line.
         self.cache.put(key, resp.text, task=task, model=self.model_label)
         return obj
 

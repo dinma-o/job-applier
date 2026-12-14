@@ -220,3 +220,31 @@ def _location(value: Any) -> str:
         if text:
             out.append(text)
     return "; ".join(dict.fromkeys(out))
+
+
+def jsonld_description(html_text: str, title: str = "") -> str:
+    """Plain text of the JobPosting ``description`` in a page's JSON-LD ("" when there is none).
+
+    The field is HTML, often entity-escaped (``&lt;p&gt;``), sometimes twice. A page that lists several
+    postings is only trusted when one of them has the wanted ``title``; a single posting is taken as is."""
+    postings: list[dict] = []
+    for raw in _scan(html_text).blocks:
+        try:
+            postings += _find_postings(json.loads(raw), 0)
+        except ValueError:
+            continue
+    texts = [(as_str(p.get("title") or p.get("name")), _description_text(as_str(p.get("description")))) for p in postings]
+    texts = [(t, d) for t, d in texts if d]
+    if len(texts) > 1:
+        want = " ".join(title.lower().split())
+        texts = [(t, d) for t, d in texts if want and " ".join(t.lower().split()) == want]
+    return texts[0][1] if texts else ""
+
+
+def _description_text(raw: str) -> str:
+    import html as _html
+
+    for _ in range(2):  # escaped once or twice
+        if "&lt;" in raw or "&amp;lt;" in raw:
+            raw = _html.unescape(raw)
+    return html_to_text(raw)

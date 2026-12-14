@@ -379,10 +379,11 @@ class BrowserEnrichTests(unittest.TestCase):
         from job_applier.fetchers.browser import BrowserFallbackFetcher
         co = Company(company_id="acme", name="Acme", careers_url="https://acme.example/careers")
         job = replace(mkjob("Backend Engineer", sid="x1"), source="browser", url="https://acme.example/jobs/1234/dev")
-        ld = ('<script type="application/ld+json">{"@type":"JobPosting","title":"Backend Engineer","description":"<p>Build APIs in Python</p>"}</script>')
+        long_text = "You will design and run services for our customers every day with a team that reviews your work. " * 4
+        ld = ('<script type="application/ld+json">{"@type":"JobPosting","title":"Backend Engineer","description":"<p>Build APIs in Python. ' + long_text + 'Requirements: experience.</p>"}</script>')
         out = BrowserFallbackFetcher().enrich(job, co, FakeHttp({job.url: ld}))
         self.assertIn("Build APIs in Python", out.description_text)
-        main = "<nav>Menu Menu</nav><main>" + "<p>You will design services and own reliability.</p>" * 20 + "</main><footer>Cookies</footer>"
+        main = "<nav>Menu Menu</nav><main>" + "<p>You will design services and own reliability for the whole platform with your team.</p>" * 20 + "</main><footer>Cookies</footer>"
         out = BrowserFallbackFetcher().enrich(job, co, FakeHttp({job.url: main}))
         self.assertIn("design services", out.description_text)
         self.assertNotIn("Cookies", out.description_text)

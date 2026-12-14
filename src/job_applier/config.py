@@ -86,6 +86,8 @@ class IngestSettings:
     workday_concurrency: int = 2  # Workday tenants hit at once (they answer bursts with HTTP 429)
     browser_workers: int = 3  # headless Chromium instances, each opening one tab per company
     enrich_workers: int = 3  # description downloads at once
+    # most posting pages read per run for jobs on browser-only sites (JSON-LD/HTML/headless Chromium); keeps a daily run fast, the rest wait for the next run (0 = none)
+    browser_enrich_per_run: int = 60
     # --- schedule: skip companies that cannot have changed much (off = every company, every run)
     scheduled: bool = False
     browser_days_p1: int = 2  # re-render a priority-1 careers site at most this often
@@ -145,7 +147,7 @@ class GuidanceSettings:
 class AutoSettings:
     """`./run autoapply`: automated packet building, resume export and browser filling."""
 
-    resume_dir: str = "resume"  # named PDFs/TeX copies land here
+    resume_dir: str = "resume"  # one folder per job: <company>/<role> (<ref>)/
     min_match_pct: float = 0.8  # FIT jobs at or above this match are auto-applied
     include_stretch: bool = True  # also apply to STRETCH jobs (a reach costs nothing)
     stretch_min_match_pct: float = 0.5  # ...at or above this match

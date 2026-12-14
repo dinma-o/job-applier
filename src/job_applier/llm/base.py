@@ -107,6 +107,7 @@ class JsonLLM(Protocol):
         result_type: type[T],  # LLM-safe dataclass (see models.py header)
         cache_parts: list[str],  # extra cache-key parts, e.g. [job_id, profile_hash]
         max_tokens: int = 4096,
+        max_repairs: int | None = None,  # repair rounds after invalid JSON; None = the client's default
     ) -> T: ...
 
     def call_text(

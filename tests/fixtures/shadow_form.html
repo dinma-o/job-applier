@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><head><title>Synthetic shadow form</title></head><body>
+<form id="light"><label for="note">Light note</label><input id="note" name="note" type="text"></form>
+<apply-widget></apply-widget>
+<script>
+class ApplyWidget extends HTMLElement {
+  constructor() { super(); this.attachShadow({mode: "open"}).innerHTML = `
+    <div>
+      <div class="q">Full name <svg><title>i</title>SVGs not supported by this browser.</svg></div>
+      <div><input name="full_name" required placeholder="Type here"></div>
+      <label for="em">Email address *</label><input id="em" type="email" name="email" required>
+      <label for="note">Where are you based?</label>
+      <select id="note" name="city"><option>Select...</option><option>Toronto</option><option>Ottawa</option></select>
+      <div class="q">Resume</div><div><input type="file" name="resume"></div>
+      <div><div><input type="text" aria-label="Pronouns"></div><div><input type="text" aria-label="Nickname"></div></div>
+    </div>`; }
+}
+customElements.define("apply-widget", ApplyWidget);
+</script></body></html>

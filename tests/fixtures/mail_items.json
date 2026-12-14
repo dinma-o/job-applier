@@ -1,0 +1,6 @@
+{"version": 1, "generated_at": "2027-03-02T08:00:00Z", "heartbeat": "2027-03-02T07:00:00Z", "items": [
+ {"id": "m1", "received": "2027-03-01T10:00:00Z", "domain": "greenhouse.io", "subject": "Thank you for applying to Example Corp", "snippet": "We received your application for Backend Engineer."},
+ {"id": "m2", "received": "2027-03-02T09:00:00Z", "domain": "hackerrank.com", "subject": "Coding challenge for Backend Engineer at Example Corp", "snippet": "Please complete the assessment within 5 days."},
+ {"id": "m3", "received": "2027-03-01T11:00:00Z", "domain": "mail.acmelabs.net", "subject": "Application received", "snippet": "Thanks for applying."},
+ {"id": "m4", "received": "2027-03-01T12:00:00Z", "domain": "lever.co", "subject": "Update on your application to Globex Inc", "snippet": "Unfortunately we are not moving forward."}
+]}

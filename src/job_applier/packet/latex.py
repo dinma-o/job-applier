@@ -250,17 +250,41 @@ def load_template(path: Path) -> str:
 # --------------------------------------------------------------------- rendering
 
 
+def _trim_ranking(profile: Profile, used: dict[str, str]) -> list[str]:
+    """Bullet IDs (work/project only) from most to least worth keeping.
+
+    Within an entry, tailored (rewritten) bullets come first, then profile order.
+    Across entries the ranking goes round by round: every entry's best bullet
+    (most recent entry first), then every entry's second best, and so on. Cutting
+    from the end therefore takes the deepest bullets of the oldest entries first
+    and spreads cuts instead of emptying the tail. Deterministic.
+    """
+    per_entry = []
+    for e in _ordered_experiences(profile):
+        if e.kind == "education" or not e.bullets:
+            continue
+        per_entry.append(sorted(e.bullets, key=lambda b: b.id not in used))  # stable
+    ranked: list[str] = []
+    for depth in range(max((len(x) for x in per_entry), default=0)):
+        ranked += [x[depth].id for x in per_entry if depth < len(x)]
+    return ranked
+
+
+def min_trim_bullets(profile: Profile) -> int:
+    """The fewest trimmable bullets that still leave every entry with at least one."""
+    return sum(1 for e in profile.experiences if e.kind != "education" and e.bullets)
+
+
 def _kept_bullet_ids(profile: Profile, used: dict[str, str], max_bullets: int | None) -> set[str] | None:
     """IDs of the work/project bullets to keep when trimming to ``max_bullets``.
 
-    Tailored (rewritten) bullets are kept first, then the rest in profile order.
-    Education bullets are never trimmed. None = keep everything.
+    Every entry that has bullets keeps at least one, so ``max_bullets`` is raised
+    to that floor. Education bullets are never trimmed. None = keep everything.
     """
     if max_bullets is None:
         return None
-    ranked = [b for e in _ordered_experiences(profile) if e.kind != "education" for b in e.bullets]
-    ranked.sort(key=lambda b: b.id not in used)  # stable: tailored first
-    return {b.id for b in ranked[: max(0, max_bullets)]}
+    ranked = _trim_ranking(profile, used)
+    return set(ranked[: max(max_bullets, min_trim_bullets(profile))])
 
 
 def _render_rich(profile: Profile, used: dict[str, str], keep: set[str] | None) -> str:
@@ -573,7 +597,8 @@ def self_test(
 def fit_to_page(settings: Settings, folder: Path, profile: Profile) -> CompileResult:
     """Compile; while the PDF exceeds the page limit, drop the least relevant bullet and recompile.
 
-    Tailored bullets are kept longest and education is never trimmed. Needs a
+    Tailored bullets are kept longest, cuts are spread across entries (each keeps
+    at least one bullet) and education is never trimmed. Needs a
     compile engine; the result of the last compile is returned.
     """
     result = compile_resume(settings, folder)
@@ -588,11 +613,22 @@ def fit_to_page(settings: Settings, folder: Path, profile: Profile) -> CompileRe
     rewrites = packet.bullets.rewrites
     faith = recheck_rewrites(rewrites, profile)
     total = sum(len(e.bullets) for e in profile.experiences if e.kind != "education")
-    for keep in range(total - 1, 0, -1):
+    floor = min_trim_bullets(profile)
+
+    def attempt(keep: int) -> bool:
+        nonlocal result
         write_resume_tex(settings, folder, profile, rewrites, faith, max_bullets=keep)
         result = compile_resume(settings, folder)
-        if not result.ok or result.pages is None or result.pages <= limit:
+        return not result.ok or result.pages is None or result.pages <= limit
+
+    for keep in range(total - 1, floor - 1, -1):
+        if attempt(keep):
             if result.ok:
                 result.warnings.append(f"trimmed to {keep} of {total} bullets to fit {limit} page(s)")
             return result
+    if result.ok:  # the last attempt was one bullet per entry and still too long
+        result.warnings.append(
+            f"does not fit {limit} page{'s' if limit != 1 else ''} with one bullet per entry "
+            f"(kept {floor} of {total} bullets); shorten bullets or tighten the template"
+        )
     return result

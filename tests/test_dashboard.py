@@ -93,13 +93,15 @@ class RenderTests(Base):
             self.add_job(f"Job{i}", pct=0.5)
         h = self.html()
         self.assertIn("+3 more", h)
-        self.assertEqual(h.count('class="badge'), dashboard.MATCH_CAP)
+        matches = h[h.index('id="matches"'):h.index('id="worth"')]
+        self.assertEqual(matches.count('class="badge'), dashboard.MATCH_CAP)
 
     def test_old_jobs_not_new(self):
         self.run_fetch()
         j = self.add_job("Ancient")
         self.db.conn.execute("UPDATE jobs SET first_seen=? WHERE job_id=?", (iso(NOW - timedelta(days=5)), j.job_id))
-        self.assertNotIn("Ancient", self.html())
+        h = self.html()
+        self.assertNotIn('id="matches"', h)  # not a new match (it is still offered under Worth a look)
 
     def test_needs_you_reason_and_command(self):
         j = self.add_job("Stuck One", stage=Stage.SHORTLISTED)
@@ -126,6 +128,76 @@ class RenderTests(Base):
             self.run_fetch(ok=False, company=f"c{i}", error="boom")
         h = self.html()
         self.assertIn("+2 more", h)
+
+    def test_failed_counts_only_latest_run_per_company(self):
+        self.db.upsert_company(Company(company_id="b", name="Beta"))
+        self.run_fetch(ok=False, at=NOW - timedelta(minutes=50), error="boom")
+        self.run_fetch(ok=True, at=NOW - timedelta(minutes=20))  # acme recovered
+        self.run_fetch(ok=False, company="b", at=NOW - timedelta(minutes=20), error="boom")
+        d = dashboard.collect(self.db, now=NOW)
+        self.assertEqual(d["fetch_failed_names"], ["Beta"])
+        self.assertEqual(d["fetch_problems"], 1)
+        self.assertEqual(d["fetch_ok"], 1)
+
+    def test_closed_since_last_run(self):
+        self.run_fetch()
+        old, new = self.add_job(), self.add_job()
+        self.db.conn.execute("UPDATE jobs SET is_open=0, closed_at=? WHERE job_id=?",
+                             (iso(NOW - timedelta(days=3)), old.job_id))
+        self.db.conn.execute("UPDATE jobs SET is_open=0, closed_at=? WHERE job_id=?",
+                             (iso(NOW - timedelta(minutes=5)), new.job_id))
+        self.db.conn.commit()
+        h = self.html()
+        self.assertIn("Closed since the last run</dt><dd>1<", h)
+
+    def test_mark_missing_sets_and_clears_closed_at(self):
+        j = self.add_job()
+        self.db.mark_missing("acme", set(), close_after=1)
+        self.assertIsNotNone(self.db.conn.execute("SELECT closed_at FROM jobs").fetchone()[0])
+        self.db.upsert_seen_jobs([j])
+        self.assertIsNone(self.db.conn.execute("SELECT closed_at FROM jobs").fetchone()[0])
+
+    def test_migration_adds_closed_at_to_old_db(self):
+        with tempfile.TemporaryDirectory() as t:
+            import sqlite3
+            p = Path(t) / "old.db"
+            c = sqlite3.connect(p)
+            from job_applier.db import SCHEMA
+            old = "\n".join(ln for ln in SCHEMA.splitlines() if "closed_at" not in ln)
+            c.executescript(old)
+            c.execute("INSERT INTO companies (company_id, name) VALUES ('a', 'A')")
+            c.execute("INSERT INTO jobs (job_id, company_id, source, source_job_id, title, first_seen, last_seen, is_open)"
+                      " VALUES ('x', 'a', 's', '1', 't', 'f', 'l', 0)")
+            c.commit()
+            c.close()
+            db = Database(p)
+            self.addCleanup(db.close)
+            self.assertIsNone(db.conn.execute("SELECT closed_at FROM jobs").fetchone()[0])
+
+    def test_worth_a_look_top5_excludes_queued_and_applied(self):
+        self.run_fetch()
+        jobs = [self.add_job(title=f"Role{i}", pct=0.5 + i / 100) for i in range(8)]
+        self.db.set_queue(jobs[7].job_id, "needs_human", reason="login")
+        from job_applier.models import Application
+        self.db.upsert_application(Application(application_id="a1", job_id=jobs[6].job_id, company="Acme", role="x"))
+        d = dashboard.collect(self.db, now=NOW)
+        self.assertEqual([w["title"] for w in d["worth"]], ["Role5", "Role4", "Role3", "Role2", "Role1"])
+        h = self.html()
+        self.assertIn("Worth a look", h)
+        self.assertIn("FIT", h)
+
+    def test_worth_a_look_escapes_and_hides_when_empty(self):
+        self.assertNotIn("Worth a look", self.html())
+        self.add_job(title="<script>x</script>", url="javascript:alert(1)")
+        h = self.html()
+        self.assertNotIn("<script>x", h)
+        self.assertNotIn("javascript:", h)
+
+    def test_rate_limited_shown_only_when_present(self):
+        self.run_fetch()
+        self.assertNotIn("Rate limited", self.html())
+        self.run_fetch(ok=False, error="HTTP 429 (rate limited; left for the next run)")
+        self.assertIn("Rate limited", self.html())
 
     def test_parses_and_no_script_tag(self):
         self.run_fetch()

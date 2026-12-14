@@ -8,9 +8,12 @@ Nothing here ever clicks a submit control.
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
+import unicodedata
+from dataclasses import dataclass, field
 
 from .fields import MAX_OPTIONS, FillPlan, FormSnapshot, clean_text
 
@@ -95,6 +98,200 @@ _VALUES_JS = r"""
   return out;
 }
 """
+
+
+# ============================================================== option matching (pure, offline-testable)
+#
+# The rule: select only when the option is the same thing after a conservative normalisation, or the one
+# and only option that is. Two candidates, or low confidence, means "leave it for the human".
+
+_STOP = {"of", "the", "at", "in", "and", "for"}
+_PHRASES = [  # applied to the case/accent/punctuation-folded text, longest phrases first
+    (r"bachelors? of applied science|b a sc|basc", "basc"),
+    (r"bachelors? of science|b sc|bsc|bs", "bsc"),
+    (r"bachelors? of engineering|b eng|beng|bachelors? of applied engineering", "beng"),
+    (r"bachelors? of arts|ba|b a", "ba"),
+    (r"bachelors? of commerce|bcomm|b com|bcom", "bcomm"),
+    (r"masters? of science|m sc|msc|ms", "msc"),
+    (r"masters? of engineering|m eng|meng", "meng"),
+    (r"masters? of arts|ma|m a", "ma"),
+    (r"masters? of business administration|mba", "mba"),
+    (r"doctor of philosophy|ph d|phd", "phd"),
+    (r"computing science|comp sci", "computer science"),
+]
+_PHRASE_RX = [(re.compile(r"\b(?:" + p + r")\b"), r) for p, r in _PHRASES]
+_LEVEL = {"bsc": "bachelors", "basc": "bachelors", "beng": "bachelors", "ba": "bachelors", "bcomm": "bachelors",
+          "msc": "masters", "meng": "masters", "ma": "masters", "mba": "masters", "phd": "doctorate"}
+_PROV = {"ab": "alberta", "bc": "british columbia", "mb": "manitoba", "nb": "new brunswick",
+         "nl": "newfoundland and labrador", "ns": "nova scotia", "nt": "northwest territories",
+         "nu": "nunavut", "on": "ontario", "pe": "prince edward island", "qc": "quebec", "pq": "quebec",
+         "sk": "saskatchewan", "yt": "yukon"}
+_PROV_NAMES = set(_PROV.values())
+_COUNTRIES = {"canada", "ca", "can", "usa", "us", "united states", "united states of america"}
+_GENERIC_LEVEL = {"bachelors": "bachelors degree", "masters": "masters degree", "doctorate": "doctorate degree"}
+
+
+def _fold(text: str) -> str:
+    t = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().casefold()
+    t = t.replace("&", " and ")
+    t = re.sub(r"(?<=\w)['’]s\b", "s", t)  # bachelor's -> bachelors
+    t = t.replace(".", "")                       # b.sc. -> bsc, ph.d. -> phd
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", t).split())
+
+
+def _canon_text(folded: str) -> str:
+    for rx, rep in _PHRASE_RX:
+        folded = rx.sub(rep, folded)
+    return " ".join(sorted(w for w in folded.split() if w not in _STOP))
+
+
+def _variants(text: str, inner: bool = True) -> set[str]:
+    """Canonical forms of a text: whole, without parentheses ('Doctor of Philosophy (Ph.D.)'), parenthetical alone."""
+    out = {_canon_text(_fold(text))}
+    outside = re.sub(r"\([^)]*\)", " ", text)
+    if outside != text:
+        out.add(_canon_text(_fold(outside)))
+        if inner:  # only for page options: a value's '(Co-op)' must never stand for the whole thing
+            for part in re.findall(r"\(([^)]*)\)", text):
+                out.add(_canon_text(_fold(part)))
+    out.discard("")
+    return out
+
+
+def _loc_parts(text: str) -> tuple[str, str] | None:
+    """('toronto', 'ontario') for 'Toronto, ON, Canada' / 'Toronto, Ontario'; region '' if absent.
+    None when the text has a comma part that is neither a province nor a country (so not a Canadian place)."""
+    segs = [_fold(x) for x in re.split(r"[,/]", text) if _fold(x)]
+    if not segs:
+        return None
+    city, region = segs[0], ""
+    for seg in segs[1:]:
+        if seg in _PROV:
+            region = _PROV[seg]
+        elif seg in _PROV_NAMES:
+            region = seg
+        elif seg in _COUNTRIES:
+            continue
+        else:
+            return None
+    return _canon_text(city), region
+
+
+@dataclass
+class Match:
+    status: str                       # "match" | "ambiguous" | "none"
+    option: str = ""
+    candidates: list[str] = field(default_factory=list)  # at most 3
+    reason: str = ""
+
+    def note(self) -> str:
+        if self.status == "ambiguous":
+            return "several options fit: " + " | ".join(self.candidates)
+        near = f"; closest: {' | '.join(self.candidates)}" if self.candidates else ""
+        return "option not in the list" + near
+
+
+def _closest(value: str, options: list[str]) -> list[str]:
+    want = _fold(value)
+    scored = sorted(((difflib.SequenceMatcher(None, want, _fold(o)).ratio(), o) for o in options), reverse=True)
+    return [o for r, o in scored if r >= 0.5][:3]
+
+
+def _unique(options: list[str]) -> list[str]:
+    seen: list[str] = []
+    for o in options:
+        if o not in seen:
+            seen.append(o)
+    return seen
+
+
+def _verdict(hits: list[str], reason: str, value: str, options: list[str]) -> Match | None:
+    hits = _unique(hits)
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return Match("match", hits[0], reason=reason)
+    return Match("ambiguous", candidates=hits[:3], reason=reason)
+
+
+def match_option(value: str, options: list[str]) -> Match:
+    """Which of ``options`` is ``value``? Exact after normalisation, or the single high-confidence option."""
+    options = [o for o in (" ".join(x.split()) for x in options) if o]
+    value = " ".join((value or "").split())
+    if not value or not options:
+        return Match("none")
+    # 1. same text modulo case
+    m = _verdict([o for o in options if o.casefold() == value.casefold()], "exact", value, options)
+    if m:
+        return m
+    # 2. same words after case/accent/punctuation, degree and school-name normalisation
+    want = _variants(value, inner=False)
+    m = _verdict([o for o in options if _variants(o) & want], "normalised", value, options)
+    if m:
+        return m
+    # 3. Canadian city forms: 'Toronto, ON' == 'Toronto, Ontario, Canada'; a bare city meets 'City, Province'
+    vloc = _loc_parts(value)
+    if vloc:
+        hits, same_city = [], []
+        for o in options:
+            oloc = _loc_parts(o)
+            if oloc is None:
+                if _canon_text(_fold(o.split(",")[0])) == vloc[0]:
+                    same_city.append(o)  # 'London, UK': same city name, not a province we can compare
+                continue
+            if oloc[0] == vloc[0]:
+                same_city.append(o)
+                if not vloc[1] or not oloc[1] or vloc[1] == oloc[1]:
+                    hits.append(o)
+        regions = {_loc_parts(o)[1] for o in hits}
+        if hits and not vloc[1] and (len(regions - {""}) > 1 or len(same_city) > len(hits)):
+            return Match("ambiguous", candidates=_unique(same_city)[:3], reason="city in several places")
+        if len(hits) > 1 and len(regions - {""}) <= 1:  # 'Toronto, Ontario' and 'Toronto, Ontario, Canada': one place
+            best = max(hits, key=lambda o: difflib.SequenceMatcher(None, _fold(value), _fold(o)).ratio())
+            return Match("match", best, reason="location")
+        m = _verdict(hits, "location", value, options)
+        if m:
+            return m
+    # 4. generic level: 'Bachelor of Science' with only "Bachelor's Degree" offered. The same level, not a guess.
+    levels = [w for w in _canon_text(_fold(value)).split() if w in _LEVEL]
+    if len(levels) == 1 and _only_degree_words(value):
+        generic = _canon_text(_GENERIC_LEVEL[_LEVEL[levels[0]]])
+        m = _verdict([o for o in options if generic in _variants(o, inner=True)], "generic-level", value, options)
+        if m:
+            return m
+    return Match("none", candidates=_closest(value, options), reason="no match")
+
+
+def _only_degree_words(value: str) -> bool:
+    """True when the value names a degree only ('Bachelor of Science'), not a discipline ('BSc Computer Science')."""
+    left = [w for w in _canon_text(_fold(value)).split() if w not in _LEVEL and w not in ("science", "engineering", "arts")]
+    return not left
+
+
+def search_queries(value: str) -> list[str]:
+    """What to type into a remote-search box, most specific first. The full 'Toronto, ON, Canada' finds
+    nothing in a server index of 'Toronto, Ontario, Canada', so also try the city, and a school's key words."""
+    value = " ".join(value.split())
+    if "," in value:  # a place: the full text, then the city alone
+        return _dedupe([value, value.split(",")[0].strip()])
+    out = [value]
+    words = [w for w in value.split() if _fold(w) not in _STOP | {"university", "college", "institute", "school"}]
+    if words and " ".join(words) != value:
+        out.append(" ".join(words))
+    lvl = [w for w in _canon_text(_fold(value)).split() if w in _LEVEL]
+    if len(lvl) == 1:  # degrees are spelled 'BSc', 'B.Sc.', 'Bachelor of Science', "Bachelor's Degree": search the level
+        out.append({"bachelors": "Bachelor", "masters": "Master", "doctorate": "Doctor"}[_LEVEL[lvl[0]]])
+    elif len(words) > 1:
+        out.append(words[-1] if len(words[-1]) > 3 else words[0])
+    return _dedupe(out)[:4]
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    uniq: list[str] = []
+    for q in items:
+        if q and q.casefold() not in [u.casefold() for u in uniq]:
+            uniq.append(q)
+    return uniq
 
 
 def populate_options(frame, snapshot: FormSnapshot) -> None:
@@ -212,8 +409,82 @@ def _matches(shown: str, want: str) -> bool:
                             or want in shown)
 
 
+_LOADING_JS = """
+(sel) => {
+  const el = document.querySelector(sel);
+  const root = (el && el.closest('.select__control') && el.closest('.select__control').parentElement) || document;
+  return !!root.querySelector('.select__loading-message, .select__loading-indicator, [aria-busy="true"]')
+    || /^\\s*loading/i.test((root.querySelector('.select__menu-notice--loading') || {}).textContent || '');
+}
+"""
+
+
+def _settled_options(frame, selector: str, kind: str, wait_ms: int = 3000) -> list[str]:
+    """Options of the open menu, waiting (bounded) for a remote search: loading indicator gone and the
+    list unchanged across two reads. An empty list after the wait means the search found nothing."""
+    last: list[str] | None = None
+    waited = 0
+    while True:
+        loc = _option_locators(frame, selector, kind)
+        try:
+            cur = [" ".join((loc.nth(i).inner_text() or "").split()) for i in range(min(loc.count(), 200))]
+        except Exception:
+            cur = []
+        try:
+            busy = bool(frame.evaluate(_LOADING_JS, selector))
+        except Exception:
+            busy = False
+        if not busy and cur == last and (cur or waited >= 1200):
+            return cur
+        if waited >= wait_ms:
+            return cur
+        last = cur
+        frame.wait_for_timeout(250)
+        waited += 250
+
+
+def _click_option(frame, selector: str, kind: str, text: str) -> bool:
+    opts = _option_locators(frame, selector, kind)
+    for i in range(opts.count()):
+        if " ".join((opts.nth(i).inner_text() or "").split()) == text:
+            opts.nth(i).click(timeout=3000)
+            frame.wait_for_timeout(400)
+            return True
+    return False
+
+
+def _choose_rselect(frame, selector: str, value: str, why: list[str] | None) -> bool:
+    """react-select: read the open list, then search with progressively shorter terms. Select only a
+    match that is exact after normalisation or the single high-confidence option."""
+    last = Match("none")
+    seen: list[str] = []
+    for n, query in enumerate([""] + search_queries(value)):  # "" = the unfiltered (preloaded) list
+        if query:
+            frame.locator(selector).fill("")
+            frame.locator(selector).type(query[:60], delay=15)
+        opts = _settled_options(frame, selector, "rselect", 3000 if query else 600)
+        if not opts:
+            continue
+        seen = opts
+        last = match_option(value, opts)
+        if last.status == "ambiguous":
+            break
+        if last.status == "match":
+            if _click_option(frame, selector, "rselect", last.option):
+                shown = frame.evaluate(_SHOWN_JS, selector)
+                if match_option(value, [shown]).status == "match" or _matches(shown, last.option):
+                    return True
+            break
+    if why is not None:
+        if last.status == "none" and not last.candidates and seen:
+            last.candidates = _closest(value, seen)
+        why.append(last.note() if last.status != "match" else "option not in the list")
+    return False
+
+
 def choose(frame, selector: str, value: str, why: list[str] | None = None) -> bool:
-    """Select the option whose text equals ``value``. True only if the widget shows it afterwards."""
+    """Select the option that is ``value`` (exact after normalisation, or the one clear match).
+    True only if the widget shows it afterwards. Ties and weak matches are left alone."""
     want = " ".join(value.split()).casefold()
     try:
         kind = frame.evaluate(_WIDGET_JS, selector) or "rselect"
@@ -223,29 +494,29 @@ def choose(frame, selector: str, value: str, why: list[str] | None = None) -> bo
                 return True  # already set (a default such as the phone country code)
         _open(frame, selector, kind)
         if kind == "rselect":
-            frame.locator(selector).type(value[:60], delay=15)
-            frame.wait_for_timeout(250)
+            ok = _choose_rselect(frame, selector, value, why)
+            _close_menus(frame)
+            return ok
         if kind == "wdmulti" and not _option_locators(frame, selector, kind).count():
             ok = _typeahead(frame, selector, value)  # School, Field of Study, Skills: search as you type
             _close_menus(frame)
             return ok
         for _level in range(3 if kind == "wdmulti" else 1):  # Workday prompts nest: category, then leaf
             opts = _option_locators(frame, selector, kind)
+            texts = [" ".join((opts.nth(i).inner_text() or "").split()) for i in range(opts.count())]
+            m = match_option(value, texts)
             hit = None
-            for i in range(opts.count()):
-                text = " ".join((opts.nth(i).inner_text() or "").split())
-                if text.casefold() == want:
-                    hit = opts.nth(i)
-                    break
+            if m.status == "match":
+                hit = opts.nth(texts.index(m.option))
             if hit is None:
-                if _level == 0 and kind == "wdmulti":  # not in the rendered part of the list: search for it
+                if _level == 0 and kind == "wdmulti" and m.status != "ambiguous":  # not in the rendered part: search
                     ok = _typeahead(frame, selector, value)
                     _close_menus(frame)
                     if not ok and why is not None:
                         why.append("search found no result close to it")
                     return ok
                 if why is not None:
-                    why.append("option not in the list")
+                    why.append(m.note())
                 break
             hit.click(timeout=3000)
             frame.wait_for_timeout(400)

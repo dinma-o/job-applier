@@ -1,0 +1,55 @@
+<!DOCTYPE html><html><head><title>Synthetic label patterns</title>
+<style>.sr-only{position:absolute;left:-9999px}</style></head><body>
+<form>
+<!-- Lever-style question card: heading above, placeholder is generic -->
+<ul>
+<li class="application-question custom-question">
+  <div class="application-label"><div>Why do you want to work at Example Co in Toronto?<span class="required">&#10033;</span></div></div>
+  <div class="application-field"><textarea name="cards[q1]" placeholder="Type your response" required></textarea></div>
+</li>
+<li class="application-question">
+  <div class="application-label">Describe a project you led (Required)</div>
+  <div class="application-field"><textarea id="q2" name="cards[q2]" placeholder="Type your response"></textarea></div>
+</li>
+</ul>
+
+<!-- Workable-style: label with an icon svg that has fallback text, plus a label outside the wrapper -->
+<div class="field">
+  <label for="addr">Address <svg width="12" height="12"><title>location pin</title><text>SVGs not supported by this browser.</text></svg>
+    <span aria-hidden="true">*</span></label>
+  <div class="wrap"><div><input id="addr" name="address" type="text" required></div></div>
+</div>
+<div class="field2">
+  <label>Current employer? <i class="icon-info">info</i><span class="sr-only" aria-hidden="true">tooltip text</span></label>
+  <div class="wrap"><div><input name="employer" type="text" placeholder="Type here"></div></div>
+</div>
+<fieldset>
+  <legend>Are you legally authorized to work in Canada? <svg><title>help</title>SVGs not supported by this browser.</svg> *</legend>
+  <label><input type="radio" name="auth" value="yes"> Yes</label>
+  <label><input type="radio" name="auth" value="no"> No</label>
+</fieldset>
+
+<!-- aria-labelledby beats the placeholder -->
+<div id="lbl-x">Preferred pronouns Required</div>
+<input type="text" name="pronouns" aria-labelledby="lbl-x" placeholder="Search">
+
+<!-- Greenhouse-style custom select: the visible text is "Select..." -->
+<div class="field">
+  <label class="label" for="q_visa">Will you now or in the future require visa sponsorship? *</label>
+  <div class="select__control"><div class="select__placeholder">Select...</div>
+    <input id="q_visa" role="combobox" aria-haspopup="listbox" type="text" tabindex="0"></div>
+</div>
+<!-- Same, but the label is not wired with for= -->
+<div class="field">
+  <div class="question">Which office would you prefer?</div>
+  <div class="select__control"><div class="select__placeholder">Select...</div>
+    <input role="combobox" aria-haspopup="listbox" type="text" name="office"></div>
+</div>
+<!-- Native select with a generic first option and aria-label that is generic -->
+<div class="field">
+  <p>How did you hear about us?</p>
+  <select name="source" aria-label="Select one"><option>Select...</option><option>Referral</option></select>
+</div>
+<!-- Stable selectors preserved -->
+<div><label for="fn">First name</label><input id="fn" name="first_name" data-automation-id="legalNameSection_firstName"></div>
+</form></body></html>

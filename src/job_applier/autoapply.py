@@ -18,7 +18,8 @@ from .llm.base import JsonLLM
 from .models import AppStatus, Criteria, JobState, Profile, Stage, Tier
 from .packet import latex
 from .packet.critique import RoundResult, critique_packet, improve_packet
-from .packet.export import export_resume, resume_basename
+from .packet.export import (COVER_NAME, resume_basename, export_resume, job_folder, named_pdf, write_application_json,
+                            write_cover)
 from .packet.generator import generate_packet
 from .tracker import mark_applied, shortlist
 
@@ -113,10 +114,24 @@ def prepare(
         pdf = str(exported["pdf"])
     cover = _cover_text(folder)
     if cover:
-        dst = settings.path(settings.auto.resume_dir) / f"{resume_basename(profile, name, state.job)}_cover-note.txt"
-        dst.write_text(cover, encoding="utf-8")
-        exported["cover"] = dst
+        exported["cover"] = write_cover(settings, state.job, name, cover)
+    sync_status(db, settings, state, name)
     return Prepared(folder, pdf, exported, rounds, notes)
+
+
+def sync_status(db: Database, settings: Settings, state: JobState, company_name: str = "") -> Path:
+    """(Re)write the job folder's application.json from the queue row and application record.
+    Call after any queue status change. Never marks applied=True from the queue alone."""
+    job = state.job
+    if not company_name:
+        company = db.get_company(job.company_id)
+        company_name = company.name if company else job.company_id
+    q = db.get_queue(job.job_id)
+    app = db.get_application(job.job_id)
+    return write_application_json(
+        settings, job, company_name, queue_status=(q["status"] if q else ""),
+        queue_reason=(q["reason"] if q else ""), queue_detail=(q["detail"] if q else ""),
+        applied=bool(app and app.status not in (AppStatus.DRAFT, AppStatus.WITHDRAWN)))
 
 
 def load_prepared(db: Database, state: JobState, settings: Settings, profile: Profile | None = None) -> Prepared | None:
@@ -134,12 +149,17 @@ def load_prepared(db: Database, state: JobState, settings: Settings, profile: Pr
     exported: dict[str, Path] = {}
     if profile is not None:
         company = db.get_company(state.job.company_id)
-        base = resume_basename(profile, company.name if company else state.job.company_id, state.job)
-        out_dir = settings.path(settings.auto.resume_dir)
-        for key, suffix in (("pdf", ".pdf"), ("tex", ".tex"), ("cover", "_cover-note.txt")):
-            f = out_dir / f"{base}{suffix}"
-            if f.is_file():
-                exported[key] = f
+        name = company.name if company else state.job.company_id
+        out = job_folder(settings, state.job, name)
+        flat = settings.path(settings.auto.resume_dir)  # old layout: files directly in resume_dir
+        base = resume_basename(profile, name, state.job)
+        for key, f, old in (("pdf", named_pdf(settings, state.job, profile, name), flat / f"{base}.pdf"),
+                            ("tex", out / "resume.tex", flat / f"{base}.tex"),
+                            ("cover", out / COVER_NAME, flat / f"{base}_cover-note.txt")):
+            for cand in (f, old):
+                if cand.is_file():
+                    exported[key] = cand
+                    break
         if "pdf" in exported:
             pdf = str(exported["pdf"])
     return Prepared(folder, pdf, exported)

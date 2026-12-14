@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -119,6 +120,21 @@ def clean_text(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
     return " ".join("".join(chars).split())[:limit]
 
 
+_ICON_FALLBACK = re.compile(r"\bSVGs? not supported by this browser\.?", re.I)
+_REQ_TAIL = re.compile(r"(?:\s*\(\s*required\s*\)|\s*[*\u2731\u2217]+|(?<=\s)required)\s*$", re.I)
+
+
+def tidy_label(value: str) -> tuple[str, bool]:
+    """Label -> (label without icon fallback text or trailing '*'/'Required', whether a marker was removed)."""
+    text = " ".join(_ICON_FALLBACK.sub(" ", value).split())
+    stripped = False
+    while True:
+        new = _REQ_TAIL.sub("", text).strip()
+        if new == text:
+            return text, stripped
+        text, stripped = new, True
+
+
 def parse_snapshot(text: str) -> FormSnapshot:
     """Parse and sanitize the extract script's JSON. Raises ValidationError."""
     if len(text) > MAX_SNAPSHOT_BYTES or len(text.encode("utf-8", "replace")) > MAX_SNAPSHOT_BYTES:
@@ -145,13 +161,14 @@ def _sanitize(snap: FormSnapshot) -> FormSnapshot:
             log.warning("dropping field %d: empty selector", i)
             continue
         options = [clean_text(o) for o in f.options[:MAX_OPTIONS]]
+        label, had_marker = tidy_label(clean_text(f.label))
         fields.append(
             FormField(
                 selector=selector,
                 kind=clean_text(f.kind, 20).lower(),
-                label=clean_text(f.label),
+                label=label,
                 name=clean_text(f.name),
-                required=f.required,
+                required=bool(f.required) or had_marker,
                 options=[o for o in options if o],
                 max_length=max(0, min(f.max_length, 1_000_000)),  # JS sends -1 for "none"
                 searchable=bool(f.searchable),

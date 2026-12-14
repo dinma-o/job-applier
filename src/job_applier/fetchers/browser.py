@@ -18,22 +18,24 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import html as htmllib
 import json
 import logging
 import queue
 import re
 import threading
+from html.parser import HTMLParser
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
 from ..models import AtsType, Company, Job, LinkStatus, Remote
-from ..net import HttpClient
-from ..textutil import html_to_text, infer_remote
-from ._common import as_str
+from ..net import HttpClient, HttpError
+from ..textutil import html_to_text, infer_remote, normalize_whitespace
+from ._common import TOKEN_RE, as_str
 from .base import FetchError, FetchResult
-from .jsonld import JsonLdFetcher, _collect, _scan
+from .jsonld import JsonLdFetcher, _collect, _scan, jsonld_description
 
 log = logging.getLogger(__name__)
 
@@ -282,7 +284,8 @@ def _block_noise(route) -> None:
         route.continue_()
 
 
-def _render_in_page(page, url: str, payloads: list[Any], *, timeout_ms: int, load_more: int) -> Rendered:
+def _render_in_page(page, url: str, payloads: list[Any], *, timeout_ms: int, load_more: int,
+                    settle: bool = False) -> Rendered:
     """Open ``url`` in ``page`` (a fresh tab) and collect what it shows."""
     from playwright.sync_api import Error as PwError
 
@@ -307,6 +310,18 @@ def _render_in_page(page, url: str, payloads: list[Any], *, timeout_ms: int, loa
         page.wait_for_load_state("networkidle", timeout=6000)
     except PwError:
         pass
+    if settle:  # a posting page: poll until the visible text stops growing (bounded: 8 x 0.5 s)
+        last, stable = -1, 0
+        for _ in range(8):
+            try:
+                n = page.evaluate("document.body ? document.body.innerText.length : 0")
+                page.wait_for_timeout(500)
+            except PwError:
+                break
+            stable = stable + 1 if n == last else 0
+            if stable >= 2 and n > 0:
+                break
+            last = n
     for _ in range(load_more):  # lazy lists: scroll, then press a "load more" control if there is one
         try:
             page.mouse.wheel(0, 4000)
@@ -334,14 +349,14 @@ def _import_playwright():
     return sync_playwright
 
 
-def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int = 3) -> Rendered:
+def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False) -> Rendered:
     """One-off render: launches its own headless Chromium (no profile, no cookies) and closes it again."""
     with _import_playwright()() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             ctx = browser.new_context()
             ctx.route("**/*", _block_noise)
-            return _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more)
+            return _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more, settle=settle)
         finally:
             browser.close()
 
@@ -366,9 +381,9 @@ class RenderService:
             t.start()
         return self
 
-    def render(self, url: str, *, timeout_ms: int = 30000, load_more: int = 3) -> Rendered:
+    def render(self, url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False) -> Rendered:
         fut: Future = Future()
-        self._queue.put((url, timeout_ms, load_more, fut))
+        self._queue.put((url, timeout_ms, load_more, settle, fut))
         return fut.result()
 
     def close(self) -> None:
@@ -391,7 +406,7 @@ class RenderService:
                 item = self._queue.get()
                 if item is None:
                     return
-                url, timeout_ms, load_more, fut = item
+                url, timeout_ms, load_more, settle, fut = item
                 try:
                     if browser is None or not browser.is_connected() or served >= self.RECYCLE_AFTER:
                         if browser is not None:
@@ -401,7 +416,8 @@ class RenderService:
                     ctx = browser.new_context()
                     try:
                         ctx.route("**/*", _block_noise)
-                        result = _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more)
+                        result = _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more,
+                                                 settle=settle)
                     finally:
                         with contextlib.suppress(Exception):
                             ctx.close()
@@ -422,7 +438,7 @@ class RenderService:
             item = self._queue.get()
             if item is None:
                 return
-            item[3].set_exception(FetchError(str(err)))
+            item[4].set_exception(FetchError(str(err)))
 
 
 _SHARED: RenderService | None = None
@@ -446,30 +462,413 @@ def default_render(url: str) -> Rendered:
     return _SHARED.render(url) if _SHARED is not None else render_with_playwright(url)
 
 
+def default_render_detail(url: str) -> Rendered:
+    """A posting page: no list scrolling, but wait until its text has stopped changing."""
+    if _SHARED is not None:
+        return _SHARED.render(url, load_more=0, settle=True)
+    return render_with_playwright(url, load_more=0, settle=True)
+
+
+# ------------------------------------------------------------------ posting text (enrich)
+
+MIN_PROSE_CHARS = 300
+REASONS = ("no_text", "wall", "listing", "rate_limited")
+
+
+class EnrichRejected(FetchError):
+    """A posting page that gave no description, with the reason: no_text, wall, listing or rate_limited."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        super().__init__(f"{reason}: {message}" if message else reason)
+        self.reason = reason
+
+
+_JOB_WORDS = re.compile(
+    r"responsibilit|requirement|qualification|about the (role|job|position|team|opportunity)|what you('|’)?ll|"
+    r"you will|you'll|duties|we are looking|we're looking|skills|experience|job description|about this job|"
+    r"who you are|nice to have|key accountabilit", re.I)
+_HEADINGS = ("responsibilit", "requirement", "qualification", "about the role", "about the job", "about the position",
+             "about this job", "about the team", "what you", "who you", "skills", "experience", "duties", "benefits",
+             "nice to have", "job description", "overview")
+_STRICT_HEADINGS = ("responsibilit", "requirement", "qualification", "about the role", "about the job",
+                    "about the position", "about this job", "what you", "who you", "duties", "nice to have",
+                    "job description", "key accountabilit", "what we're looking", "what we are looking")
+_WALL_TEXT = re.compile(
+    r"verify you are (a )?human|are you a robot|access denied|just a moment|checking your browser|unusual traffic|"
+    r"request (blocked|denied)|pardon our interruption|attention required|enable javascript and cookies|"
+    r"complete the security check|press (&|and) hold|captcha|you have been blocked|bot detection", re.I)
+_SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg", "head", "iframe", "select", "button",
+                        "option", "canvas", "video", "audio", "link", "meta"})
+_CHROME_TAGS = frozenset({"nav", "header", "footer", "aside", "form", "dialog"})
+_CHROME_ATTR = re.compile(
+    r"cookie|consent|gdpr|onetrust|breadcrumb|navbar|(^|[\s_-])(nav|menu|footer|sidebar|modal|popup|newsletter|"
+    r"share|social|skip-link)($|[\s_-])", re.I)
+_CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo", "dialog", "alertdialog", "complementary", "search"})
+_BLOCK_TAGS = frozenset({"p", "div", "section", "article", "main", "ul", "ol", "li", "br", "tr", "table", "h1", "h2",
+                         "h3", "h4", "h5", "h6", "blockquote", "dl", "dt", "dd", "pre", "hr", "td", "th"})
+_VOID_TAGS = frozenset({"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source",
+                        "track", "wbr"})
+_DESC_ATTR = re.compile(r"job[-_ ]?description|posting[-_ ]?(body|content|description)|description|job[-_ ]?details?",
+                        re.I)
+_MAX_TREE_DEPTH = 150
+_MAX_NODES = 60_000
+
+
+class _Node:
+    __slots__ = ("tag", "attrs", "kids", "text", "links", "chrome", "parent")
+
+    def __init__(self, tag: str, attrs: dict[str, str], parent: "_Node | None") -> None:
+        self.tag, self.attrs, self.parent = tag, attrs, parent
+        self.kids: list[Any] = []
+        self.text = ""
+        self.links = 0
+        self.chrome = False
+
+
+class _TreeBuilder(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _Node("root", {}, None)
+        self._cur = self.root
+        self._depth = 0
+        self.count = 0
+
+    def handle_starttag(self, tag, attrs):
+        if self.count >= _MAX_NODES:
+            return
+        node = _Node(tag, {k: (v or "") for k, v in attrs}, self._cur)
+        self._cur.kids.append(node)
+        self.count += 1
+        if tag not in _VOID_TAGS and self._depth < _MAX_TREE_DEPTH:
+            self._cur, self._depth = node, self._depth + 1
+
+    def handle_startendtag(self, tag, attrs):
+        if self.count < _MAX_NODES:
+            self._cur.kids.append(_Node(tag, {k: (v or "") for k, v in attrs}, self._cur))
+            self.count += 1
+
+    def handle_endtag(self, tag):
+        n = self._cur
+        while n is not self.root and n.tag != tag:
+            n = n.parent
+        if n is not self.root and n.parent is not None:
+            self._depth -= _depth_between(self._cur, n.parent)
+            self._cur = n.parent
+
+    def handle_data(self, data):
+        if data:
+            self._cur.kids.append(data)
+
+
+def _depth_between(node: _Node, ancestor: _Node) -> int:
+    d = 0
+    while node is not ancestor and node.parent is not None:
+        node, d = node.parent, d + 1
+    return d
+
+
+def _is_chrome(node: _Node) -> bool:
+    if node.tag in _SKIP_TAGS or node.tag in _CHROME_TAGS:
+        return True
+    a = node.attrs
+    if a.get("role", "").lower() in _CHROME_ROLES or a.get("aria-modal") == "true" or "hidden" in a:
+        return True
+    return bool(_CHROME_ATTR.search(f"{a.get('id', '')} {a.get('class', '')}"))
+
+
+def _finish(node: _Node) -> None:
+    """Fill ``text`` / ``links`` bottom-up; chrome (menus, banners, forms, scripts) contributes nothing."""
+    if _is_chrome(node):
+        node.chrome = True
+        return
+    parts: list[str] = []
+    links = 0
+    for kid in node.kids:
+        if isinstance(kid, str):
+            parts.append(kid)
+        else:
+            _finish(kid)
+            if kid.tag in _BLOCK_TAGS:
+                parts += ["\n", kid.text, "\n"]
+            else:
+                parts.append(kid.text)
+            links += kid.links
+    node.text = "".join(parts)
+    if node.tag == "a":
+        links += len(node.text)
+    node.links = links
+
+
+def _parse_tree(html_text: str) -> _Node:
+    b = _TreeBuilder()
+    b.feed(html_text)
+    b.close()
+    _finish(b.root)
+    return b.root
+
+
+def _walk(node: _Node):
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(k for k in reversed(n.kids) if isinstance(k, _Node))
+
+
+def _prose_chars(text: str) -> int:
+    return sum(len(ln) for ln in text.splitlines() if len(ln.split()) >= 8)
+
+
+def _heading_hits(text: str, strict: bool = False) -> int:
+    low = text.lower()
+    return sum(1 for h in (_STRICT_HEADINGS if strict else _HEADINGS) if h in low)
+
+
+def prose_ok(text: str) -> bool:
+    """Enough running text and at least one job-like word: not a menu, a consent banner or a stub."""
+    if len(text) < MIN_PROSE_CHARS or _prose_chars(text) < MIN_PROSE_CHARS or not _JOB_WORDS.search(text):
+        return False
+    head = text[:300].lower()
+    if ("cookie" in head or "consent" in head) and _heading_hits(text) < 2:
+        return False
+    return True
+
+
+def _candidate_ok(node: _Node, text: str) -> bool:
+    return (not node.chrome and prose_ok(text) and node.links <= 0.3 * max(len(node.text), 1))
+
+
+def _text_from_dom(html_text: str) -> tuple[str, str, int]:
+    """(text, route, headings) from structured containers, else the best prose block; ("", "", 0) if none."""
+    root = _parse_tree(html_text)
+    nodes = [n for n in _walk(root) if not n.chrome and n.tag != "root"]
+    groups = (
+        ("description", [n for n in nodes if _DESC_ATTR.search(f"{n.attrs.get('id', '')} {n.attrs.get('class', '')} "
+                                                             f"{n.attrs.get('data-testid', '')} {n.attrs.get('itemprop', '')}")]),
+        ("main", [n for n in nodes if n.tag in ("main", "article") or n.attrs.get("role", "").lower() == "main"]),
+    )
+    for route, cands in groups:
+        ok = []
+        for n in cands:
+            t = normalize_whitespace(n.text)
+            if _candidate_ok(n, t):
+                ok.append((len(t), t))
+        if ok:
+            t = max(ok)[1]
+            return t, route, _heading_hits(t)
+    best: tuple[int, int, str] | None = None  # (headings, -length, text): most headings, then the tightest block
+    for n in nodes:
+        if n.tag not in ("div", "section", "td", "body", "ul", "ol", "dl"):
+            continue
+        t = normalize_whitespace(n.text)
+        if len(t) < MIN_PROSE_CHARS or not _candidate_ok(n, t):
+            continue
+        h = _heading_hits(t, strict=True)  # menus say "skills" and "experience" too: only posting headings count
+        if h >= 2 and (best is None or (h, -len(t)) > best[:2]):
+            best = (h, -len(t), t)
+    return (best[2], "block", best[0]) if best else ("", "", 0)
+
+
+def _posting_link_count(html_text: str, page_url: str) -> int:
+    urls = {urldefrag(_absolute(h, page_url))[0] for h in _scan(html_text).links}
+    return sum(1 for u in urls if u and _posting_link(u))
+
+
+@dataclass
+class PageText:
+    text: str = ""
+    route: str = ""  # jsonld | description | main | block
+    reason: str = ""  # when text is empty: no_text | wall | listing
+
+
+def page_text(html_text: str, page_url: str, title: str = "") -> PageText:
+    """Description text of a posting page, or why there is none. JSON-LD first, then page structure."""
+    ld = jsonld_description(html_text, title)
+    if prose_ok(ld) or (len(ld) >= MIN_PROSE_CHARS and _prose_chars(ld) >= MIN_PROSE_CHARS):
+        return PageText(ld[:MAX_DESCRIPTION_CHARS], "jsonld")
+    text, route, heads = _text_from_dom(html_text)
+    if text and not (heads < 2 and _posting_link_count(html_text, page_url) >= 8):
+        return PageText(text[:MAX_DESCRIPTION_CHARS], route)
+    visible = normalize_whitespace(html_to_text(html_text))
+    title_tag = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
+    if len(visible) < 1500 and _WALL_TEXT.search(f"{title_tag.group(1) if title_tag else ''} {visible}"):
+        return PageText(reason="wall")
+    if _posting_link_count(html_text, page_url) >= 8:
+        return PageText(reason="listing")
+    return PageText(reason="no_text")
+
+
+# ---- postings that live on a known ATS (the company page only frames them)
+
+@dataclass(frozen=True)
+class AtsRef:
+    kind: str  # greenhouse | lever | ashby
+    board: str
+    ident: str
+
+
+_GH_PATH = re.compile(r"(?:job-)?boards(?:\.eu)?\.greenhouse\.io/(?:embed/job_app\?for=)?([\w-]+)/jobs/(\d+)", re.I)
+_GH_EMBED = re.compile(r"greenhouse\.io/embed/job_app\?([^\"'\s<>]+)", re.I)
+_GH_BOARD = re.compile(r"greenhouse\.io/embed/job_board(?:/js)?\?[^\"'\s<>]*?for=([\w-]+)", re.I)
+_LEVER = re.compile(r"jobs(?:\.eu)?\.lever\.co/([\w-]+)/([0-9a-f]{8}-[0-9a-f-]{27})", re.I)
+_ASHBY = re.compile(r"jobs\.ashbyhq\.com/([\w.-]+)/([0-9a-f]{8}-[0-9a-f-]{27})", re.I)
+
+
+def ats_refs(text: str, page_url: str = "") -> set[AtsRef]:
+    """Greenhouse / Lever / Ashby postings named by links, iframes or scripts in ``text`` (a page or a URL)."""
+    text = htmllib.unescape(text)
+    out = {AtsRef("greenhouse", m[0].lower(), m[1]) for m in _GH_PATH.findall(text)}
+    for q in _GH_EMBED.findall(text):
+        qs = parse_qs(q)
+        board, tok = (qs.get("for") or [""])[0], (qs.get("token") or [""])[0]
+        if board and tok.isdigit():
+            out.add(AtsRef("greenhouse", board.lower(), tok))
+    boards = {b.lower() for b in _GH_BOARD.findall(text)}
+    gh_jid = (parse_qs(urlsplit(page_url).query).get("gh_jid") or [""])[0]
+    if gh_jid.isdigit() and len(boards) == 1:  # company-hosted page that embeds one Greenhouse board
+        out.add(AtsRef("greenhouse", next(iter(boards)), gh_jid))
+    out |= {AtsRef("lever", m[0], m[1].lower()) for m in _LEVER.findall(text)}
+    out |= {AtsRef("ashby", m[0], m[1].lower()) for m in _ASHBY.findall(text)}
+    return {r for r in out if TOKEN_RE.fullmatch(r.board) and r.ident.replace("-", "").isalnum()}
+
+
+def ats_text(ref: AtsRef, http: HttpClient) -> str:
+    """Description from the ATS's public posting API ("" when it has none)."""
+    if ref.kind == "greenhouse":
+        data = _get_json(http, f"https://boards-api.greenhouse.io/v1/boards/{ref.board}/jobs/{ref.ident}")
+        return _desc_text(as_str(data.get("content"))) if isinstance(data, dict) else ""
+    if ref.kind == "lever":
+        data = _get_json(http, f"https://api.lever.co/v0/postings/{ref.board}/{ref.ident}")
+        if not isinstance(data, dict):
+            return ""
+        parts = [as_str(data.get("descriptionPlain")) or html_to_text(as_str(data.get("description")))]
+        for item in data.get("lists") or []:
+            if isinstance(item, dict):
+                parts.append(f"{as_str(item.get('text'))}:\n{html_to_text(as_str(item.get('content')))}")
+        parts.append(as_str(data.get("additionalPlain")))
+        return normalize_whitespace("\n\n".join(p for p in parts if p))
+    if ref.kind == "ashby":
+        data = _get_json(http, f"https://api.ashbyhq.com/posting-api/job-board/{ref.board}")
+        for r in (data.get("jobs") or []) if isinstance(data, dict) else []:
+            if isinstance(r, dict) and as_str(r.get("id")).lower() == ref.ident:
+                return as_str(r.get("descriptionPlain")) or html_to_text(as_str(r.get("descriptionHtml")))
+    return ""
+
+
+def _desc_text(raw: str) -> str:
+    for _ in range(2):
+        if "&lt;" in raw:
+            raw = htmllib.unescape(raw)
+    return html_to_text(raw)
+
+
+def _get_json(http: HttpClient, url: str) -> Any:
+    try:
+        resp = http.get(url, max_bytes=MAX_PAGE_BYTES)
+        resp.raise_for_status()
+        return resp.json()
+    except HttpError as e:
+        raise _http_rejection(e) from e
+    except ValueError as e:
+        raise EnrichRejected("no_text", "bad JSON from ATS api") from e
+
+
+def _http_rejection(e: Exception) -> EnrichRejected:
+    msg = str(e)
+    if "429" in msg:
+        return EnrichRejected("rate_limited", msg)
+    if re.search(r"HTTP (401|403|406|503)\b", msg):
+        return EnrichRejected("wall", msg)
+    return EnrichRejected("no_text", msg)
+
+
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def posting_url(job: Job, company: Company) -> str:
+    """The page that actually holds the posting. Some boards list every job under one board URL or point at
+    an /apply form; the job id then builds the real address. Raises EnrichRejected('listing') when the URL
+    is only a list of openings."""
+    url = urldefrag(job.url)[0]
+    parts = urlsplit(url)
+    host, path, sid = (parts.hostname or "").lower(), parts.path, job.source_job_id
+    if host.endswith(".careers.hibob.com") and path in ("", "/") and _UUID.match(sid):
+        return f"{parts.scheme}://{parts.netloc}/jobs/{sid}"
+    m = re.match(r"^(.*/JobBoard/[0-9a-f-]{36})/?$", path, re.I)
+    if host.startswith("recruiting.ultipro.") and m and _UUID.match(sid):
+        return f"{parts.scheme}://{parts.netloc}{m.group(1)}/OpportunityDetail?opportunityId={sid}"
+    if host == "secure.collage.co" and path.endswith("/apply"):
+        return f"{parts.scheme}://{parts.netloc}{path[:-len('/apply')]}"
+    listing_urls = {urldefrag(u)[0].rstrip("/") for u in (company.careers_url, company.resolved_url) if u}
+    if path in ("", "/") or url.rstrip("/") in listing_urls:
+        raise EnrichRejected("listing", "the job URL is the careers list, not a posting")
+    return url
+
+
 class BrowserFallbackFetcher:
     """JSON-LD over HTTP first; a rendered page when that finds nothing."""
 
-    def __init__(self, renderer: Callable[[str], Rendered] | None = None, ats_type: AtsType = AtsType.NONE) -> None:
+    def __init__(self, renderer: Callable[[str], Rendered] | None = None, ats_type: AtsType = AtsType.NONE,
+                 detail_renderer: Callable[[str], Rendered] | None = None) -> None:
         self.ats_type = ats_type
         self._render = renderer or default_render
+        self._render_detail = detail_renderer or renderer or default_render_detail
         self._jsonld = JsonLdFetcher()
 
     def enrich(self, job: Job, company: Company, http: HttpClient) -> Job:
-        """Description for a job found without one: the posting page's JSON-LD, else its visible text.
+        """Description for a job found without one. Raises EnrichRejected(reason) when there is none to be had.
 
-        A page that only draws its text with JavaScript gives nothing here and the job keeps passing the
-        filter on its title and location, as it did before."""
+        Order, cheapest first: the ATS API when the URL (or a single link/iframe on the page) names a
+        Greenhouse/Lever/Ashby posting; the page over plain HTTP (JSON-LD, then page structure); the page
+        rendered in headless Chromium. Bot walls are reported, never worked around."""
         if job.source != "browser" or not job.url.startswith(("http://", "https://")):
             return job
-        resp = http.get(job.url, max_bytes=MAX_PAGE_BYTES)
-        resp.raise_for_status()
-        html = resp.text()
-        found: dict[str, Job] = {}
-        _collect(company, _scan(html), job.url, found)
-        text = next((j.description_text for j in found.values() if j.description_text), "")
-        if not text:
-            text = html_to_text(_main_html(html))[:MAX_DESCRIPTION_CHARS]
-        return dataclasses.replace(job, description_text=text) if text else job
+        direct = ats_refs(job.url, job.url) | ats_refs(job.apply_url or "", job.apply_url or "")
+        if len(direct) == 1:
+            text = ats_text(next(iter(direct)), http)
+            if prose_ok(text):
+                return self._with_text(job, text)
+        url = posting_url(job, company)
+        reason = ""
+        try:
+            resp = http.get(url, max_bytes=MAX_PAGE_BYTES)
+            resp.raise_for_status()
+            page = resp.text()
+        except HttpError as e:
+            rej = _http_rejection(e)
+            if rej.reason in ("rate_limited", "wall"):
+                raise rej from e
+            page = ""
+        if page:
+            found = page_text(page, url, job.title)
+            if found.text:
+                return self._with_text(job, found.text)
+            if found.reason in ("wall", "listing"):
+                raise EnrichRejected(found.reason, url)
+            via = self._via_ats(page, url, job, http)
+            if via:
+                return self._with_text(job, via)
+        rendered = self._render_detail(url)  # the body is drawn by JavaScript
+        found = page_text(rendered.html, rendered.url or url, job.title)
+        if found.text:
+            return self._with_text(job, found.text)
+        via = self._via_ats(rendered.html, rendered.url or url, job, http)
+        if via:
+            return self._with_text(job, via)
+        raise EnrichRejected(found.reason or "no_text", url)
+
+    @staticmethod
+    def _via_ats(page: str, url: str, job: Job, http: HttpClient) -> str:
+        """Follow the one obvious ATS posting the page links to or embeds."""
+        refs = ats_refs(page, url)
+        if len(refs) != 1:
+            return ""
+        text = ats_text(next(iter(refs)), http)
+        return text if prose_ok(text) else ""
+
+    @staticmethod
+    def _with_text(job: Job, text: str) -> Job:
+        return dataclasses.replace(job, description_text=text[:MAX_DESCRIPTION_CHARS])
 
     def fetch(self, company: Company, http: HttpClient, *, search_terms: list[str]) -> list[Job]:
         start = company.resolved_url or company.careers_url

@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_seen        TEXT NOT NULL,
     is_open          INTEGER NOT NULL DEFAULT 1,
     missed_runs      INTEGER NOT NULL DEFAULT 0,
+    closed_at        TEXT,                          -- set when a job is closed; NULL while open
     stage            TEXT NOT NULL DEFAULT 'new',
     filter_reason    TEXT NOT NULL DEFAULT '',
     tier             TEXT,
@@ -139,6 +140,14 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive migrations for databases created before a column existed (old rows stay NULL)."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+        if "closed_at" not in cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN closed_at TEXT")
+            self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -196,9 +205,14 @@ class Database:
                 row["remote"] = job.remote.value
                 exists = tx.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job.job_id,)).fetchone()
                 if exists:
-                    sets = ", ".join(f"{k}=:{k}" for k in _JOB_FIELDS if k != "job_id")
+                    # A listing-only fetch (Workday and browser lists carry no posting text) must not erase a
+                    # description fetched earlier: keep the stored text when the new one is empty.
+                    sets = ", ".join(
+                        "description_text=CASE WHEN :description_text != '' THEN :description_text "
+                        "ELSE description_text END" if k == "description_text" else f"{k}=:{k}"
+                        for k in _JOB_FIELDS if k != "job_id")
                     tx.execute(
-                        f"UPDATE jobs SET {sets}, last_seen=:now, is_open=1, missed_runs=0 "
+                        f"UPDATE jobs SET {sets}, last_seen=:now, is_open=1, missed_runs=0, closed_at=NULL "
                         "WHERE job_id=:job_id",
                         {**row, "now": now},
                     )
@@ -232,8 +246,8 @@ class Database:
                 missed = r["missed_runs"] + 1
                 is_open = 0 if missed >= close_after else 1
                 tx.execute(
-                    "UPDATE jobs SET missed_runs = ?, is_open = ? WHERE job_id = ?",
-                    (missed, is_open, r["job_id"]),
+                    "UPDATE jobs SET missed_runs = ?, is_open = ?, closed_at = ? WHERE job_id = ?",
+                    (missed, is_open, None if is_open else now_iso(), r["job_id"]),
                 )
                 if not is_open:
                     closed.append(r["job_id"])

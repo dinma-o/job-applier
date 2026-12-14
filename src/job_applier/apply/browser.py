@@ -149,17 +149,224 @@ def _safe_text(page) -> str:
         return ""
 
 
-def _click_apply_entry(page) -> bool:
-    """Landing pages often hide the form behind an Apply button or link."""
-    for role in ("link", "button"):
-        loc = page.get_by_role(role, name=re.compile(r"^\s*(apply|apply now|apply for this job|apply manually|start (your )?application|(continue|resume) (your )?application)\s*$", re.I))
+def _page_text(page, timeout: int = 3000) -> str:
+    """Visible text of the page AND its iframes (an embedded form's text is not in the parent's body).
+    Raises PlaywrightError only when the main document itself cannot be read."""
+    body = page.inner_text("body", timeout=timeout)
+    for frame in page.frames:
+        if frame is page.main_frame:
+            continue
         try:
-            if loc.count() and loc.first.is_visible():
-                loc.first.click(timeout=5000)
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-                return True
+            body += "\n" + frame.inner_text("body", timeout=1000)
+        except Exception:  # a detached or still-loading frame
+            continue
+    return body
+
+
+# ------------------------------------------------------------------ cookie / consent banners
+
+_CONSENT_JS = r"""
+(function () {
+  var KNOWN = ['#onetrust-accept-btn-handler', '#accept-recommended-btn-handler',
+    '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll', '#CybotCookiebotDialogBodyButtonAccept',
+    '#truste-consent-button', '#didomi-notice-agree-button', '.osano-cm-accept-all', 'button.cc-allow',
+    'button.cc-dismiss', '[data-testid="uc-accept-all-button"]', '#cookie-accept', '#accept-cookies',
+    '#cmpwrapper .cmpboxbtnyes', '.iubenda-cs-accept-btn', '#ccc-notify-accept'];
+  var CTX = /cookie|consent|gdpr|onetrust|cookiebot|trustarc|truste|osano|didomi|usercentrics|iubenda|cmp|privacy[-_ ]?(banner|notice|settings|preferences)/i;
+  var STRONG = /^(accept all( cookies)?|allow all( cookies)?|accept (all )?(and|&) (close|continue)|accept cookies|allow cookies|i accept( all)?( cookies)?|agree (and|&) (close|continue|proceed))$/i;
+  var WEAK = /^(accept|i agree|agree|got it|ok|okay|allow|accept & close)$/i;
+  var NOT = /reject|decline|deny|manage|settings|preferences|customi[sz]e|necessary only|more|learn|policy|terms|submit|application/i;
+  function text(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
+  function shown(el) {
+    var r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return cs.visibility !== "hidden" && cs.display !== "none" && r.width > 0 && r.height > 0;
+  }
+  // a control inside a form that has real inputs belongs to the application, never to a cookie banner
+  function inRealForm(el) {
+    var f = el.closest("form");
+    return !!f && f.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=submit]):not([type=button]), select, textarea').length > 0;
+  }
+  function inConsentBox(el) {
+    var n = el, hops = 0;
+    while (n && n.nodeType === 1 && hops < 10) {
+      var sig = (n.id || "") + " " + (typeof n.className === "string" ? n.className : "") + " " +
+        (n.getAttribute("aria-label") || "") + " " + (n.getAttribute("data-testid") || "");
+      if (CTX.test(sig)) { return true; }
+      if ((n.getAttribute("role") === "dialog" || n.getAttribute("role") === "alertdialog") &&
+          /cookie/i.test(n.innerText || "")) { return true; }
+      n = n.parentElement; hops++;
+    }
+    return false;
+  }
+  var chosen = null;
+  for (var i = 0; i < KNOWN.length && !chosen; i++) {
+    var k = document.querySelector(KNOWN[i]);
+    if (k && shown(k) && !inRealForm(k)) { chosen = k; }
+  }
+  if (!chosen) {
+    var els = document.querySelectorAll('button, [role="button"], a[role="button"], input[type="button"]');
+    for (var j = 0; j < els.length && !chosen; j++) {
+      var el = els[j];
+      if (el.type === "submit" || !shown(el) || inRealForm(el)) { continue; }
+      var t = text(el.innerText || el.value || el.getAttribute("aria-label"));
+      if (!t || t.length > 40 || NOT.test(t)) { continue; }
+      if (STRONG.test(t) || (WEAK.test(t) && inConsentBox(el))) { chosen = el; }
+    }
+  }
+  if (!chosen) { return false; }
+  chosen.setAttribute("data-ja-consent", "1");
+  return true;
+})()
+"""
+
+
+def _dismiss_consent(page, rounds: int = 3) -> int:
+    """Click "Accept all"-style buttons of cookie/consent banners (page and iframes). Returns how many were
+    dismissed. Only clearly cookie-consent controls match; nothing inside a form with inputs, and never a
+    submit control. Never raises."""
+    done = 0
+    for _ in range(rounds):
+        clicked = False
+        try:
+            frames = list(page.frames)
+        except Exception:
+            return done
+        for frame in frames:
+            try:
+                if not frame.evaluate(_CONSENT_JS):
+                    continue
+                loc = frame.locator('[data-ja-consent="1"]').first
+                try:
+                    loc.click(timeout=3000)
+                except Exception:
+                    loc.evaluate("el => el.click()")  # an overlay or animation in the way
+                try:
+                    loc.evaluate("el => el.removeAttribute('data-ja-consent')", timeout=500)
+                except Exception:
+                    pass
+                clicked = True
+                done += 1
+            except Exception:
+                continue
+        if not clicked:
+            break
+        try:
+            page.wait_for_timeout(600)  # the banner animates away; a second layer may follow
+        except Exception:
+            break
+    return done
+
+
+# ------------------------------------------------------------------ embedded / hosted forms
+
+_ATS_HOST = re.compile(
+    r"(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|"
+    r"myworkdayjobs\.com|icims\.com|jobvite\.com|bamboohr\.com|recruitee\.com|teamtailor\.com)$", re.I)
+
+
+def _hosted_form_url(page, tried: set[str]) -> str | None:
+    """The hosted application page of an embedded ATS form: an ATS iframe's source (a Greenhouse
+    ``embed/job_app?for=X&token=N`` becomes ``job-boards.greenhouse.io/X/jobs/N``), else a link to an ATS host."""
+    from urllib.parse import parse_qs, urlsplit
+    cands: list[str] = []
+    try:
+        srcs = page.eval_on_selector_all(
+            "iframe[src], a[href]", "els => els.map(e => e.src || e.href || '')")
+    except Exception:
+        srcs = []
+    for src in srcs + [f.url for f in page.frames]:
+        try:
+            u = urlsplit(src)
+        except ValueError:
+            continue
+        if u.scheme not in ("http", "https") or not _ATS_HOST.search(u.hostname or ""):
+            continue
+        q = parse_qs(u.query)
+        if (u.hostname or "").endswith("greenhouse.io") and "/embed/job_app" in u.path and q.get("for") and q.get("token"):
+            cands.append(f"https://job-boards.greenhouse.io/{q['for'][0]}/jobs/{q['token'][0]}")
+        elif u.path.strip("/"):
+            cands.append(src)
+    current = page.url.split("#")[0]
+    for c in cands:
+        if c not in tried and c.split("#")[0] != current:
+            return c
+    return None
+
+
+def _nudge_iframes(page) -> None:
+    """Lazy-loaded iframes only load when scrolled into view. Scrolling is all this does."""
+    try:
+        page.evaluate("() => document.querySelectorAll('iframe').forEach(f => f.scrollIntoView({block: 'center'}))")
+    except Exception:
+        pass
+
+
+def _frame_report(page) -> str:
+    """For the no_form note: which embedded frames exist and what an empty ATS frame says."""
+    from urllib.parse import urlsplit
+    bits: list[str] = []
+    for frame in page.frames:
+        if frame is page.main_frame:
+            continue
+        host = urlsplit(frame.url).hostname or ""
+        if not host:
+            continue
+        if _ATS_HOST.search(host):
+            try:
+                said = " ".join(frame.inner_text("body", timeout=1000).split())[:60]
+            except Exception:
+                said = ""
+            bits.append(f"{host} (form frame, no fields found{': ' + said if said else ''})")
+        else:
+            bits.append(host)
+    return "; ".join(bits[:5])
+
+
+_APPLY_NAME = re.compile(
+    r"^\s*(apply|apply now|apply here|apply online|apply today|easy apply|apply externally|apply manually|"
+    r"apply (for|to) (this |the |a )?(job|role|position|opening|vacancy|posting|post)|"
+    r"apply (for )?this role|i'?m interested|i am interested|interested in this (job|role)\?*|"
+    r"start (your )?application|begin (your )?application|(continue|resume) (your )?application)\s*$", re.I)
+_APPLY_HREF_TEXT = re.compile(r"\bappl(y|ication)\b", re.I)
+_APPLY_HREF_NOT = re.compile(r"submit|sign ?in|log ?in|status|track|saved|withdraw|already|policy|privacy|"
+                             r"faq|help|process|tips|how to|learn", re.I)
+
+
+def _click_apply_entry(page) -> bool:
+    """Landing pages often hide the form behind an Apply button or link. A visible one is clicked; when a link's
+    click is blocked (a banner overlay, a new-tab link) its address is opened instead. Role locators see into
+    OPEN shadow roots (SmartRecruiters' "I'm interested" link lives in one). A last resort is a short visible
+    link whose address has an apply path segment (``/apply``, ``?apply=1``)."""
+    _dismiss_consent(page)
+    attempts = [page.get_by_role(role, name=_APPLY_NAME) for role in ("link", "button")]
+    attempts.append(page.locator('a[href*="/apply" i], a[href*="apply=" i], a[href*="/application" i]'))
+    for idx, loc in enumerate(attempts):
+        is_link = idx != 1
+        try:
+            n = min(loc.count(), 6)
         except Exception:
             continue
+        for i in range(n):
+            item = loc.nth(i)
+            try:
+                if not item.is_visible():
+                    continue
+                if idx == 2:  # the href fallback: only short apply-ish link text, never a submit/sign-in link
+                    label = " ".join((item.inner_text(timeout=1000) or "").split())
+                    if not label or len(label) > 40 or _APPLY_HREF_NOT.search(label) or not _APPLY_HREF_TEXT.search(label):
+                        continue
+                href = item.get_attribute("href", timeout=1000) if is_link else None
+                try:
+                    item.click(timeout=5000)
+                except Exception:
+                    if not (href and re.match(r"https?://", page.evaluate("h => new URL(h, location.href).href", href))):
+                        raise
+                    page.goto(page.evaluate("h => new URL(h, location.href).href", href),
+                              wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+                return True
+            except Exception:
+                continue
     return False
 
 
@@ -170,10 +377,116 @@ def _settle(page, ms: int = 8000) -> None:
         pass
 
 
+# ------------------------------------------------------------------ page verdicts and bounded waiting
+
+_CLOSED = re.compile(
+    r"error=true|no longer (open|available|accepting)|not (currently )?accepting (any )?applications|"
+    r"position (has been|is|was) (filled|closed)|(job|role|posting|vacancy|requisition) (is |has been |was )?"
+    r"(closed|not found|filled|removed|expired)|this job has (expired|been (closed|removed))|"
+    r"page (you are looking for )?(does not|doesn't) exist|posting (is )?(closed|unavailable)|"
+    r"(job|position|role) (is )?(no longer|not) (open|available|active)", re.I)
+_BOT_WALL = re.compile(r"just a moment|security check|verify (that )?you are (a )?human|checking your browser|"
+                       r"are you a robot|performing security verification|attention required|unusual traffic", re.I)
+_DENIED = re.compile(r"access denied|forbidden|request blocked|you (have been|are) blocked", re.I)
+_LISTING = re.compile(r"current openings|open positions|browse jobs|view all (jobs|openings)|"
+                      r"search (for )?jobs|jobs? by department|all (jobs|openings)", re.I)
+_SLOW_ATS = ("myworkdayjobs.com", "myworkdaysite.com", "smartrecruiters.com", "smartr.me", "icims.com", "taleo.net")
+
+
+def page_verdict(status: int, title: str, text: str, url: str = "") -> tuple[str, str]:
+    """Classify a loaded page that has no form. Returns ("", "") when nothing special, else (kind, reason) with
+    kind in {"human", "blocked", "closed", "listing"}: a bot wall is ``human``/``captcha`` (never bypassed), an
+    HTTP 403/429 or an Access Denied page is ``blocked``, 404/410 or closed-posting text is ``closed``."""
+    head = (title or "") + " " + (text or "")[:600]
+    if _BOT_WALL.search(head):
+        return "human", "captcha"
+    if status in (403, 429):
+        return "blocked", f"blocked_http_{status}"
+    if _DENIED.search((title or "") + " " + (text or "")[:300]) and len((text or "").strip()) < 600:
+        return "blocked", "blocked"
+    if status in (404, 410):
+        return "closed", "closed_posting"
+    if status >= 400:
+        return "blocked", f"http_{status}"
+    if _CLOSED.search((url or "") + " " + (text or "")[:4000]):
+        return "closed", "closed_posting"
+    return "", ""
+
+
+def looks_like_listing(url: str, text: str) -> bool:
+    """A careers home / search-results page rather than one posting: no Apply entry, a list of openings."""
+    from urllib.parse import urlsplit
+    path = urlsplit(url or "").path.strip("/")
+    return len(path.split("/")) <= 1 and bool(_LISTING.search((text or "")[:1500]))
+
+
+def settle_cap_seconds(url: str) -> float:
+    """How long a page may keep drawing before we call it empty: slow ATS apps get longer."""
+    host = (re.sub(r"^https?://", "", url or "").split("/")[0]).lower()
+    return 16.0 if any(host.endswith(h) for h in _SLOW_ATS) else 8.0
+
+
+_COUNT_JS = r"""
+(function () {
+  var n = 0;
+  function walk(root) {
+    n += root.querySelectorAll('input:not([type=hidden]), select, textarea, button, a[href]').length;
+    root.querySelectorAll('*').forEach(function (e) { if (e.shadowRoot) { walk(e.shadowRoot); } });
+  }
+  walk(document);
+  return n;
+})()
+"""
+
+
+def _element_count(page) -> int:
+    total = 0
+    for frame in list(page.frames):
+        try:
+            total += int(frame.evaluate(_COUNT_JS))
+        except Exception:
+            continue
+    return total
+
+
+def _scroll_lazy(page) -> None:
+    """Lazy content and lazy iframes load when scrolled to. Scrolling to the bottom and back is all this does."""
+    _nudge_iframes(page)
+    try:
+        page.evaluate("() => { window.scrollTo(0, document.body.scrollHeight); window.scrollTo(0, 0); }")
+    except Exception:
+        pass
+
+
+def wait_dom_stable(page, seconds: float = 8.0, interval_ms: int = 500, check: Callable[[], object] | None = None) -> bool:
+    """Bounded wait until the page stops changing: two consecutive element counts (inputs, buttons, links; open
+    shadow roots and frames included) taken ``interval_ms`` apart are identical. Returns True when stable,
+    False at the cap. ``check`` is called each tick (the probe's per-job deadline raises from it)."""
+    ticks = max(1, int(seconds * 1000 / interval_ms))
+    prev = None
+    for tick in range(ticks):
+        if check is not None:
+            check()
+        try:
+            cur = _element_count(page)
+        except Exception:
+            cur = -1
+        if prev is not None and cur == prev and cur >= 0:
+            return True
+        prev = cur
+        if tick == 1:
+            _scroll_lazy(page)
+        try:
+            page.wait_for_timeout(interval_ms)
+        except Exception:
+            return False
+    return False
+
+
 def _already_attached(page, resume_pdf: str) -> bool:
     """True when the page already lists this resume file (so uploading again would add a duplicate)."""
     try:
-        body = page.inner_text("body", timeout=3000)
+        body = _page_text(page)
     except PlaywrightError:
         return False
     return bool(resume_pdf) and Path(resume_pdf).name in body
@@ -184,7 +497,7 @@ def _upload_landed(page, resume_pdf: str, tries: int = 8) -> bool:
     name = Path(resume_pdf).name
     for _ in range(tries):
         try:
-            body = page.inner_text("body", timeout=2000)
+            body = _page_text(page, 2000)
             if _UPLOAD_DONE.search(body) or name in body:
                 return True
         except PlaywrightError:
@@ -230,14 +543,14 @@ def _wait_uploaded(page, resume_pdf: str, seconds: int = 30) -> bool:
     name = Path(resume_pdf).name
     for tick in range(seconds * 2):
         try:
-            body = page.inner_text("body", timeout=2000)
+            body = _page_text(page, 2000)
             if _UPLOAD_DONE.search(body):
                 return True
             i = body.find(name)
             if i >= 0:
                 if not _UPLOAD_BUSY.search(body[i + len(name): i + len(name) + 40]):
                     page.wait_for_timeout(800)  # settled; make sure it was not just a flicker
-                    body = page.inner_text("body", timeout=2000)
+                    body = _page_text(page, 2000)
                     j = body.find(name)
                     if j >= 0 and not _UPLOAD_BUSY.search(body[j + len(name): j + len(name) + 40]):
                         return True
@@ -375,7 +688,9 @@ def _describe(page) -> str:
                 t = (b.inner_text(timeout=500) or "").strip().replace("\n", " ")
                 if t and t not in buttons:
                     buttons.append(t[:25])
-        return f"{page.title()[:40]!r}, {page.url[-50:]}, buttons: {', '.join(buttons[:8])}"
+        frames = _frame_report(page)
+        return (f"{page.title()[:40]!r}, {page.url[-50:]}, buttons: {', '.join(buttons[:8])}"
+                + (f", frames: {frames}" if frames else ""))
     except PlaywrightError:
         return "unreadable"
 
@@ -392,13 +707,16 @@ def _locate_form(page):
 
 def _await_form(page, seconds: int = 15):
     """Single-page apps render a moment after the URL changes. Look for a few seconds before giving up."""
-    for _ in range(seconds * 2):
+    for tick in range(seconds * 2):
         try:
             found = _locate_form(page)
         except PlaywrightError:
             found = None
         if found is not None:
             return found
+        if tick % 4 == 1:  # a consent banner can appear late; a lazy iframe needs to be scrolled to
+            _dismiss_consent(page)
+            _nudge_iframes(page)
         page.wait_for_timeout(500)
     return None
 
@@ -420,7 +738,7 @@ def _wait_step_change(page, sig: tuple, seconds: int = 12) -> None:
 def _page_errors(page) -> list[str]:
     """The site's own validation messages ("Error - Upload a file ... is required"), for the pause prompts."""
     try:
-        body = page.inner_text("body", timeout=3000)
+        body = _page_text(page)
     except PlaywrightError:
         return []
     out: list[str] = []
@@ -468,6 +786,13 @@ def _without_filled(frame, snapshot: FormSnapshot, plan: FillPlan, acc: Summary)
     return dataclasses.replace(plan, fills=keep)
 
 
+def _has_captcha(frame) -> bool:
+    try:
+        return frame.locator(_CAPTCHA_SELECTOR).count() > 0
+    except Exception:
+        return False
+
+
 def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary) -> FillPlan:
     """Fill one page of the form and fold what happened into ``acc``."""
     combobox.populate_options(frame, snapshot)  # custom dropdowns: read their real options
@@ -492,7 +817,7 @@ def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary) 
     acc.required_empty = _required_empty(frame, snapshot)  # the current page only
     if upload_problems or (uploaded and not _wait_ok):
         acc.required_empty.append("the resume upload (attach it yourself)")
-    acc.captcha = acc.captcha or page.locator(_CAPTCHA_SELECTOR).count() > 0
+    acc.captcha = acc.captcha or any(_has_captcha(f) for f in page.frames)
     return plan
 
 
@@ -556,11 +881,14 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         acc.notes.append(f"could not open the page: {type(nav_error).__name__}: {str(nav_error).splitlines()[0][:150] if str(nav_error) else ''}")
         return BrowserResult("failed", acc, None, "site_error")
     _settle(page)
+    _dismiss_consent(page)
     last: tuple[object, FormSnapshot, FillPlan] | None = None
     prev_sig: tuple | None = None
     assists = 0
     entry_clicks = 0
+    hosted_tried: set[str] = set()
     for _step in range(MAX_STEPS * 2):
+        _dismiss_consent(page, rounds=1)  # a banner can show up on any step
         if _login_wall(page):
             if blocked or assists >= MAX_ASSISTS:
                 acc.notes.append("sign-in required")
@@ -576,6 +904,17 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             continue  # re-check from the top: Apply often lands on a sign-in or create-account page
         if found is None and not _login_wall(page):
             found = _await_form(page)  # a single-page app is still drawing the next step
+        if found is None and last is None and not _login_wall(page) and len(hosted_tried) < 2:
+            hosted = _hosted_form_url(page, hosted_tried)  # an embedded ATS form we cannot read: open it directly
+            if hosted:
+                hosted_tried.add(hosted)
+                try:
+                    page.goto(hosted, wait_until="domcontentloaded", timeout=30000)
+                    acc.notes.append(f"opened the hosted application page: {hosted[:120]}")
+                    _settle(page)
+                    continue
+                except Exception:
+                    pass
         if found is None:
             if last is None and re.search(
                     r"error=true|no longer (open|available)|position (has been|is) (filled|closed)",
@@ -594,7 +933,10 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             if sub is not None and last is not None:  # a review page: nothing left to fill
                 return _finish(page, sub, last[1], last[2], acc, approve, hold, learn, screenshot_path, unattended)
             if blocked or assists >= MAX_ASSISTS:
-                acc.notes.append("no application form found (login, account creation or unsupported page)")
+                frames = _frame_report(page)
+                acc.notes.append("no application form found (login, account creation or unsupported page)"
+                                 + (f"; embedded frames: {frames}" if frames else "")
+                                 + f"; page: {_describe(page)[:200]}")
                 return BrowserResult("no_form", acc)
             assists += 1
             if re.search(r"just a moment|security check|verify (that )?you are (a )?human|checking your browser",
