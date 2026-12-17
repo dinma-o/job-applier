@@ -1,0 +1,77 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Synthetic Ashby-style application</title>
+<style>
+.hidden{display:none}
+.vh{position:absolute;opacity:0;width:0;height:0}
+button._option_x{border:1px solid #888;padding:4px 12px}
+button._active_x{background:#222;color:#fff}
+</style></head><body>
+<!-- Modelled on a real Ashby form: an "Autofill from resume" pane, a required Resume field whose file input is
+     re-rendered after upload (filename chip + Replace), and a Yes/No question made of two aria-pressed buttons
+     with a hidden checkbox twin. A ?chip=1 query renders the Resume field already holding a file. -->
+<div id="form" role="tabpanel">
+  <div class="ashby-application-form-autofill-pane">
+    <div class="ashby-application-form-autofill-input-root">
+      <input type="file" tabindex="-1" id="autofill_file">
+      <h3>Autofill from resume</h3>
+      <p>Upload your resume here to autofill key application fields.</p>
+      <button type="button" id="autofill_btn">Upload file</button>
+      <div id="pending" class="hidden"><span>Parsing your resume. Autofilling key fields...</span></div>
+      <div id="done" class="hidden"><span>Autofill completed!</span></div>
+    </div>
+  </div>
+  <div class="ashby-application-form-container">
+    <div class="field"><label for="_systemfield_name">Name <span>&#10033;</span></label>
+      <input id="_systemfield_name" name="_systemfield_name" type="text" required placeholder="Type here..."></div>
+    <div class="field"><label for="_systemfield_email">Email <span>&#10033;</span></label>
+      <input id="_systemfield_email" name="_systemfield_email" type="email" required placeholder="hello@example.com..."></div>
+    <div class="field"><label for="phone">Phone</label>
+      <input id="phone" name="phone" type="tel" placeholder="1-415-555-1234..."></div>
+    <div class="field"><label for="_systemfield_resume" class="_heading _required_f7cvd_91">Resume</label>
+      <div id="resume_box" class="ashby-application-form-input-file">
+        <input type="file" id="_systemfield_resume" required tabindex="-1">
+        <div><button type="button">Upload File</button><p>or drag and drop here</p></div>
+      </div></div>
+    <form id="qform" onsubmit="window.__submitted = true; return false;">
+      <div class="field"><label class="_heading _required_f7cvd_91 _label" for="q_sponsor">Do you, now or in the future, require sponsorship to work in Canada?&nbsp;</label>
+        <div class="_yesno ashby-application-form-input-yesno">
+          <button class="_option_x" aria-pressed="false" data-option="yes">Yes</button>
+          <button class="_option_x" aria-pressed="false" data-option="no">No</button>
+          <input type="checkbox" class="vh" tabindex="-1" name="q_sponsor">
+        </div></div>
+    </form>
+    <button type="button" class="ashby-application-form-submit-button">Submit Application</button>
+  </div>
+</div>
+<script>
+var CHIP = location.search.indexOf('chip=1') >= 0;
+function renderChip(name) {
+  document.getElementById('resume_box').innerHTML =
+    '<div class="chip"><span>' + name + '</span><button type="button" aria-label="Replace file">Replace</button></div>' +
+    '<input type="file" id="_systemfield_resume" required tabindex="-1">';
+}
+if (CHIP) renderChip('Sample-Resume.pdf');
+document.addEventListener('change', function (e) {
+  var t = e.target;
+  if (!t || t.type !== 'file' || !t.files || !t.files.length) return;
+  var name = t.files[0].name;
+  document.getElementById('pending').className = '';
+  setTimeout(function () {  // the "parser" overwrites what was typed, then reports completion
+    document.getElementById('_systemfield_name').value = '';
+    document.getElementById('_systemfield_email').value = '';
+    document.getElementById('pending').className = 'hidden';
+    document.getElementById('done').className = '';
+    renderChip(name);
+  }, 1000);
+});
+document.querySelectorAll('.ashby-application-form-input-yesno button').forEach(function (b) {
+  b.addEventListener('click', function (ev) {
+    ev.preventDefault();
+    b.parentElement.querySelectorAll('button').forEach(function (o) {
+      var on = o === b; o.setAttribute('aria-pressed', on ? 'true' : 'false');
+      o.className = on ? '_option_x _active_x' : '_option_x';
+    });
+  });
+});
+</script>
+</body></html>

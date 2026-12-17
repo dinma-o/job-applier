@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Synthetic resume-first step</title></head><body>
+<h1>Applying for Widget Maker</h1>
+<div id="step1">
+  <button type="button" onclick="document.getElementById('rf').click()">Upload resume</button>
+  <input id="rf" name="file-upload" type="file">
+  <button type="submit" id="cont" onclick="document.getElementById('step1').style.display='none';document.getElementById('step2').style.display='block'">Continue</button>
+</div>
+<div id="step2" style="display:none">
+  <label for="a">First name</label><input id="a" name="a">
+  <label for="b">Last name</label><input id="b" name="b">
+  <label for="c">Email</label><input id="c" name="c" type="email">
+  <label for="d">Phone</label><input id="d" name="d" type="tel">
+</div></body></html>

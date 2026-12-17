@@ -54,23 +54,52 @@ _CAPTCHA_SELECTOR = ('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[
 _EMPTY_JS = r"""
 (function (specs) {
   var out = [];
+  var SELECTED = /(^|[\s_-])(selected|active|checked|pressed)([\s_-]|$)/i;
+  function pressed(n) {
+    return n.getAttribute("aria-pressed") === "true" || n.getAttribute("aria-checked") === "true" ||
+      n.getAttribute("aria-selected") === "true" || n.checked === true ||
+      SELECTED.test(typeof n.className === "string" ? n.className : "");
+  }
+  // A file box that re-rendered after the upload (Ashby): the file name or a Replace/Remove button shows in its container.
+  function fileChip(inp) {
+    var c = inp.parentElement, best = null, hops = 0;
+    while (c && c !== document.body && hops < 5) {
+      if (c.querySelector('input:not([type="hidden"]):not([type="file"]), select, textarea')) { break; }
+      best = c; c = c.parentElement; hops++;
+    }
+    if (!best) { return false; }
+    var name = /[\w)\]-]\.(pdf|docx?|rtf|odt|txt)\b/i;
+    if (String(best.innerText || "").split("\n").some(function (l) { return name.test(l); })) { return true; }
+    return Array.prototype.some.call(best.querySelectorAll('button, [role="button"], a'), function (b) {
+      var t = String(b.innerText || "").replace(/\s+/g, " ").trim(), a = b.getAttribute("aria-label") || b.getAttribute("title") || "";
+      return /^(replace|remove|delete|clear)( (file|resume|cv))?$/i.test(t) || /^(replace|remove|delete)\b/i.test(a);
+    });
+  }
   specs.forEach(function (s) {
+    if (s.done) { return; }
     var nodes;
     try { nodes = Array.prototype.slice.call(document.querySelectorAll(s.selector)); } catch (e) { nodes = []; }
     if (!nodes.length) { return; }
     var first = nodes[0], empty;
-    if (first.tagName === "BUTTON") {
+    var isBtn = first.tagName === "BUTTON" || first.getAttribute("role") === "button";
+    if (isBtn && first.getAttribute("aria-haspopup") !== "listbox") {
+      empty = !nodes.some(pressed);  // a Yes/No button group: one of them has to be on
+    } else if (first.tagName === "BUTTON") {
       empty = !String(first.innerText || "").trim() || /^select one$/i.test(String(first.innerText).trim());
     } else if (first.closest('[data-automation-id="multiselectInputContainer"]')) {
       var mc = first.closest('[data-automation-id="multiSelectContainer"]');
       empty = !mc || /^\s*0 items selected/i.test(mc.innerText || "");
     } else if (first.getAttribute("role") === "combobox") {
       var box = first.closest(".select__control");
-      empty = !(box && box.querySelector(".select__single-value"));
+      if (!box && !/^(INPUT|TEXTAREA)$/.test(first.tagName)) {
+        empty = !String(first.innerText || first.getAttribute("aria-valuetext") || "").trim();  // a custom, non-input dropdown
+      } else {
+        empty = !(box && box.querySelector(".select__single-value"));
+      }
     } else if (first.type === "radio" || first.type === "checkbox") {
       empty = !nodes.some(function (n) { return n.checked; });
     } else if (first.type === "file") {
-      empty = !(first.files && first.files.length);
+      empty = !(first.files && first.files.length) && !fileChip(first);
     } else {
       empty = !String(first.value || "").trim();
     }
@@ -170,7 +199,11 @@ def _page_text(page, timeout: int = 3000) -> str:
 # ------------------------------------------------------------------ cookie / consent banners
 
 _CONSENT_JS = r"""
-(function () {
+(function (mode) {
+  var KNOWN_REJECT = ['#onetrust-reject-all-handler', '#CybotCookiebotDialogBodyButtonDecline',
+    '#didomi-notice-disagree-button', '.osano-cm-denyAll', '[data-testid="uc-deny-all-button"]',
+    '.iubenda-cs-reject-btn', '#truste-consent-required', '#cookie-reject', '#reject-cookies'];
+  var REJECT = /^(reject all( cookies)?|decline all( cookies)?|deny all( cookies)?|reject( non[- ]essential( cookies)?)?|decline( cookies)?|deny|necessary( cookies)? only|only (strictly )?(necessary|essential)( cookies)?|essential( cookies)? only|use necessary cookies only|continue without accepting)$/i;
   var KNOWN = ['#onetrust-accept-btn-handler', '#accept-recommended-btn-handler',
     '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll', '#CybotCookiebotDialogBodyButtonAccept',
     '#truste-consent-button', '#didomi-notice-agree-button', '.osano-cm-accept-all', 'button.cc-allow',
@@ -203,8 +236,9 @@ _CONSENT_JS = r"""
     return false;
   }
   var chosen = null;
-  for (var i = 0; i < KNOWN.length && !chosen; i++) {
-    var k = document.querySelector(KNOWN[i]);
+  var known = mode === "reject" ? KNOWN_REJECT : KNOWN;
+  for (var i = 0; i < known.length && !chosen; i++) {
+    var k = document.querySelector(known[i]);
     if (k && shown(k) && !inRealForm(k)) { chosen = k; }
   }
   if (!chosen) {
@@ -213,45 +247,56 @@ _CONSENT_JS = r"""
       var el = els[j];
       if (el.type === "submit" || !shown(el) || inRealForm(el)) { continue; }
       var t = text(el.innerText || el.value || el.getAttribute("aria-label"));
-      if (!t || t.length > 40 || NOT.test(t)) { continue; }
+      if (!t || t.length > 40) { continue; }
+      if (mode === "reject") {
+        if (REJECT.test(t) && inConsentBox(el)) { chosen = el; }
+        continue;
+      }
+      if (NOT.test(t)) { continue; }
       if (STRONG.test(t) || (WEAK.test(t) && inConsentBox(el))) { chosen = el; }
     }
   }
   if (!chosen) { return false; }
   chosen.setAttribute("data-ja-consent", "1");
   return true;
-})()
+})
 """
 
 
-def _dismiss_consent(page, rounds: int = 3) -> int:
-    """Click "Accept all"-style buttons of cookie/consent banners (page and iframes). Returns how many were
-    dismissed. Only clearly cookie-consent controls match; nothing inside a form with inputs, and never a
-    submit control. Never raises."""
+def _dismiss_consent(page, rounds: int = 3, accept_fallback: bool = False) -> int:
+    """Dismiss cookie/consent banners (page and iframes), preferring "Reject all" / "Necessary only" (decision
+    A14). Only when ``accept_fallback`` is set and no reject-style button exists is an "Accept all" clicked:
+    callers set it only after the form could not be found, i.e. the banner really blocks the page. Returns
+    how many banners were dismissed. Only clearly cookie-consent controls match; nothing inside a form with
+    inputs, and never a submit control. Never raises."""
     done = 0
+    modes = ["reject"] + (["accept"] if accept_fallback else [])
     for _ in range(rounds):
         clicked = False
         try:
             frames = list(page.frames)
         except Exception:
             return done
-        for frame in frames:
-            try:
-                if not frame.evaluate(_CONSENT_JS):
+        for mode in modes:
+            for frame in frames:
+                try:
+                    if not frame.evaluate(_CONSENT_JS, mode):
+                        continue
+                    loc = frame.locator('[data-ja-consent="1"]').first
+                    try:
+                        loc.click(timeout=3000)
+                    except Exception:
+                        loc.evaluate("el => el.click()")  # an overlay or animation in the way
+                    try:
+                        loc.evaluate("el => el.removeAttribute('data-ja-consent')", timeout=500)
+                    except Exception:
+                        pass
+                    clicked = True
+                    done += 1
+                except Exception:
                     continue
-                loc = frame.locator('[data-ja-consent="1"]').first
-                try:
-                    loc.click(timeout=3000)
-                except Exception:
-                    loc.evaluate("el => el.click()")  # an overlay or animation in the way
-                try:
-                    loc.evaluate("el => el.removeAttribute('data-ja-consent')", timeout=500)
-                except Exception:
-                    pass
-                clicked = True
-                done += 1
-            except Exception:
-                continue
+            if clicked:
+                break  # a reject click is enough; accept is only tried when nothing was rejectable
         if not clicked:
             break
         try:
@@ -344,8 +389,9 @@ def _click_apply_entry(page) -> bool:
     _dismiss_consent(page)
     attempts = [page.get_by_role(role, name=_APPLY_NAME) for role in ("link", "button")]
     attempts.append(page.locator('a[href*="/apply" i], a[href*="apply=" i], a[href*="/application" i]'))
+    attempts.append(page.get_by_text(_APPLY_NAME))  # an <a> with no href is neither a link nor a button to the role locators
     for idx, loc in enumerate(attempts):
-        is_link = idx != 1
+        is_link = idx in (0, 2)
         try:
             n = min(loc.count(), 6)
         except Exception:
@@ -372,6 +418,22 @@ def _click_apply_entry(page) -> bool:
             except Exception:
                 continue
     return False
+
+
+def _follow_new_tab(ctx, page, before: list, wait_ms: int = 1500):
+    """The page to carry on with after an Apply click: a tab the click opened, else the same page."""
+    for _ in range(wait_ms // 250):
+        fresh = [p for p in ctx.pages if p not in before]
+        if fresh:
+            np = fresh[-1]
+            try:
+                np.on("dialog", lambda d: d.dismiss())
+                np.wait_for_load_state("domcontentloaded", timeout=20000)
+            except Exception:  # noqa: BLE001
+                pass
+            return np
+        page.wait_for_timeout(250)
+    return page
 
 
 def _settle(page, ms: int = 8000) -> None:
@@ -526,7 +588,8 @@ def _upload_landed(page, resume_pdf: str, tries: int = 8) -> bool:
     return False
 
 
-def _upload(frame, snapshot: FormSnapshot, resume_pdf: str, problems: list[str] | None = None) -> list[str]:
+def _upload(frame, snapshot: FormSnapshot, resume_pdf: str, problems: list[str] | None = None,
+            ok: set[str] | None = None) -> list[str]:
     done: list[str] = []
     files = [f for f in snapshot.fields if f.kind == "file"]
     candidates = [f for f in files if not _COVER_LABEL.search(f.label + " " + f.name)]
@@ -538,17 +601,23 @@ def _upload(frame, snapshot: FormSnapshot, resume_pdf: str, problems: list[str] 
         name = f.label or f.name or f.selector
         if _already_attached(frame.page, resume_pdf):  # a revisited step, or a retry: never attach a second copy
             done.append(name)
+            if ok is not None:
+                ok.add(f.selector)
             continue
         # recorded selector first, then "the k-th file input on the page" (a position path can go stale)
         for loc in (frame.locator(f.selector), frame.locator('input[type="file"]').nth(k)):
             try:
                 loc.set_input_files(resume_pdf, timeout=8000)
                 done.append(name)
+                if ok is not None:
+                    ok.add(f.selector)
                 break
             except PlaywrightError as e:
                 last = str(e).splitlines()[0][:120]
                 if _upload_landed(frame.page, resume_pdf):
                     done.append(name)  # it went in despite the error; attaching again would add a second copy
+                    if ok is not None:
+                        ok.add(f.selector)
                     break
         else:
             if problems is not None:
@@ -627,8 +696,10 @@ def _wait_uploaded(page, resume_pdf: str, seconds: int = 30) -> bool:
     return False
 
 
-def _required_empty(frame, snapshot: FormSnapshot) -> list[str]:
-    specs = [{"selector": f.selector, "label": f.label or f.name} for f in snapshot.fields if f.required]
+def _required_empty(frame, snapshot: FormSnapshot, uploaded: set[str] | None = None) -> list[str]:
+    """Labels of required fields still empty. A file box the tool attached to counts as filled."""
+    specs = [{"selector": f.selector, "label": f.label or f.name, "done": f.kind == "file" and f.selector in (uploaded or ())}
+             for f in snapshot.fields if f.required]
     if not specs:
         return []
     try:
@@ -708,8 +779,12 @@ def _login_wall(page) -> bool:
     return False
 
 
-def _find_next(page):
-    """A visible, enabled button that only advances a multi-step form. Never a submit button."""
+_CONTINUE_RE = re.compile(r"^\s*continue\s*$", re.I)
+
+
+def _find_next(page, resume_step: bool = False):
+    """A visible, enabled button that only advances a multi-step form. Never a submit button.
+    A bare "Continue" counts only on a resume-first step (the page's one field is the file box)."""
     for frame in page.frames:
         try:
             cands = frame.locator('button, input[type="button"], input[type="submit"], [role="button"]')
@@ -718,14 +793,14 @@ def _find_next(page):
                 if not c.is_visible() or not c.is_enabled():
                     continue
                 text = (c.inner_text() or c.get_attribute("value") or c.get_attribute("aria-label") or "").strip()
-                if text and _NEXT_RE.match(text) and not _SUBMIT_RE.search(text):
+                if text and (_NEXT_RE.match(text) or (resume_step and _CONTINUE_RE.match(text))) and not _SUBMIT_RE.search(text):
                     return c
         except PlaywrightError:
             continue
     return None
 
 
-def _click_next(page) -> bool:
+def _click_next(page, resume_step: bool = False) -> bool:
     """Find the Next button afresh and click it. The page shifts while you edit it, so a button found
     earlier can be gone by now: look again, and report failure instead of raising."""
     try:
@@ -733,7 +808,7 @@ def _click_next(page) -> bool:
     except PlaywrightError:
         pass
     for _ in range(3):
-        btn = _find_next(page)
+        btn = _find_next(page, resume_step)
         if btn is None:
             return False
         try:
@@ -804,6 +879,10 @@ def _locate_form(page):
     found = _best_frame(page)
     if found is None and _find_next(page) is not None:
         found = _best_frame(page, min_fields=1)
+    if found is None:  # a resume-first step: one file box and a Continue button
+        one = _best_frame(page, min_fields=1)
+        if one is not None and all(f.kind == "file" for f in one[1].fields) and _find_next(page, True) is not None:
+            found = one
     return found
 
 
@@ -817,7 +896,7 @@ def _await_form(page, seconds: int = 15):
         if found is not None:
             return found
         if tick % 4 == 1:  # a consent banner can appear late; a lazy iframe needs to be scrolled to
-            _dismiss_consent(page)
+            _dismiss_consent(page, accept_fallback=tick >= 5)  # accept only once the form stayed missing
             _nudge_iframes(page)
         page.wait_for_timeout(500)
     return None
@@ -940,23 +1019,136 @@ def _paste_cover_note(frame, cover_note: str, acc: Summary) -> bool:
         return False
 
 
-def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, cover_note: str = "") -> FillPlan:
+_AUTOFILL_JS = r"""
+(function () {
+  var PRESENT = /autofill (from|with|using)( your| my)? (resume|cv)|parse (your )?(resume|cv) to (fill|autofill)/i;
+  var BUSY = /autofilling|(analy[sz]ing|parsing|processing|reading|scanning) (your |the )?(resume|cv)/i;
+  var DONE = /autofill (completed|complete|successful|done|finished)|successfully (parsed|autofilled)|resume (parsed|analy[sz]ed)|we('| ha)ve autofilled/i;
+  function vis(e) {
+    for (var n = e; n && n.nodeType === 1; n = n.parentElement) {
+      var cs = getComputedStyle(n);
+      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) { return false; }
+    }
+    var r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  var st = { present: false, busy: false, done: false };
+  Array.prototype.forEach.call(document.querySelectorAll("body *"), function (e) {
+    if (e.children.length || /^(SCRIPT|STYLE|NOSCRIPT|OPTION)$/.test(e.tagName)) { return; }
+    var t = (e.textContent || "").replace(/\s+/g, " ");
+    if (!t || t.length > 200) { return; }
+    var p = PRESENT.test(t), b = BUSY.test(t), d = DONE.test(t);
+    if (!(p || b || d) || !vis(e)) { return; }
+    st.present = st.present || p; st.busy = st.busy || b; st.done = st.done || d;
+  });
+  return st;
+})()
+"""
+AUTOFILL_WAIT_SECONDS = 25
+
+
+def _autofill_state(frame) -> dict:
+    try:
+        st = frame.evaluate(_AUTOFILL_JS)
+        return st if isinstance(st, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _wait_autofill(frame, seconds: float = AUTOFILL_WAIT_SECONDS) -> str:
+    """After the resume went in, wait (bounded) for the site's resume parsing to finish: ``completed`` (its
+    marker showed), ``finished`` (the busy text went away), ``none`` (nothing started) or ``timeout``."""
+    page = frame.page
+    saw_busy, quiet = False, 0
+    for tick in range(int(seconds * 2)):
+        st = _autofill_state(frame)
+        if st.get("done"):
+            page.wait_for_timeout(800)  # the site writes its values a beat after the marker
+            return "completed"
+        if st.get("busy"):
+            saw_busy, quiet = True, 0
+        elif saw_busy:
+            quiet += 1
+            if quiet >= 3:
+                return "finished"
+        elif tick >= 8:
+            return "none"
+        page.wait_for_timeout(500)
+    return "timeout"
+
+
+_TEXTISH = ("text", "email", "tel", "url", "number", "date", "textarea")
+_REFILL_KINDS = _TEXTISH + ("select", "radio")
+
+
+def _not_fillable(frame, selector: str) -> bool:
+    """The element exists but is not an <input>/<textarea> (a custom dropdown the extractor took for text)."""
+    try:
+        return bool(frame.locator(selector).first.evaluate(
+            "e => !/^(INPUT|TEXTAREA)$/.test(e.tagName)", timeout=1500))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _refill_empty(page, frame, snapshot: FormSnapshot, plan: FillPlan, empty: list[str], ok: set[str],
+                  acc: Summary) -> list[str]:
+    """Required fields that came out empty after everything (a resume parser or a re-render cleared them):
+    put the plan's value back once and look again."""
+    want = set(empty)
+    again = [f for f in plan.fills if f.label in want and f.kind in _REFILL_KINDS and f.value]
+    if not again:
+        return empty
+    try:
+        frame.evaluate(fill_script(dataclasses.replace(plan, fills=again), alert=False))
+    except Exception:  # noqa: BLE001
+        return empty
+    _settle(page, 1000)
+    now = _required_empty(frame, snapshot, ok)
+    acc.notes.append(f"re-filled {len(again)} required field(s) the page had cleared")
+    return now
+
+
+def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, cover_note: str = "",
+               profile_city: str = "") -> FillPlan:
     """Fill one page of the form and fold what happened into ``acc``."""
+    uploaded: list[str] = []
+    upload_problems: list[str] = []
+    ok_sel: set[str] = set()
+    _wait_ok = True
+    resume_first = bool(resume_pdf) and any(f.kind == "file" for f in snapshot.fields) and bool(
+        _autofill_state(frame).get("present"))
+    if resume_first:
+        # "Autofill from resume": the site fills and CLEARS fields once the file is parsed. Upload first, let it
+        # finish, and only then type our answers.
+        uploaded = _upload(frame, snapshot, resume_pdf, upload_problems, ok_sel)
+        acc.notes += upload_problems
+        if uploaded:
+            if not _wait_uploaded(page, resume_pdf):
+                _wait_ok = False
+                acc.notes.append("the resume upload did not finish; check it before continuing")
+            outcome = _wait_autofill(frame)
+            if outcome == "timeout":
+                acc.notes.append(f"the site's resume autofill had not finished after {AUTOFILL_WAIT_SECONDS}s; continued")
     combobox.populate_options(frame, snapshot)  # custom dropdowns: read their real options
     plan = make_plan(snapshot)
     todo = _without_filled(frame, snapshot, plan, acc)  # resumed drafts: leave what is already there alone
-    frame.evaluate(fill_script(todo, alert=False))
+    todo = dataclasses.replace(todo, fills=list(todo.fills))
+    rows = frame.evaluate(fill_script(todo, alert=False))
+    missing = {r.get("field") for r in rows if isinstance(r, dict) and r.get("status") == "NOT FOUND"} if isinstance(rows, list) else set()
+    if missing:  # a "text" field that is really a custom dropdown: fill() cannot type into it, so click and pick
+        for i, f in enumerate(todo.fills):
+            if f.kind in _TEXTISH and f.label in missing and _not_fillable(frame, f.selector):
+                todo.fills[i] = dataclasses.replace(f, kind="combobox")
     _settle(page, 2000)
-    _, combo_failed = combobox.fill_comboboxes(frame, todo)
+    _, combo_failed = combobox.fill_comboboxes(frame, todo, profile_city)
     if combo_failed:
         acc.notes.append("dropdowns left for you: " + "; ".join(combo_failed))
-    upload_problems: list[str] = []
-    uploaded = _upload(frame, snapshot, resume_pdf, upload_problems)
-    acc.notes += upload_problems
-    _wait_ok = True
-    if uploaded and not _wait_uploaded(page, resume_pdf):
-        _wait_ok = False
-        acc.notes.append("the resume upload did not finish; check it before continuing")
+    if not resume_first:
+        uploaded = _upload(frame, snapshot, resume_pdf, upload_problems, ok_sel)
+        acc.notes += upload_problems
+        if uploaded and not _wait_uploaded(page, resume_pdf):
+            _wait_ok = False
+            acc.notes.append("the resume upload did not finish; check it before continuing")
     cover_done = _paste_cover_note(frame, cover_note, acc)
     acc.uploaded += uploaded
     acc.filled += len(todo.fills)
@@ -970,7 +1162,9 @@ def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, 
                                    manual=[m for m in plan.manual if not is_done(m)])
     acc.needs_review += [f.label for f in plan.fills if f.needs_review]
     acc.manual += [f"{m.label}: {m.note}" for m in plan.manual]
-    acc.required_empty = _required_empty(frame, snapshot)  # the current page only
+    acc.required_empty = _required_empty(frame, snapshot, ok_sel)  # the current page only
+    if acc.required_empty:
+        acc.required_empty = _refill_empty(page, frame, snapshot, plan, acc.required_empty, ok_sel, acc)
     if cover_done:
         acc.required_empty = [r for r in acc.required_empty if not _COVER_LABEL.search(r)]
     if upload_problems or (uploaded and not _wait_ok):
@@ -993,6 +1187,7 @@ def run_application(
     assist: Callable[[str], None] | None = None,
     unattended: bool = False,
     cover_note: str = "",
+    profile_city: str = "",
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -1016,7 +1211,7 @@ def run_application(
     with _sync_playwright()() as pw:
         ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
         try:
-            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note)
+            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city)
         except NeedsHuman as nh:
             acc.notes.append(str(nh))
             return BrowserResult("needs_human", acc, None, nh.reason)
@@ -1024,7 +1219,8 @@ def run_application(
             ctx.close()
 
 
-def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "") -> BrowserResult:
+def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "",
+           profile_city: str = "") -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
@@ -1075,10 +1271,13 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             _settle(page)
             continue
         found = _locate_form(page)
-        if found is None and entry_clicks < 3 and _click_apply_entry(page):
-            entry_clicks += 1
-            _settle(page)
-            continue  # re-check from the top: Apply often lands on a sign-in or create-account page
+        if found is None and entry_clicks < 3:
+            before = list(ctx.pages)
+            if _click_apply_entry(page):
+                entry_clicks += 1
+                page = _follow_new_tab(ctx, page, before)  # an Apply link that opens the form in a new tab
+                _settle(page)
+                continue  # re-check from the top: Apply often lands on a sign-in or create-account page
         if found is None and not _login_wall(page):
             found = _await_form(page)  # a single-page app is still drawing the next step
         if found is None and last is None and not _login_wall(page) and len(hosted_tried) < 2:
@@ -1145,9 +1344,11 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             _settle(page)
             continue
         notes_before = len(acc.notes)
-        plan = _fill_step(page, frame, snapshot, make_plan, resume_pdf, acc, cover_note)
+        # a resume already attached on an earlier step is not attached again (a resume-first step's box can stay on the page)
+        plan = _fill_step(page, frame, snapshot, make_plan, "" if acc.uploaded else resume_pdf, acc, cover_note, profile_city)
         last = (frame, snapshot, plan)
-        nxt = _find_next(page)
+        resume_only = all(f.kind == "file" for f in snapshot.fields)  # a resume-first step (Robert Half)
+        nxt = _find_next(page, resume_only)
         if nxt is None:
             return _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended)
         if (acc.required_empty or acc.captcha) and not blocked and assists < MAX_ASSISTS:
@@ -1163,7 +1364,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                 continue  # you clicked Next yourself: carry on from the new page
         _learn(learn, frame, snapshot, plan)  # this page's values are gone once we move on
         prev_sig = sig
-        if _click_next(page):
+        if _click_next(page, resume_only):
             _wait_step_change(page, sig)
         else:
             if blocked or assists >= MAX_ASSISTS:

@@ -91,6 +91,14 @@ class Context:
 REF_LEN = 8
 
 
+def _profile_city(profile) -> str:
+    """First part of the profile location (the city), for location autocompletes. Never raises."""
+    try:
+        return (profile.location or "").split(",")[0].strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def job_ref(job_id: str) -> str:
     """Short, stable handle for long IDs (Workday IDs are whole URL paths)."""
     return hashlib.sha1(job_id.encode()).hexdigest()[:REF_LEN]
@@ -914,6 +922,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             screenshot_path=export.job_folder(s, job, name) / "filled.png", approve=approve_cb,
             hold=hold_cb, headless=ctx.args.headless, learn=None if unattended else learn_cb,
             assist=assist_cb, unattended=unattended, cover_note=cover_text,
+            profile_city=_profile_city(ctx.profile()),
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")

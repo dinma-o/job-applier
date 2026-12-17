@@ -1,0 +1,29 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Synthetic custom country-code dropdown</title>
+<style>#cc_list{border:1px solid #888;width:260px}#cc_list div{padding:3px}</style></head><body>
+<!-- A non-input dropdown: a div with role=combobox. Click opens a list of role=option rows; typing filters it.
+     Locator.fill() on it raises "Element is not an <input>". -->
+<label id="cc_label">Country code</label>
+<div id="cc" role="combobox" tabindex="0" aria-haspopup="listbox" aria-labelledby="cc_label">Select</div>
+<div id="cc_list" role="listbox" style="display:none"></div>
+<label for="first">First name</label><input id="first" name="first">
+<label for="last">Last name</label><input id="last" name="last">
+<label for="email">Email</label><input id="email" name="email" type="email">
+<script>
+var OPTS = ["Canada +1", "United States +1", "United Kingdom +44", "Germany +49"];
+var cc = document.getElementById('cc'), list = document.getElementById('cc_list'), q = '';
+function render() {
+  list.innerHTML = '';
+  OPTS.filter(function (t) { return !q || t.toLowerCase().indexOf(q.toLowerCase()) >= 0; }).forEach(function (t) {
+    var o = document.createElement('div'); o.setAttribute('role', 'option'); o.textContent = t;
+    o.addEventListener('click', function () { cc.textContent = t; list.style.display = 'none'; q = ''; });
+    list.appendChild(o);
+  });
+}
+cc.addEventListener('click', function () { q = ''; render(); list.style.display = 'block'; });
+cc.addEventListener('keydown', function (e) {
+  if (e.key === 'Backspace') q = q.slice(0, -1);
+  else if (e.key.length === 1 && !e.ctrlKey) q += e.key;
+  render();
+});
+</script></body></html>

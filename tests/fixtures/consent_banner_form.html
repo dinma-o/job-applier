@@ -4,7 +4,7 @@
 <div id="onetrust-banner-sdk" role="dialog" aria-label="Cookie banner"><div class="box">
   <p>We use cookies to improve your experience.</p>
   <button id="manage" type="button">Cookie Settings</button>
-  <button id="reject" type="button" onclick="document.body.setAttribute('data-rejected','1');this.closest('#onetrust-banner-sdk').remove()">Reject All</button>
+  <button id="reject" type="button" onclick="document.body.setAttribute('data-rejected','1');this.closest('#onetrust-banner-sdk').remove();showForm()">Reject All</button>
   <button id="onetrust-accept-btn-handler" type="button" onclick="document.body.setAttribute('data-consent','1');this.closest('#onetrust-banner-sdk').remove();showForm()">Accept All</button>
 </div></div>
 <div id="late-banner" class="cookie-consent" style="display:none;position:fixed;bottom:0;left:0;right:0;background:#eee;z-index:9999">
@@ -25,6 +25,7 @@
 </form>
 <script>
  function showForm(){ if (location.hash !== '#noform') document.getElementById('f').style.display='block'; else document.getElementById('nothing').style.display='block'; }
+ if (location.hash === '#noreject') { document.getElementById('reject').remove(); }
  if (location.hash === '#late') {
    document.getElementById('onetrust-banner-sdk').remove(); showForm();
    setTimeout(function(){ document.getElementById('late-banner').style.display='block'; }, 1500);

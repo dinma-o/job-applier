@@ -12,7 +12,8 @@ _EXTRACT_JS = r"""
 (function () {
   "use strict";
   var SKIP_TYPES = { submit: 1, button: 1, reset: 1, image: 1, password: 1, hidden: 1 };
-  var SKIP_NAMES = /g-recaptcha-response|h-captcha-response|cf-turnstile-response|^_/i;
+  // names starting with an underscore are NOT skipped: Ashby's Name/Email are _systemfield_name / _systemfield_email
+  var SKIP_NAMES = /g-recaptcha-response|h-captcha-response|cf-turnstile-response|^_(csrf|token|honeypot|gotcha)/i;
 
   function text(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
   function esc(s) {
@@ -193,7 +194,44 @@ _EXTRACT_JS = r"""
       /\bRequired\s*$/.test(el.getAttribute("aria-label") || "");
   }
 
-  var fields = [], seenGroups = {};
+  var fields = [], anchors = [], seenGroups = {};
+  function add(el, f) { anchors.push(el); fields.push(f); }
+  // ---- yes/no style button groups (Ashby): 2-3 sibling buttons with short option text, no radio inputs.
+  var OPT = /^(yes|no|true|false|n\/a|not applicable|prefer not to (say|answer|disclose)|decline( to (answer|say|state|disclose))?|i (do not|don'?t) (wish|want) to .{1,30})$/i;
+  var REQCLS = /(^|[\s_-])required([\s_-]|$)/i;
+  var btnGroups = [], groupParents = [];
+  deepAll('button, [role="button"]').forEach(function (b) {
+    var p = b.parentElement;
+    if (!p || groupParents.indexOf(p) >= 0) { return; }
+    var kids = Array.prototype.filter.call(p.children, function (c) { return c.matches('button, [role="button"]'); });
+    if (kids.length < 2 || kids.length > 3 || kids[0] !== b) { return; }
+    var ok = kids.every(function (k) {
+      var t = text(k.innerText || k.textContent);
+      return t && t.length <= 40 && !k.disabled && visible(k);
+    });
+    if (!ok) { return; }
+    var yn = kids.every(function (k) { return OPT.test(text(k.innerText || k.textContent)); });
+    var tg = kids.every(function (k) { return k.hasAttribute("aria-pressed") || k.hasAttribute("aria-checked"); });
+    if (!yn && !tg) { return; }
+    groupParents.push(p); btnGroups.push({ parent: p, kids: kids });
+  });
+  function inButtonGroup(el) { return groupParents.indexOf(el.parentElement) >= 0; }
+  btnGroups.forEach(function (g) {
+    var first = g.kids[0];
+    reqSeen = false;
+    var lbl = tidy(g.parent.getAttribute("aria-label")) || groupLabel(first);
+    var box = g.parent.parentElement, lab = box && box.querySelector("label, legend");
+    var req = reqSeen || g.parent.getAttribute("aria-required") === "true" ||
+      !!(lab && typeof lab.className === "string" && REQCLS.test(lab.className)) ||
+      g.kids.some(function (k) { return k.getAttribute("aria-required") === "true"; });
+    var tag = first.tagName.toLowerCase();
+    add(first, {
+      selector: selectorFor(g.parent) + " > " + (first.matches("button") ? "button" : '[role="button"]'),
+      kind: "radio", label: lbl, name: "", required: req,
+      options: g.kids.map(function (k) { return text(k.innerText || k.textContent); }), max_length: -1
+    });
+  });
+
   var nodes = deepAll('input, select, textarea, button[aria-haspopup="listbox"]');
   Array.prototype.forEach.call(nodes, function (el) {
     var type = (el.type || "").toLowerCase();
@@ -203,6 +241,7 @@ _EXTRACT_JS = r"""
     if (el.tagName === "BUTTON" && !isListBtn) { return; }
     if ((SKIP_TYPES[type] && !isListBtn) || el.disabled || SKIP_NAMES.test(el.name || "")) { return; }
     if (!visible(el)) { return; }
+    if ((type === "checkbox" || type === "radio") && inButtonGroup(el)) { return; }  // Ashby's hidden twin of a Yes/No group
     var isCombo = el.getAttribute("role") === "combobox" || isListBtn ||
       !!el.closest('[data-automation-id="multiselectInputContainer"]');
     // react-select renders a hidden tabindex=-1 twin of every dropdown for validation: skip it
@@ -225,7 +264,7 @@ _EXTRACT_JS = r"""
       if (peers.length > 1) {
         if (seenGroups[gk]) { return; }
         seenGroups[gk] = true;
-        fields.push({
+        add(el, {
           selector: 'input[type="' + kind + '"][name="' + el.name.replace(/"/g, '\\"') + '"]',
           kind: kind, label: (reqSeen = false, groupLabel(el) || labelOf(el)), name: el.name,
           required: peers.some(isRequired) || reqSeen,
@@ -257,13 +296,22 @@ _EXTRACT_JS = r"""
     if (kind === "file" && /^(attach|upload|choose|browse|select file|enter manually|drop)/i.test(lbl)) {
       lbl = groupLabel(el) || lbl;  // "Attach" says nothing; the heading above it says Resume/CV or Cover Letter
     }
-    fields.push({
+    add(el, {
       selector: selectorFor(el), kind: kind,
       label: lbl,
       name: el.name || "", required: isRequired(el) || reqSeen, options: options,
       max_length: el.maxLength > 0 ? el.maxLength : -1
     });
   });
+
+  // document order, whichever pass found the field
+  var order = anchors.map(function (a, i) { return i; });
+  order.sort(function (x, y) {
+    if (anchors[x] === anchors[y]) { return x - y; }
+    var pos = anchors[x].compareDocumentPosition(anchors[y]);
+    return (pos & 4) ? -1 : (pos & 2) ? 1 : x - y;
+  });
+  fields = order.map(function (i) { return fields[i]; });
 
   var frames = Array.prototype.map.call(document.querySelectorAll("iframe"), function (f) {
     var src = f.getAttribute("src") || "";

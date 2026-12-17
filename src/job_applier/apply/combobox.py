@@ -25,6 +25,7 @@ _WIDGET_JS = """
   if (!el) return '';
   if (el.tagName === 'BUTTON') return 'wdlist';
   if (el.closest('[data-automation-id="multiselectInputContainer"]')) return 'wdmulti';
+  if (!/^(INPUT|TEXTAREA)$/.test(el.tagName) && !el.closest('.select__control')) return 'aria';  // a div/custom element: click, never fill
   return 'rselect';
 }
 """
@@ -64,6 +65,7 @@ _SHOWN_JS = """
   if (mc) { const t = clean(mc.innerText); return /^0 items selected/i.test(t) ? '' : t; }
   const box = el.closest('.select__control');
   const v = box && box.querySelector('.select__single-value');
+  if (!box && !/^(INPUT|TEXTAREA)$/.test(el.tagName)) return clean(el.innerText || el.getAttribute('aria-valuetext') || '');
   return v ? clean(v.textContent) : '';
 }
 """
@@ -81,13 +83,18 @@ _VALUES_JS = r"""
       const mc = el.closest('[data-automation-id="multiSelectContainer"]');
       if (el.tagName === 'BUTTON') { const t = clean(el.innerText); v = /^select one$/i.test(t) ? '' : t; }
       else if (mc) { const t = clean(mc.innerText); v = /^0 items selected/i.test(t) ? '' : t.replace(/^\d+ items? selected,?\s*/i, ''); }
-      else { const box = el.closest('.select__control'); const sv = box && box.querySelector('.select__single-value'); v = sv ? sv.textContent : ''; }
+      else {
+        const box = el.closest('.select__control'); const sv = box && box.querySelector('.select__single-value');
+        v = sv ? sv.textContent : (!box && !/^(INPUT|TEXTAREA)$/.test(el.tagName) ? (el.innerText || '') : '');
+      }
     } else if (s.kind === 'select') {
       v = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex].text : '';
     } else if (s.kind === 'radio') {
-      const hit = nodes.find(n => n.checked);
+      const pressed = n => n.checked || n.getAttribute('aria-pressed') === 'true' || n.getAttribute('aria-checked') === 'true' ||
+        n.getAttribute('aria-selected') === 'true' || /(^|[\s_-])(selected|active|checked|pressed)([\s_-]|$)/i.test(typeof n.className === 'string' ? n.className : '');
+      const hit = nodes.find(pressed);
       if (hit) {
-        const lab = hit.labels && hit.labels.length ? hit.labels[0].textContent : (hit.value || '');
+        const lab = hit.tagName !== 'INPUT' ? hit.textContent : (hit.labels && hit.labels.length ? hit.labels[0].textContent : (hit.value || ''));
         v = lab;
       }
     } else if (s.kind !== 'file' && s.kind !== 'checkbox') {
@@ -319,11 +326,47 @@ def _open(frame, selector: str, kind: str) -> None:
     loc = frame.locator(selector)
     loc.click(timeout=4000)
     if kind == "rselect":
-        loc.fill("")
+        try:
+            loc.fill("")
+        except Exception:  # not an <input> after all (a custom element): type through the keyboard instead
+            _clear_typed(frame)
     frame.wait_for_timeout(300)
 
 
+def _clear_typed(frame) -> None:
+    try:
+        frame.page.keyboard.press("Control+A")
+        frame.page.keyboard.press("Backspace")
+    except Exception:
+        pass
+
+
+def _type_query(frame, selector: str, query: str) -> None:
+    """Type a search term into an open dropdown: into its own input when it is one, else through the keyboard."""
+    loc = frame.locator(selector)
+    try:
+        loc.fill("")
+        loc.type(query[:60], delay=15)
+    except Exception:
+        _clear_typed(frame)
+        frame.page.keyboard.type(query[:60], delay=15)
+
+
+def _explain(e: Exception) -> str:
+    """A person-readable reason for an automation error (never a raw Playwright message)."""
+    msg = str(e)
+    first = msg.splitlines()[0] if msg else ""
+    if "not an <input>" in first or "not fillable" in first:
+        return "this dropdown cannot be typed into; choose it yourself"
+    if "Timeout" in first or type(e).__name__ == "TimeoutError":
+        return "the dropdown did not respond in time; choose it yourself"
+    first = re.sub(r"^(Locator|Frame|Page|ElementHandle)\.\w+:\s*", "", first)
+    return (first[:100] or type(e).__name__)
+
+
 def _option_locators(frame, selector: str, kind: str):
+    if kind == "aria":
+        return frame.locator('[role="option"]:visible')
     if kind == "wdlist":
         return frame.locator('[role="listbox"]:not([data-automation-id="selectedItemList"]) [role="option"]')
     if kind == "wdmulti":
@@ -453,16 +496,15 @@ def _click_option(frame, selector: str, kind: str, text: str) -> bool:
     return False
 
 
-def _choose_rselect(frame, selector: str, value: str, why: list[str] | None) -> bool:
-    """react-select: read the open list, then search with progressively shorter terms. Select only a
-    match that is exact after normalisation or the single high-confidence option."""
+def _choose_rselect(frame, selector: str, value: str, why: list[str] | None, kind: str = "rselect") -> bool:
+    """react-select (or a custom role=combobox element): read the open list, then search with progressively
+    shorter terms. Select only a match that is exact after normalisation or the single high-confidence option."""
     last = Match("none")
     seen: list[str] = []
     for n, query in enumerate([""] + search_queries(value)):  # "" = the unfiltered (preloaded) list
         if query:
-            frame.locator(selector).fill("")
-            frame.locator(selector).type(query[:60], delay=15)
-        opts = _settled_options(frame, selector, "rselect", 3000 if query else 600)
+            _type_query(frame, selector, query)
+        opts = _settled_options(frame, selector, kind, 3000 if query else 600)
         if not opts:
             continue
         seen = opts
@@ -470,7 +512,7 @@ def _choose_rselect(frame, selector: str, value: str, why: list[str] | None) -> 
         if last.status == "ambiguous":
             break
         if last.status == "match":
-            if _click_option(frame, selector, "rselect", last.option):
+            if _click_option(frame, selector, kind, last.option):
                 shown = frame.evaluate(_SHOWN_JS, selector)
                 if match_option(value, [shown]).status == "match" or _matches(shown, last.option):
                     return True
@@ -482,9 +524,42 @@ def _choose_rselect(frame, selector: str, value: str, why: list[str] | None) -> 
     return False
 
 
-def choose(frame, selector: str, value: str, why: list[str] | None = None) -> bool:
+def _starts_with_city(option: str, city: str) -> bool:
+    o, c = _fold(option), _fold(city)
+    return bool(c) and (o == c or o.startswith(c + " "))
+
+
+def _city_fallback(frame, selector: str, kind: str, cities: list[str], why: list[str] | None) -> bool:
+    """A city box that lists places as 'Toronto, ON, Canada': type the city, take the option that starts with it.
+    One option, or several that are the same place, is taken; different places stay for the human."""
+    for city in cities:
+        city = city.split(",")[0].strip()
+        if not city:
+            continue
+        _type_query(frame, selector, city)
+        opts = _settled_options(frame, selector, kind, 3000)
+        starts = _unique([o for o in opts if _starts_with_city(o, city)])
+        if not starts:
+            continue
+        places = {_loc_parts(o) for o in starts}
+        if len(starts) > 1 and (None in places or len(places) > 1):
+            if why is not None:
+                why.append("several options fit: " + " | ".join(starts[:3]))
+            return False
+        if _click_option(frame, selector, kind, starts[0]):
+            shown = frame.evaluate(_SHOWN_JS, selector)
+            if not shown or _fold(city) in _fold(shown):
+                return True
+    return False
+
+
+def choose(frame, selector: str, value: str, why: list[str] | None = None,
+           city_hints: list[str] | None = None) -> bool:
     """Select the option that is ``value`` (exact after normalisation, or the one clear match).
-    True only if the widget shows it afterwards. Ties and weak matches are left alone."""
+    True only if the widget shows it afterwards. Ties and weak matches are left alone.
+
+    ``city_hints`` (not None only for a City box): the profile city, tried before ``value``; and when nothing
+    matches, the city is typed and the option that starts with it is taken."""
     want = " ".join(value.split()).casefold()
     try:
         kind = frame.evaluate(_WIDGET_JS, selector) or "rselect"
@@ -493,8 +568,23 @@ def choose(frame, selector: str, value: str, why: list[str] | None = None) -> bo
             if _matches(held, value) or _related(held, want):
                 return True  # already set (a default such as the phone country code)
         _open(frame, selector, kind)
-        if kind == "rselect":
-            ok = _choose_rselect(frame, selector, value, why)
+        if kind in ("rselect", "aria"):
+            tries = list(dict.fromkeys([*(city_hints or []), value]))
+            ok, notes = False, []
+            for v in tries:
+                notes = []
+                if _choose_rselect(frame, selector, v, notes, kind):
+                    ok = True
+                    break
+                if any(n.startswith("several options fit") for n in notes):
+                    break  # a tie stays for the human
+            if not ok and city_hints is not None and not any(n.startswith("several options fit") for n in notes):
+                fb: list[str] = []
+                ok = _city_fallback(frame, selector, kind, tries, fb)
+                if fb:
+                    notes = fb
+            if not ok and why is not None:
+                why.extend(notes[-1:])
             _close_menus(frame)
             return ok
         if kind == "wdmulti" and not _option_locators(frame, selector, kind).count():
@@ -528,7 +618,7 @@ def choose(frame, selector: str, value: str, why: list[str] | None = None) -> bo
     except Exception as e:
         log.debug("combobox %s: choose failed: %s", selector, e)
         if why is not None:
-            why.append(f"{type(e).__name__}: {str(e).splitlines()[0][:100]}")
+            why.append(_explain(e))
     try:
         frame.page.keyboard.press("Escape")
     except Exception:
@@ -536,15 +626,22 @@ def choose(frame, selector: str, value: str, why: list[str] | None = None) -> bo
     return False
 
 
-def fill_comboboxes(frame, plan: FillPlan) -> tuple[list[str], list[str]]:
-    """Returns (labels set, labels that could not be set). Failed ones become manual."""
+_CITY_LABEL = re.compile(r"\b(city|town)\b", re.I)
+_NOT_CITY = re.compile(r"\b(country|state|province|region|postal|zip)\b", re.I)
+
+
+def fill_comboboxes(frame, plan: FillPlan, profile_city: str = "") -> tuple[list[str], list[str]]:
+    """Returns (labels set, labels that could not be set). Failed ones become manual.
+    ``profile_city`` is the owner's own city (job-agnostic); City boxes try it before the job's value."""
     done: list[str] = []
     failed: list[str] = []
     for fill in list(plan.fills):
         if fill.kind != "combobox":
             continue
         why: list[str] = []
-        if choose(frame, fill.selector, fill.value, why):
+        is_city = bool(_CITY_LABEL.search(fill.label) and not _NOT_CITY.search(fill.label))
+        hints = ([profile_city] if profile_city else []) if is_city else None
+        if choose(frame, fill.selector, fill.value, why, hints):
             done.append(fill.label)
             _outline(frame, fill.selector, fill.needs_review)
         else:

@@ -66,18 +66,30 @@ class ConsentAndIframeTests(unittest.TestCase):
 
     # --- consent -------------------------------------------------------------------------
 
-    def test_banner_is_accepted_not_rejected_and_the_form_is_then_filled(self):
+    def test_banner_is_rejected_and_the_form_is_then_filled(self):
         res = self._run(CONSENT.as_uri())
         self.assertEqual(res.status, "ready_to_review", res.summary.notes)
         self.assertGreaterEqual(res.summary.filled, 3)
 
-    def test_dismiss_clicks_accept_only(self):
+    def test_dismiss_prefers_reject_over_accept(self):
         def check(page):
-            n = browser._dismiss_consent(page)
-            return n, page.evaluate("[document.body.dataset.consent, document.body.dataset.rejected || '']")
+            n = browser._dismiss_consent(page, accept_fallback=True)
+            return n, page.evaluate("[document.body.dataset.consent || '', document.body.dataset.rejected || '']")
         n, flags = self._with_page(CONSENT.as_uri(), check)
         self.assertEqual(n, 1)
-        self.assertEqual(flags, ["1", ""])
+        self.assertEqual(flags, ["", "1"])
+
+    def test_accept_is_only_a_fallback_when_there_is_no_reject_button(self):
+        def check(page):
+            first = browser._dismiss_consent(page)  # no reject button: nothing is accepted by default
+            left = page.evaluate("!!document.getElementById('onetrust-banner-sdk')")
+            second = browser._dismiss_consent(page, accept_fallback=True)
+            return first, left, second, page.evaluate("document.body.dataset.consent || ''")
+        self.assertEqual(self._with_page(CONSENT.as_uri() + "#noreject", check), (0, True, 1, "1"))
+
+    def test_form_hidden_behind_an_accept_only_banner_is_still_reached(self):
+        res = self._run(CONSENT.as_uri() + "#noreject")
+        self.assertEqual(res.status, "ready_to_review", res.summary.notes)
 
     def test_buttons_inside_the_application_form_are_never_clicked_as_consent(self):
         def check(page):
@@ -89,13 +101,13 @@ class ConsentAndIframeTests(unittest.TestCase):
         n, flags = self._with_page(CONSENT.as_uri(), check)
         self.assertEqual((n, flags), (0, ["", "", "", ""]))
 
-    def test_a_banner_that_appears_late_is_dismissed(self):
+    def test_a_late_banner_that_does_not_block_the_form_is_left_alone(self):
         def check(page):
             page.wait_for_timeout(2200)
-            n = browser._dismiss_consent(page)
-            return n, page.evaluate("document.body.dataset.lateConsent || ''")
-        n, flag = self._with_page(CONSENT.as_uri() + "#late", check)
-        self.assertEqual((n, flag), (1, "1"))
+            left_alone = browser._dismiss_consent(page)
+            fallback = browser._dismiss_consent(page, accept_fallback=True)
+            return left_alone, fallback, page.evaluate("document.body.dataset.lateConsent || ''")
+        self.assertEqual(self._with_page(CONSENT.as_uri() + "#late", check), (0, 1, "1"))
 
     def test_no_form_after_consent_is_a_precise_reason_with_a_note(self):
         res = self._run(CONSENT.as_uri() + "#noform")

@@ -91,6 +91,7 @@ _FILL_JS = r"""
   }
   function radioLabel(el) {
     var parts = [], i;
+    if (el.tagName !== "INPUT") { return el.textContent; }  // a button group: the button's own text
     if (el.labels) { for (i = 0; i < el.labels.length; i++) { parts.push(el.labels[i].textContent); } }
     if (!parts.length && el.getAttribute("aria-label")) { parts.push(el.getAttribute("aria-label")); }
     if (!parts.length) {
@@ -104,9 +105,19 @@ _FILL_JS = r"""
     }
     return parts.join(" ");
   }
-  // The only place a click is performed: choosing a radio option.
+  var SELECTED_CLASS = /(^|[\s_-])(selected|active|checked|pressed)([\s_-]|$)/i;
+  function isPressed(n) {
+    if (n.type === "radio") { return !!n.checked; }
+    return n.getAttribute("aria-pressed") === "true" || n.getAttribute("aria-checked") === "true" ||
+      n.getAttribute("aria-selected") === "true" || SELECTED_CLASS.test(typeof n.className === "string" ? n.className : "");
+  }
+  // Yes/No question rendered as sibling buttons (no radio inputs): the extractor lists them as a radio group.
+  function isOptionButton(n) { return n.tagName === "BUTTON" || n.getAttribute("role") === "button"; }
+  // The only place a click is performed: choosing a radio option (or the matching button of a Yes/No group).
   function fillRadio(fill) {
-    var nodes = findAll(fill.selector).filter(function (n) { return n.type === "radio" && !n.disabled; });
+    var nodes = findAll(fill.selector).filter(function (n) {
+      return !n.disabled && (n.type === "radio" || isOptionButton(n));
+    });
     var want = norm(fill.value), hit = null, i;
     for (i = 0; i < nodes.length && !hit; i++) {
       if (norm(radioLabel(nodes[i])) === want || norm(nodes[i].value) === want) { hit = nodes[i]; }
@@ -115,7 +126,8 @@ _FILL_JS = r"""
       if (norm(radioLabel(nodes[i])).indexOf(want) >= 0) { hit = nodes[i]; }
     }
     if (!hit) { return null; }
-    if (!hit.checked) { hit.click(); }
+    if (hit.tagName === "BUTTON" && hit.closest("form")) { hit.setAttribute("type", "button"); }  // a click here never sends the form
+    if (!isPressed(hit)) { hit.click(); }
     return hit;
   }
 
@@ -150,6 +162,7 @@ _FILL_JS = r"""
   if (MANUAL.length) { console.log("[job-applier] You must do these yourself:"); console.table(MANUAL); }
   if (__ALERT__) window.alert("Filled " + filled + " fields (" + review + " need review, " + missing +
                " not found). Review orange fields, upload your resume, complete any CAPTCHA, then submit yourself.");
+  return rows;
 })();
 """
 
