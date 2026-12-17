@@ -60,6 +60,15 @@ def _re(p: str) -> re.Pattern[str]:
     return re.compile(p, re.I)
 
 
+_GRAD_LEVEL_RE = _re(r"\b(graduate|doctora\w*|ph\.?d|master'?s?|postgrad\w*)\b")
+
+
+def _gpa_answer(p) -> str:
+    """Cumulative undergraduate GPA from ``fixed_answers['gpa']`` (graduate/doctorate boxes are handled
+    by the caller, which can see the label)."""
+    return (p.fixed_answers.get("gpa") or "").strip()
+
+
 def _fixed(key: str) -> Callable[[Profile], str]:
     return lambda p: (p.fixed_answers.get(key) or "").strip()
 
@@ -292,8 +301,8 @@ _RULES: list[_Rule] = [
     _Rule("education_status", _re(r"\b(education status|current (level|year) of (study|education)|year in school|"
                                    r"class standing|academic (year|standing|level))\b"),
           _education_status, "profile has no education dates"),
-    _Rule("gpa", _re(r"\b(gpa|grade point)\b"), lambda p: "",
-          "GPA is not stored in the profile: answer it yourself (it is saved for next time)"),
+    _Rule("gpa", _re(r"\b(gpa|grade point)\b"), lambda p: _gpa_answer(p),
+          "no gpa in fixed_answers: add it to your profile (cumulative, 4.0 scale)"),
     _Rule("field_of_study", _re(r"\b(field of study|major|discipline|area of study)\b"), _field_of_study,
           "profile has no education entry"),
     _Rule("degree", _re(r"\bdegree\b"), _degree, "profile has no education entry"),
@@ -935,6 +944,9 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
         if rule.key == "commute":
             return _commute_answer(ctx, field)
         value = rule.resolve(ctx.profile)
+        if rule.key == "gpa" and _GRAD_LEVEL_RE.search(field.label):
+            return _manual(field, "graduate/doctorate GPA: the profile has no such degree; leave blank or "
+                                  f"answer it yourself [field: {field.label[:80]!r}]")
         if rule.key in _SELF_ID_RULES:
             return _self_id(ctx, field, value)
         if not value:

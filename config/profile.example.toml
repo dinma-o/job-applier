@@ -32,6 +32,7 @@ available_from = "January 2027"
 salary_expectation = "Open to discussing; flexible within the posted range"
 willing_to_relocate = "Yes"
 willing_onsite = "Yes"             # commute / on-site / hybrid questions; leave out to have them flagged
+gpa = "0.00"                       # cumulative undergraduate GPA on a 4.0 scale (copy from your transcript)
 salary_ok = "Yes"                  # "does the salary range meet your expectations?"; leave out to accept posted ranges (flagged)
 notice_period = "Immediately"      # leave out to have notice-period questions flagged
 over_18 = "Yes"

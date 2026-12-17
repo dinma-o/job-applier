@@ -171,7 +171,7 @@ class MissingFactsTests(unittest.TestCase):
         for label in ("GPA (Undergraduate)", "What is your cumulative GPA?"):
             fill, filled = _one(_f(label), llm=StubLLM())
             self.assertFalse(filled)
-            self.assertIn("not stored in the profile", fill.note)
+            self.assertIn("no gpa in fixed_answers", fill.note)
             self.assertIn(label, fill.note)
 
     def test_gpa_never_reaches_the_model(self):
@@ -438,3 +438,28 @@ class SalaryFitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GpaTests(unittest.TestCase):
+    """GPA comes from fixed_answers; graduate/doctorate boxes are never filled with the undergraduate number."""
+
+    def _fill(self, label, gpa="2.71"):
+        fixed = {"gpa": gpa} if gpa is not None else None
+        return _one(_f(label), fixed=fixed, llm=StubLLM())
+
+    def test_undergraduate_and_plain_gpa_filled(self):
+        for label in ("GPA", "Cumulative GPA", "GPA (Undergraduate)"):
+            fill, filled = self._fill(label)
+            self.assertTrue(filled, label)
+            self.assertEqual(fill.value, "2.71", label)
+
+    def test_graduate_and_doctorate_stay_blank(self):
+        for label in ("GPA (Graduate)", "GPA (Doctorate)", "Master's GPA", "PhD GPA"):
+            fill, filled = self._fill(label)
+            self.assertFalse(filled, label)
+            self.assertIn("graduate/doctorate", fill.note)
+
+    def test_missing_gpa_is_flagged(self):
+        fill, filled = self._fill("GPA", gpa=None)
+        self.assertFalse(filled)
+        self.assertIn("no gpa in fixed_answers", fill.note)
