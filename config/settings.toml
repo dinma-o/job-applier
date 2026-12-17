@@ -144,3 +144,12 @@ critique_min_score = 8         # stop improving once the critic scores >= this (
 browser_profile = "data/browser-profile"   # dedicated profile; never your real Chrome
 max_per_run = 10               # applications opened per run
 max_attempts = 3               # unattended runs stop retrying a failed job after this many tries
+default_employer_limit = 0     # applications per window for employers with no entry below (0 = no limit)
+default_employer_window_days = 90
+
+# Published application limits, keyed by company_id. Applications submitted or waiting in
+# `review` count toward the cap; autoapply skips an employer at its limit (`--ignore-limits` overrides).
+[auto.employer_limits]
+# Cohere's Ashby form: "Candidates may not apply more than 5 times in any 90 day span; may not re-apply
+# to the same role within 365 days if not presented with an offer"
+cohere = { max = 5, days = 90, same_role_days = 365 }

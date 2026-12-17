@@ -393,6 +393,28 @@ class Database:
         return self.conn.execute(f"SELECT * FROM apply_queue WHERE status IN ({marks}) ORDER BY updated_at",
                                  [str(x) for x in statuses]).fetchall()
 
+    def employer_queue_rows(self, company_id: str, since_iso: str) -> list[sqlite3.Row]:
+        """Queue rows that use up an employer's application quota: ``submitted`` since ``since_iso`` (by
+        updated_at, which is the submit time) plus every ``ready_to_review`` row (pending: it will probably
+        be sent). Columns: job_id, title, status, updated_at."""
+        return self.conn.execute(
+            """SELECT q.job_id, j.title, q.status, q.updated_at FROM apply_queue q
+               JOIN jobs j ON j.job_id = q.job_id
+               WHERE j.company_id = ? AND (q.status = 'ready_to_review'
+                     OR (q.status = 'submitted' AND q.updated_at >= ?))
+               ORDER BY q.updated_at""", (company_id, since_iso)).fetchall()
+
+    def employer_application_counts(self, company_id: str, since_iso: str) -> tuple[int, int]:
+        """(submitted since ``since_iso``, pending ready_to_review) for one employer."""
+        rows = self.employer_queue_rows(company_id, since_iso)
+        pending = sum(r["status"] == "ready_to_review" for r in rows)
+        return len(rows) - pending, pending
+
+    def employer_ids_with_queue_use(self) -> list[str]:
+        return [r[0] for r in self.conn.execute(
+            """SELECT DISTINCT j.company_id FROM apply_queue q JOIN jobs j ON j.job_id = q.job_id
+               WHERE q.status IN ('submitted', 'ready_to_review') ORDER BY j.company_id""")]
+
     def upsert_application(self, app: Application) -> None:
         row = asdict(app)
         row["status"] = app.status.value

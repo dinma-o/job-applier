@@ -739,12 +739,21 @@ def _select_for_apply(ctx: Context):
     from . import autoapply as aa
 
     s = ctx.settings
+    ignore = bool(getattr(ctx.args, "ignore_limits", False))
     if ctx.args.refs:
         states = [ctx.require_job(r) for r in ctx.args.refs]
+        if not ignore:
+            states, skips = aa.filter_explicit(ctx.db, s, states)
+            for why in skips:
+                print(f"  skipped (employer limit): {why} (--ignore-limits to override)")
     else:
         min_match = ctx.args.min_match if ctx.args.min_match is not None else s.auto.min_match_pct
+        skipped: list[str] = []
         states = aa.select_jobs(ctx.db, s, min_match=min_match, limit=ctx.args.limit or s.auto.max_per_run,
-                                max_years=getattr(ctx.criteria(), "max_required_years", 0))
+                                max_years=getattr(ctx.criteria(), "max_required_years", 0),
+                                ignore_limits=ignore, skipped=skipped)
+        for why in skipped:
+            print(f"  skipped (employer limit): {why}")
         if getattr(ctx.args, "unattended", False):
             # a job already parked, filled or finished is not redone; only new or failed ones are
             # a FAILED job is retried only while it is under the [auto] max_attempts cap
@@ -1013,6 +1022,22 @@ def _print_queue_counts(ctx: Context) -> None:
     print(f"\nQueue: {needs} need you, {len(rows) - needs} ready to review. Run `./run review`.")
 
 
+def cmd_limits(ctx: Context) -> int:
+    """Read-only: employers with an application limit, and how much of it is used."""
+    from . import autoapply as aa
+
+    rows = aa.limits_report(ctx.db, ctx.settings)
+    if not rows:
+        print("No employer limits configured ([auto.employer_limits] in config/settings.toml).")
+        return 0
+    print(f"{'employer':24} {'used':>4} {'pending':>7} {'max':>4} {'window':>7}  oldest counted ages out")
+    for r in rows:
+        ages = r["oldest_ages_out"] or ("-" if not r["pending"] else "- (pending only)")
+        print(f"{r['company_id'][:24]:24} {r['submitted']:>4} {r['pending']:>7} {r['max']:>4} "
+              f"{str(r['days']) + 'd':>7}  {ages}")
+    return 0
+
+
 def cmd_autoapply(ctx: Context) -> int:
     """Packet + critique + named resume + browser fill; you approve each submission."""
     states = _select_for_apply(ctx)
@@ -1136,7 +1161,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--headless", action="store_true", help="hidden browser (testing only; you cannot review)")
     sp.add_argument("--unattended", action="store_true",
                     help="fill as far as possible without you; park jobs that need you (see `review`); never submits")
+    sp.add_argument("--ignore-limits", action="store_true",
+                    help="do not skip employers at their published application limit")
     add_provider(sp)
+
+    add("limits", cmd_limits, "read-only: per-employer application limits, used and pending")
 
     sp = add("review", cmd_review, "your sitting: do the steps parked for you, then decide on the filled applications")
     sp.add_argument("--list", action="store_true", help="show the apply queue and exit")
