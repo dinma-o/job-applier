@@ -109,9 +109,16 @@ def improve_packet(
         feedback = c.feedback.strip()[:MAX_FEEDBACK_CHARS]
         if not feedback:
             break
-        path = generate(feedback)
+        try:
+            path = generate(feedback)
+        except LLMError as e:  # bounded: a throttled model ends the loop, it never hangs it
+            log.warning("improve round failed (%s); keeping the previous draft", type(e).__name__)
+            break
     if history:
         best = max(history, key=lambda r: (r.score, -r.round))
         if best is not history[-1]:
-            path = generate(best.feedback_used)
+            try:
+                path = generate(best.feedback_used)
+            except LLMError as e:
+                log.warning("could not restore the best draft (%s); keeping the latest", type(e).__name__)
     return path, history

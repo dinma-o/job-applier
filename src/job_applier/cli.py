@@ -14,6 +14,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -390,7 +391,8 @@ def _run_sync(ctx: Context) -> None:
 
 def cmd_list(ctx: Context) -> int:
     # Default view hides filtered-out jobs; ask for them with --stage filtered_out.
-    stages = [Stage(s) for s in ctx.args.stage] if ctx.args.stage else [s for s in Stage if s != Stage.FILTERED_OUT]
+    every = getattr(ctx.args, "include_filtered", False)
+    stages = [Stage(s) for s in ctx.args.stage] if ctx.args.stage else [s for s in Stage if every or s != Stage.FILTERED_OUT]
     jobs = ctx.db.list_jobs(stages=stages, open_only=not ctx.args.all)
     if ctx.args.tier:
         jobs = [j for j in jobs if j.tier and j.tier.value in ctx.args.tier]
@@ -793,6 +795,14 @@ def _prepare_for(ctx: Context, state, llm, *, reuse: bool):
                       critique=not ctx.args.no_critique)
 
 
+_CONSENT_LABEL = re.compile(r"\b(agree|consent|acknowledg\w*|certify|attest|i have read|i understand|privacy|terms)\b", re.I)
+
+
+def required_blockers(required_empty: list[str]) -> list[str]:
+    """Required fields still empty, minus consent/acknowledgement ticks (the owner's own click by design)."""
+    return [r for r in required_empty if not _CONSENT_LABEL.search(r)]
+
+
 def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, apply_llm, reuse: bool = False) -> None:
     """One job, start to finish. Unattended: fill as far as possible without a person, park it, never wait.
 
@@ -893,18 +903,28 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         approve_cb = approve
         hold_cb = lambda: input("  Press Enter here when you are done with the browser window... ")  # noqa: E731
         assist_cb = lambda msg: input(f"  {msg} Press Enter here when done... ")  # noqa: E731
+    cover_path = prepared.exported.get("cover")
+    try:
+        cover_text = Path(cover_path).read_text(encoding="utf-8") if cover_path else ""
+    except OSError:
+        cover_text = ""
     try:
         result = run_application(
             url, s.path(s.auto.browser_profile), make_plan, resume_pdf=prepared.pdf,
             screenshot_path=export.job_folder(s, job, name) / "filled.png", approve=approve_cb,
             hold=hold_cb, headless=ctx.args.headless, learn=None if unattended else learn_cb,
-            assist=assist_cb, unattended=unattended,
+            assist=assist_cb, unattended=unattended, cover_note=cover_text,
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")
         _q(QueueStatus.FAILED, reason=QueueReason.BROWSER_ERROR, detail=_short_error(e))
         return
     print(f"  result: {result.status}" + (f" ({result.reason})" if result.reason else ""))
+    if result.plan is not None:  # the plan on disk should show what the page really got (uploads, cover note)
+        try:
+            export.write_fill_plan(s, job, name, result.plan)
+        except Exception:  # noqa: BLE001
+            log.debug("could not rewrite fill-plan.md", exc_info=True)
     for note in result.summary.notes:
         print(f"  note: {note}")
     detail = "; ".join(result.summary.notes[-2:])
@@ -923,6 +943,11 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         print("  parked: needs you; handle it with `./run review`")
         return
     if result.status == "ready_to_review":
+        missing = required_blockers(result.summary.required_empty)
+        if missing:  # a required field is empty: it is not ready, whatever the page looks like
+            _q(QueueStatus.NEEDS_HUMAN, reason=QueueReason.NEEDS_INPUT, detail="required and empty: " + "; ".join(missing))
+            print("  parked: required fields are empty; handle it with `./run review`")
+            return
         _q(QueueStatus.READY_TO_REVIEW, detail=detail)
         print("  filled and ready: `./run review` to look it over and decide")
         return
@@ -1089,6 +1114,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--stage", action="append", choices=[s.value for s in Stage])
     sp.add_argument("--tier", action="append", choices=[t.value for t in Tier])
     sp.add_argument("--all", action="store_true", help="include closed jobs")
+    sp.add_argument("--include-filtered", action="store_true",
+                    help="also list jobs the rule filter dropped (hidden by default; they still have refs)")
     sp.add_argument("--limit", type=int, default=50)
 
     sp = add("autoapply", cmd_autoapply, "packet + critique + named resume + browser fill; you approve each submit")

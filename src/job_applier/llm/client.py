@@ -33,6 +33,7 @@ from .ratelimit import RateLimiter
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 
+DEFAULT_MAX_RETRY_SECONDS = 90.0  # total time one provider call may spend backing off from 429s
 MAX_INPUT_CHARS = 400_000  # sanity guard against sending a whole board by mistake
 TRUNCATED_REASONS = {"max_tokens", "length", "max_output_tokens"}
 SCHEMA_INSTRUCTION = (
@@ -52,6 +53,8 @@ class LLMClient:
         max_rate_limit_retries: int = 6,
         max_repairs: int = 1,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        max_retry_seconds: float = DEFAULT_MAX_RETRY_SECONDS,
     ):
         self.provider = provider
         self.cache = cache
@@ -60,6 +63,8 @@ class LLMClient:
         self.max_rate_limit_retries = max_rate_limit_retries
         self.max_repairs = max_repairs  # default repair rounds after invalid JSON
         self._sleep = sleep
+        self._clock = clock
+        self.max_retry_seconds = max_retry_seconds
 
     @property
     def model_label(self) -> str:
@@ -182,6 +187,7 @@ class LLMClient:
         """One budgeted provider call with 429 backoff. Logs failures; caller logs success."""
         req = LLMRequest(system=system, messages=messages, json_schema=schema, max_tokens=max_tokens)
         attempt = 0
+        started = self._clock()
         while True:
             self.limiter.acquire()  # only real provider calls consume budget
             try:
@@ -192,6 +198,15 @@ class LLMClient:
                     raise
                 attempt += 1
                 delay = min((e.retry_after or 10) * attempt, 60)
+                # Hard cap on the TOTAL time spent backing off, so a throttled provider
+                # can never hang the run (an unbounded wait once blocked autoapply).
+                spent = self._clock() - started
+                if spent + delay > self.max_retry_seconds:
+                    self._log_usage(task, None, ok=False, error_type="LLMRateLimited")
+                    raise LLMRateLimited(
+                        f"{task}: still rate limited after {spent:.0f}s of retries "
+                        f"(limit {self.max_retry_seconds:.0f}s)", e.retry_after
+                    ) from None
                 log.info("%s: rate limited by provider; retrying in %.0fs", task, delay)
                 self._sleep(delay)
             except Exception as e:

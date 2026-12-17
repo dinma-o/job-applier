@@ -124,10 +124,17 @@ _ICON_FALLBACK = re.compile(r"\bSVGs? not supported by this browser\.?", re.I)
 _REQ_TAIL = re.compile(r"(?:\s*\(\s*required\s*\)|\s*[*\u2731\u2217]+|(?<=\s)required)\s*$", re.I)
 
 
+_STAR_CUT = re.compile(r"\s*[\u2731\u2217*]+(?=\s*\S)")
+
+
 def tidy_label(value: str) -> tuple[str, bool]:
     """Label -> (label without icon fallback text or trailing '*'/'Required', whether a marker was removed)."""
     text = " ".join(_ICON_FALLBACK.sub(" ", value).split())
     stripped = False
+    # A required asterisk ends the question; later text is widget status ("No location found...Loading").
+    star = _STAR_CUT.search(text)
+    if star and star.start() > 0 and text[star.end():].strip():
+        text, stripped = text[: star.start()].strip(), True
     while True:
         new = _REQ_TAIL.sub("", text).strip()
         if new == text:

@@ -172,6 +172,19 @@ def _education_status(profile: Profile) -> str:
     return "Freshman" if done < 0.25 else "Sophomore" if done < 0.5 else "Junior" if done < 0.75 else "Senior"
 
 
+def _is_student(profile: Profile) -> str:
+    """'Yes' while the most recent education entry ends in the future, 'No' once it has ended, '' if unknown."""
+    e = _education(profile)
+    if e is None or not e.end or len(e.end) < 4:
+        return ""
+    try:
+        end = int(e.end[:4]) + (int(e.end[5:7]) if len(e.end) >= 7 else 6) / 12
+    except ValueError:
+        return ""
+    now = datetime.now(timezone.utc)
+    return "Yes" if end > now.year + (now.month - 1) / 12 else "No"
+
+
 def _location_parts(profile: Profile) -> list[str]:
     return [x.strip() for x in profile.location.split(",") if x.strip()]
 
@@ -314,7 +327,12 @@ _EEO_GUARD = _re(
     r"veteran|military|disabilit\w*|disabled|pronouns?)\b"
 )
 _QUESTION_RE = _re(r"^\s*(why|describe|tell (us|me)|explain|what|how|please (describe|explain|share|tell))\b")
-_PREV_WORKED_RE = _re(r"\b(previously|ever|formerly)\b.*\b(worked|employed|consulted)\b.*\b(at|for|with)\b")
+_PREV_WORKED_RE = _re(r"\b(previously|ever|formerly)\b.*\b(worked|employed|consulted)\b.*\b(at|for|with|by)\b")
+_STUDENT_RE = _re(r"\b(currently|presently)\b.*\b(a student|student|enrolled|studying|in school)\b|"
+                  r"\bcurrently enrolled\b|\bare you (a |an )?(current )?(full[- ]time )?student\b")
+_MARKETING_RE = _re(r"\b(whatsapp|sms|text messag\w*|marketing|promotional|newsletter)\b|\bopt[- ]?in\b.*\b(text|messag\w*)\b")
+_RECORDING_RE = _re(r"\bbrighthire\b|\brecord(ed|ing)?\b.*\binterview|\binterview\w*\b.*\brecord(ed|ing|ings)?\b")
+_LOCATION_Q_RE = _re(r"\b(which|what)\b.*\b(locations?|offices?)\b|\boffice locations?\b|\blocations? of interest\b")
 
 
 def normalize_org(name: str) -> str:
@@ -877,6 +895,25 @@ def _commute_answer(ctx: _Ctx, field: FormField) -> FieldFill:
     return _manual(field, f"no willing_onsite in fixed_answers (profile_missing) [field: {field.label[:80]!r}]")
 
 
+def _location_choice(ctx: _Ctx, field: FormField) -> FieldFill:
+    """Pick the option that is the JOB's location (exact or one clear city match); else the owner's call."""
+    loc = " ".join(ctx.job.location.split())
+    if not loc:
+        return _manual(field, "location list: no match (the job has no location)")
+    city = loc.split(",")[0].strip()
+    for query in dict.fromkeys(q for q in (loc, city) if q):
+        m = match_option(query, field.options)
+        if m.status == "match":
+            ctx.tag = "profile"
+            return _fill(field, m.option, "profile", True, f"matched the job's location {loc!r}; check it")
+    hits = [o for o in field.options if city and re.search(r"\b" + re.escape(city) + r"\b", o, re.I)]
+    if len(hits) == 1:
+        ctx.tag = "profile"
+        return _fill(field, hits[0], "profile", True, f"matched the job's location {loc!r}; check it")
+    why = "several options fit" if len(hits) > 1 else "none fits"
+    return _manual(field, f"location list: no match ({why}); job location {loc[:60]!r}; options: {_options_hint(field.options)}")
+
+
 def _heard_answer(ctx: _Ctx, field: FormField) -> FieldFill:
     fixed = (ctx.profile.fixed_answers.get("how_heard") or "").strip()
     if fixed:
@@ -897,6 +934,30 @@ def _heard_answer(ctx: _Ctx, field: FormField) -> FieldFill:
     return _finalize(field, "Company website", "profile", note=note)
 
 
+_REASONS = (
+    (re.compile(r"^(consent|marketing consent|location list|self-ID|choice question|free-text|no profile fact|"
+                r"file)\b", re.I), ""),
+    (re.compile(r"consent checkbox", re.I), "consent: your own tick"),
+    (re.compile(r"demographic question", re.I), "self-ID: decline only"),
+    (re.compile(r"choice question|years question", re.I), "choice question: needs model"),
+    (re.compile(r"free-text|LLM draft|LLM returned|draft said", re.I), "free-text: needs model"),
+    (re.compile(r"upload", re.I), ""),
+    (re.compile(r"no matching option|unsupported|needs YYYY|number field|longer than|checkbox;", re.I), ""),
+    (re.compile(r"legal|contractual|criminal|mismatch|authori", re.I), "legal question: your own answer"),
+    (re.compile(r"\bno\b.*(fixed_answers|profile)|profile has no|profile_missing|no username|no gpa|no answer", re.I),
+     "no profile fact"),
+)
+
+
+def _with_reason(note: str) -> str:
+    """Every manual field starts with a short reason, then the detail."""
+    note = (note or "").strip()
+    for pat, reason in _REASONS:
+        if pat.search(note):
+            return note if not reason else f"{reason}; {note}"
+    return f"needs your answer; {note}".rstrip("; ")
+
+
 def _map_field(ctx: _Ctx, field: FormField) -> FieldFill:
     """Map one field, then tag the answer's origin on the note as ``[src:<tag>]``.
 
@@ -904,6 +965,8 @@ def _map_field(ctx: _Ctx, field: FormField) -> FieldFill:
     ``needs_model`` / ``profile_missing`` words in their note. ``FieldFill.source`` keeps its old values."""
     ctx.tag = ""
     fill = _map_field_core(ctx, field)
+    if fill.source == "manual":
+        fill.note = _with_reason(fill.note)
     tag = ctx.tag or {"profile": "profile", "answer_bank": "answer_bank", "llm": "model"}.get(fill.source, "")
     if tag and fill.source != "manual":
         fill.note = f"{fill.note}; [src:{tag}]".lstrip("; ")
@@ -925,6 +988,21 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
         ctx.tag = "profile"
         return _finalize(field, "Yes" if worked else "No", "profile", review=True,
                          note="derived from your experience list; verify")
+
+    if field.kind in CHOICE_KINDS | TEXT_KINDS and _MARKETING_RE.search(field.label):
+        return _manual(field, "marketing consent: your own choice")
+    if field.kind in CHOICE_KINDS | TEXT_KINDS and _RECORDING_RE.search(field.label):
+        return _manual(field, "consent: your own tick (interview recording)")
+    if field.kind in ("select", "combobox", "radio") and len(field.options) >= 2 and not field.searchable \
+            and _LOCATION_Q_RE.search(field.label) and not re.search(r"\b(current|home|where do you (live|reside))\b", field.label, re.I):
+        return _location_choice(ctx, field)
+    if field.kind in CHOICE_KINDS | TEXT_KINDS and _STUDENT_RE.search(field.label) and not _PREV_WORKED_RE.search(field.label):
+        value = _is_student(ctx.profile)
+        if not value:
+            return _manual(field, "no profile fact: education end date missing; answer it yourself")
+        ctx.tag = "profile"
+        return _finalize(field, value, "profile", review=True,
+                         note="derived from your education end date; verify")
 
     rule = _match_rule(field)
     learned = match_learned(ctx.bank, field.label, scope=normalize(ctx.company_name))
@@ -963,6 +1041,8 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
                                                    ": assumed you accept the posted range; set fixed_answers.salary_ok"))
         if rule.key in _FIXED_RULE_KEYS:
             ctx.tag = "fixed_answer"
+        if rule.key == "relocate":
+            return _finalize(field, value, "profile", review=True, note="work-location willingness: confirm it")
         if rule.key in _CONFIRM_RULES:
             return _finalize(field, value, "profile", review=True,
                              note="eligibility/sponsorship is a legal statement: confirm it is right for this job")
@@ -998,6 +1078,8 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
                                   f"({ctx.max_llm_fields}); answer it yourself")
         return _llm_choice(ctx, field)
 
+    if _CONSENT_RE.search(field.label) or _LEGAL_RE.search(field.label):
+        return _manual(field, "consent: your own tick; read it and decide yourself")
     return _manual(field, "no answer available for this field")
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..db import Database, now_iso
-from ..llm.base import JsonLLM
+from ..llm.base import JsonLLM, LLMBudgetExceeded, LLMRateLimited
 from ..models import Criteria, Profile, ScoreResult, Stage
 from ..scoring import scorer
 from ..textutil import strip_citations, truncate
@@ -86,10 +86,17 @@ def generate_packet(
         system=system, user=user, result_type=BulletRewrites, cache_parts=cache_parts,
     )
     system, user = prompts.build_cover_prompts(job, company, profile, description, style)
-    cover = llm.call_json(
-        task="packet.cover", prompt_version=prompts.COVER_VERSION,
-        system=system, user=user, result_type=CoverAndPoints, cache_parts=cache_parts,
-    )
+    try:
+        cover = llm.call_json(
+            task="packet.cover", prompt_version=prompts.COVER_VERSION,
+            system=system, user=user, result_type=CoverAndPoints, cache_parts=cache_parts,
+        )
+    except (LLMRateLimited, LLMBudgetExceeded) as e:
+        # Never block the whole application on the cover note: continue without one.
+        msg = f"cover note skipped: model unavailable ({type(e).__name__}); write one by hand if needed"
+        log.warning("packet.cover: %s", msg)
+        notes.append(msg)
+        cover = CoverAndPoints(cover_note="", talking_points=[])
     system, user = prompts.build_prep_prompts(job, company, profile, description, score)
     prep = llm.call_json(
         task="packet.prep", prompt_version=prompts.PREP_VERSION,

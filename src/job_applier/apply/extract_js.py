@@ -95,9 +95,15 @@ _EXTRACT_JS = r"""
     if (!n) { return ""; }
     var c = n.cloneNode(true);
     Array.prototype.forEach.call(c.querySelectorAll(
-      'svg, style, script, noscript, template, select, textarea, input, [aria-hidden="true"], [hidden], i[class*="icon"], span[class*="icon"]'),
+      'svg, style, script, noscript, template, select, textarea, input, button, [aria-hidden="true"], [hidden], ' +
+      '[aria-live], [role="status"], [role="alert"], [class*="loading"], [class*="status"], [class*="error"], ' +
+      '[class*="message"], [class*="hint"], [class*="help"], [class*="upload"], [class*="attach"], ' +
+      'i[class*="icon"], span[class*="icon"]'),
       function (x) { if (x.parentNode) { x.parentNode.removeChild(x); } });
-    return tidy(c.textContent);
+    // Stop at the required asterisk: anything after it is widget chrome, not the question.
+    var full = text(c.textContent), star = full.search(/[*✱∗]/);
+    if (star > 0) { reqSeen = true; full = full.slice(0, star); }
+    return tidy(full);
   }
   function labelFor(el) {
     var out = "", i;

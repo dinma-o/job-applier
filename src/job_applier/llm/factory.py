@@ -79,7 +79,10 @@ def build_llm(settings: Settings, task: str, *, override_provider: str | None = 
             "Set [llm] allow_cloud_providers = true in config/settings.toml to allow it."
         )
     cache, limiter = _shared_state(settings, local=provider.is_local)
-    return LLMClient(provider, cache, limiter, settings.data_dir / "llm_usage.jsonl")
+    return LLMClient(
+        provider, cache, limiter, settings.data_dir / "llm_usage.jsonl",
+        max_retry_seconds=settings.llm.max_retry_seconds,
+    )
 
 
 # Local models (fake, Ollama, LM Studio on localhost) have no provider quota and

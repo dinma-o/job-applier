@@ -42,6 +42,10 @@ except ImportError:  # Playwright is optional until a browser run
 # what a site says while a file is going in / once it is in (see _wait_uploaded)
 _UPLOAD_DONE = re.compile(r"successfully uploaded|upload(ed)? (complete|successful)|uploaded successfully", re.I)
 _UPLOAD_BUSY = re.compile(r"loading|uploading|processing|scanning", re.I)
+# Lever and others: a truncated file name plus "Success!" beside the file input
+_UPLOAD_OK = re.compile(r"\bsuccess(ful(ly)?)?\b|\buploaded\b|upload(ed)? (complete|successful)", re.I)
+BLOCK_BACKOFF_MS = 20000  # wait before the one retry of a CloudFront "request could not be satisfied" page
+_CLOUDFRONT = re.compile(r"the request could not be satisfied|request blocked\.? we can'?t connect", re.I)
 MAX_STEPS = 12
 MAX_ASSISTS = 6
 _CAPTCHA_SELECTOR = ('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], '
@@ -398,6 +402,8 @@ def page_verdict(status: int, title: str, text: str, url: str = "") -> tuple[str
     kind in {"human", "blocked", "closed", "listing"}: a bot wall is ``human``/``captcha`` (never bypassed), an
     HTTP 403/429 or an Access Denied page is ``blocked``, 404/410 or closed-posting text is ``closed``."""
     head = (title or "") + " " + (text or "")[:600]
+    if _CLOUDFRONT.search((text or "")[:400]) and len((text or "").strip()) < 1500:
+        return "blocked", "blocked_cloudfront"
     if _BOT_WALL.search(head):
         return "human", "captcha"
     if status in (403, 429):
@@ -550,23 +556,68 @@ def _upload(frame, snapshot: FormSnapshot, resume_pdf: str, problems: list[str] 
     return done
 
 
+_UPLOAD_BOX_JS = r"""
+(function () {
+  var inputs = Array.prototype.slice.call(document.querySelectorAll('input[type="file"]'));
+  var cover = /cover/i, pick = null;
+  for (var i = 0; i < inputs.length; i++) {
+    var t = (inputs[i].name || "") + " " + (inputs[i].id || "") + " " + (inputs[i].getAttribute("aria-label") || "");
+    if (!cover.test(t)) { pick = inputs[i]; break; }
+  }
+  if (!pick) { return null; }
+  var sel = 'li, fieldset, [class*="form-group"], [class*="question"], [class*="upload"], [class*="field"], [data-automation-id*="file"]';
+  var box = pick.closest(sel) || pick.parentElement;
+  if (box && box.parentElement && String(box.innerText || "").trim().length < 3) { box = box.parentElement; }
+  return String(box ? box.innerText || "" : "").slice(0, 1500);
+})()
+"""
+
+
+def _upload_box_text(page) -> str | None:
+    """Text of the resume file input's own container (not the page), or None when no file input is found."""
+    for frame in page.frames:
+        try:
+            got = frame.evaluate(_UPLOAD_BOX_JS)
+        except PlaywrightError:
+            continue
+        if got is not None:
+            return got
+    return None
+
+
 def _wait_uploaded(page, resume_pdf: str, seconds: int = 30) -> bool:
     """Wait until the site is done taking the file. Workday shows the name at once with 'loading' beside it;
-    clicking Next then leaves a 'file required' error. Sites that never echo the name are not held up:
-    with no busy sign after a few seconds the upload is assumed to be in."""
+    clicking Next then leaves a 'file required' error. Lever shows a truncated name plus 'Success!'.
+    Busy words are looked for only inside the upload widget's own container, never the whole page (a location
+    widget elsewhere can say 'Loading'). Sites that never echo the name are not held up: with no busy sign
+    after a few seconds the upload is assumed to be in."""
     name = Path(resume_pdf).name
+    stem = Path(resume_pdf).stem.lower()[:8]
+    marker_since: int | None = None
     for tick in range(seconds * 2):
         try:
-            body = _page_text(page, 2000)
+            box = _upload_box_text(page)
+            body = box if box is not None else _page_text(page, 2000)
+            low = body.lower()
             if _UPLOAD_DONE.search(body):
                 return True
-            i = body.find(name)
-            if i >= 0:
-                if not _UPLOAD_BUSY.search(body[i + len(name): i + len(name) + 40]):
+            marked = bool(_UPLOAD_OK.search(body)) or name.lower() in low or (len(stem) >= 4 and stem in low)
+            if marked and box is not None:
+                if marker_since is None:
+                    marker_since = tick
+                if not _UPLOAD_BUSY.search(body):
+                    return True
+                # a success/file-name marker with a busy word inside the widget: give it a few seconds, no more
+                if re.search(r"\bsuccess", body, re.I) or tick - marker_since >= 16:
+                    return True
+            elif marked:
+                i = low.find(name.lower())
+                after = body[i + len(name): i + len(name) + 40] if i >= 0 else ""
+                if not _UPLOAD_BUSY.search(after):
                     page.wait_for_timeout(800)  # settled; make sure it was not just a flicker
-                    body = _page_text(page, 2000)
-                    j = body.find(name)
-                    if j >= 0 and not _UPLOAD_BUSY.search(body[j + len(name): j + len(name) + 40]):
+                    again = _page_text(page, 2000)
+                    j = again.lower().find(name.lower())
+                    if j < 0 or not _UPLOAD_BUSY.search(again[j + len(name): j + len(name) + 40]):
                         return True
             elif tick >= 6 and not _UPLOAD_BUSY.search(body):
                 return True  # the page never shows file names and nothing says it is still working
@@ -693,6 +744,43 @@ def _click_next(page) -> bool:
     return False
 
 
+def _block_reason(page, status: int = 200) -> str:
+    """Why the page is a block page (CloudFront 'request could not be satisfied', Access Denied, HTTP 403/429,
+    an invisible bot wall), or "" when it is not. Never worked around."""
+    try:
+        if _login_wall(page):
+            return ""
+        kind, why = page_verdict(status, page.title(), _safe_text(page), page.url)
+        if kind == "blocked":
+            return why
+        if html_bot_wall(page):
+            return "bot_wall"
+    except PlaywrightError:
+        pass
+    return ""
+
+
+def _wall_kind(page) -> str:
+    """sign-in, create-account or bot wall, for the needs_login note."""
+    try:
+        text = page.title() + " " + _safe_text(page)[:1500]
+        if _BOT_WALL.search(text) or html_bot_wall(page):
+            return "bot wall"
+        pw = sum(f.locator('input[type="password"]:visible').count() for f in page.frames)
+        if pw > 1 or re.search(r"create (an )?account|sign up|register|confirm password", text, re.I):
+            return "create-account"
+    except PlaywrightError:
+        pass
+    return "sign-in"
+
+
+def _login_note(page, host: str, apply_clicked: bool, unattended: bool) -> str:
+    head = (f"needs a saved login for {host}: sign in during ./run review" if unattended
+            else "Sign in or create the account in the browser window (and enter any verification code)")
+    return (f"{head}. Reached: {_describe(page)[:160]}; apply clicked: {'yes' if apply_clicked else 'no'}; "
+            f"wall: {_wall_kind(page)}")
+
+
 def _describe(page) -> str:
     """A one-line description of what the page shows, for the messages that ask you to step in."""
     try:
@@ -807,7 +895,52 @@ def _has_captcha(frame) -> bool:
         return False
 
 
-def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary) -> FillPlan:
+_COVER_MANUAL_JS = r"""
+(function () {
+  var out = null;
+  var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]'))
+    .filter(function (b) { return /^\s*enter manually\s*$/i.test(b.innerText || ""); });
+  btns.forEach(function (b) {
+    var box = b.parentElement;
+    for (var i = 0; i < 6 && box; i++, box = box.parentElement) {
+      var n = Array.prototype.filter.call(box.querySelectorAll('button, [role="button"]'),
+        function (x) { return /^\s*enter manually\s*$/i.test(x.innerText || ""); }).length;
+      if (n > 1) { box = null; break; }
+      if (/cover\s*(letter|note)/i.test(String(box.innerText || "").slice(0, 200))) { break; }
+    }
+    if (box && /cover\s*(letter|note)/i.test(String(box.innerText || "").slice(0, 200)) && !out) {
+      b.setAttribute("data-ja-cover-btn", "1"); box.setAttribute("data-ja-cover-box", "1"); out = true;
+    }
+  });
+  return !!out;
+})()
+"""
+
+
+def _paste_cover_note(frame, cover_note: str, acc: Summary) -> bool:
+    """Greenhouse's Cover Letter field offers Attach / Dropbox / Google Drive / Enter manually: choose the last
+    and paste the note into the textarea it opens. Returns True when the note went in."""
+    if not cover_note.strip():
+        return False
+    try:
+        if not frame.evaluate(_COVER_MANUAL_JS):
+            return False
+        box = frame.locator('[data-ja-cover-box="1"]').first
+        area = box.locator("textarea").first
+        if not area.count() or not area.is_visible():
+            frame.locator('[data-ja-cover-btn="1"]').first.click(timeout=5000)
+            area = box.locator("textarea").first
+            area.wait_for(state="visible", timeout=5000)
+        if not (area.input_value() or "").strip():
+            area.fill(cover_note.strip(), timeout=5000)
+        acc.notes.append("cover note pasted via Enter manually")
+        return True
+    except Exception as e:  # noqa: BLE001
+        acc.notes.append(f"could not paste the cover note: {str(e).splitlines()[0][:100] if str(e) else type(e).__name__}")
+        return False
+
+
+def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, cover_note: str = "") -> FillPlan:
     """Fill one page of the form and fold what happened into ``acc``."""
     combobox.populate_options(frame, snapshot)  # custom dropdowns: read their real options
     plan = make_plan(snapshot)
@@ -824,11 +957,22 @@ def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary) 
     if uploaded and not _wait_uploaded(page, resume_pdf):
         _wait_ok = False
         acc.notes.append("the resume upload did not finish; check it before continuing")
+    cover_done = _paste_cover_note(frame, cover_note, acc)
     acc.uploaded += uploaded
     acc.filled += len(todo.fills)
+    # the plan must say what really happened: uploaded files and the pasted cover note are done, not manual
+    is_done = lambda m: m.kind == "file" and (m.label in uploaded or (cover_done and _COVER_LABEL.search(m.label)))  # noqa: E731
+    done_items = [dataclasses.replace(m, source="profile", needs_review=False,
+                                      note="uploaded" if m.label in uploaded else "cover note pasted")
+                  for m in plan.manual if is_done(m)]
+    if done_items:
+        plan = dataclasses.replace(plan, fills=plan.fills + done_items,
+                                   manual=[m for m in plan.manual if not is_done(m)])
     acc.needs_review += [f.label for f in plan.fills if f.needs_review]
-    acc.manual += [f"{m.label}: {m.note}" for m in plan.manual if not (m.kind == "file" and m.label in uploaded)]
+    acc.manual += [f"{m.label}: {m.note}" for m in plan.manual]
     acc.required_empty = _required_empty(frame, snapshot)  # the current page only
+    if cover_done:
+        acc.required_empty = [r for r in acc.required_empty if not _COVER_LABEL.search(r)]
     if upload_problems or (uploaded and not _wait_ok):
         acc.required_empty.append("the resume upload (attach it yourself)")
     acc.captcha = acc.captcha or any(_has_captcha(f) for f in page.frames)
@@ -848,6 +992,7 @@ def run_application(
     learn: Callable[[FormSnapshot, FillPlan, dict[str, str]], None] | None = None,
     assist: Callable[[str], None] | None = None,
     unattended: bool = False,
+    cover_note: str = "",
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -871,7 +1016,7 @@ def run_application(
     with _sync_playwright()() as pw:
         ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
         try:
-            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended)
+            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note)
         except NeedsHuman as nh:
             acc.notes.append(str(nh))
             return BrowserResult("needs_human", acc, None, nh.reason)
@@ -879,14 +1024,16 @@ def run_application(
             ctx.close()
 
 
-def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended) -> BrowserResult:
+def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "") -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
     nav_error = None
+    status = 200
     for _attempt in range(2):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            status = resp.status if resp is not None else 200
             nav_error = None
             break
         except Exception as exc:  # unreachable site, DNS failure, timeout: report, never raise
@@ -895,6 +1042,19 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         acc.notes.append(f"could not open the page: {type(nav_error).__name__}: {str(nav_error).splitlines()[0][:150] if str(nav_error) else ''}")
         return BrowserResult("failed", acc, None, "site_error")
     _settle(page)
+    blocked_why = _block_reason(page, status)
+    if blocked_why and _CLOUDFRONT.search(_safe_text(page)[:400]):  # one retry, after a pause, for this text only
+        page.wait_for_timeout(BLOCK_BACKOFF_MS)
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            status = resp.status if resp is not None else 200
+        except Exception:  # noqa: BLE001
+            pass
+        _settle(page)
+        blocked_why = _block_reason(page, status)
+    if blocked_why:
+        acc.notes.append(f"blocked: the site refused this visit ({blocked_why}); try again later or open it by hand")
+        return BrowserResult("needs_human", acc, None, "blocked")
     _dismiss_consent(page)
     last: tuple[object, FormSnapshot, FillPlan] | None = None
     prev_sig: tuple | None = None
@@ -904,11 +1064,14 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
     for _step in range(MAX_STEPS * 2):
         _dismiss_consent(page, rounds=1)  # a banner can show up on any step
         if _login_wall(page):
+            from urllib.parse import urlsplit
+            host = urlsplit(page.url).hostname or ""
             if blocked or assists >= MAX_ASSISTS:
-                acc.notes.append("sign-in required")
+                acc.notes.append("sign-in required; " + _login_note(page, host, entry_clicks > 0, unattended))
                 return BrowserResult("needs_login", acc)
             assists += 1
-            ask("Sign in or create the account in the browser window (and enter any verification code).")
+            ask("Sign in required. " + _login_note(page, host, entry_clicks > 0, unattended)
+                if unattended else _login_note(page, host, entry_clicks > 0, False) + ".")
             _settle(page)
             continue
         found = _locate_form(page)
@@ -935,6 +1098,11 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                     page.url + " " + _safe_text(page), re.I):
                 acc.notes.append("job closed: the posting is no longer open")
                 return BrowserResult("closed", acc)
+            if last is None:
+                why = _block_reason(page)
+                if why:
+                    acc.notes.append(f"blocked: the site refused this visit ({why}); try again later or open it by hand")
+                    return BrowserResult("needs_human", acc, None, "blocked")
             if _click_next(page):  # an intro/info page with no fields
                 _settle(page)
                 continue
@@ -977,7 +1145,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             _settle(page)
             continue
         notes_before = len(acc.notes)
-        plan = _fill_step(page, frame, snapshot, make_plan, resume_pdf, acc)
+        plan = _fill_step(page, frame, snapshot, make_plan, resume_pdf, acc, cover_note)
         last = (frame, snapshot, plan)
         nxt = _find_next(page)
         if nxt is None:

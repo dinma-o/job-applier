@@ -55,6 +55,7 @@ class LLMSettings:
     requests_per_day: int = 500
     max_input_chars: int = 30000  # longer job descriptions are cut (and flagged)
     min_keyword_score: int = 0  # jobs with fewer profile-keyword hits are not sent to the LLM (0 = off)
+    max_retry_seconds: float = 90.0  # total backoff per call on provider rate limits, then give up
     max_scored_per_run: int = 0  # cap on LLM-scored jobs per run, best keyword match first (0 = no cap)
 
 
@@ -205,6 +206,7 @@ def load_settings(root: Path | None = None) -> Settings:
         max_input_chars=int(limits.get("max_input_chars", 30000)),
         min_keyword_score=int(limits.get("min_keyword_score", 0)),
         max_scored_per_run=int(limits.get("max_scored_per_run", 0)),
+        max_retry_seconds=float(llm_raw.get("max_retry_seconds", 90.0)),
     )
     return Settings(
         root=root,

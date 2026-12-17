@@ -26,6 +26,11 @@ class TidyLabelTests(unittest.TestCase):
         self.assertEqual(tidy_label("Pronouns   Required"), ("Pronouns", True))
         self.assertEqual(tidy_label("Plain  label"), ("Plain label", False))
 
+    def test_widget_text_after_asterisk_is_cut(self):
+        self.assertEqual(tidy_label("Current location \u2731No location found...Loading"), ("Current location", True))
+        self.assertEqual(tidy_label("Resume/CV \u2731ATTACH RESUME/CVCouldn't auto-read resume.Analyzing resume...Success!"),
+                         ("Resume/CV", True))
+
     def test_parse_snapshot_cleans_and_sets_required(self):
         snap = parse_snapshot(json.dumps({"fields": [
             {"selector": "#a", "kind": "text", "label": "Address SVGs not supported by this browser.",
@@ -91,3 +96,19 @@ class ExtractorLabelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_PW, "playwright not installed")
+class LeverWidgetLabelTests(unittest.TestCase):
+    def test_lever_labels_exclude_widget_text(self):
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            b = pw.chromium.launch()
+            page = b.new_page()
+            page.goto((Path(__file__).parent / "fixtures" / "lever_widgets.html").as_uri())
+            snap = parse_snapshot(json.dumps(page.evaluate(extract_script())))
+            b.close()
+        by = {f.name: f for f in snap.fields}
+        self.assertEqual(by["location"].label, "Current location")
+        self.assertTrue(by["location"].required)
+        self.assertEqual(by["resume"].label, "Resume/CV")
