@@ -119,6 +119,12 @@ class NotifySettings:
     enabled: bool = False
     macos_notification: bool = True
     status_file: str = "data/status.md"  # overwritten after each run; open it or pin it in Notes
+    # iPhone alerts through an Apple Reminders item that iCloud syncs: "off" or "reminders".
+    iphone: str = "off"
+    reminders_list: str = "Job applier"
+    min_interval_minutes: int = 30  # at most one summary reminder per this many minutes
+    quiet_hours: str = "22:00-07:00"  # no reminders in this window ("" = never quiet); items stay pending
+    include_company: bool = True  # company and action only; never URLs, emails or answers
 
 
 @dataclass

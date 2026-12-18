@@ -52,6 +52,12 @@ to_address_env = "DIGEST_TO"
 enabled = true                # local alert after each digest: macOS notification + data/status.md
 macos_notification = true
 status_file = "data/status.md"
+# iPhone alert via an Apple Reminders item (iCloud syncs it to the phone). Turn on after `./run notify-test` works.
+iphone = "off"                # "off" or "reminders"
+reminders_list = "Job applier"
+min_interval_minutes = 30     # at most one summary per this many minutes
+quiet_hours = "22:00-07:00"   # no reminders then; items stay pending and the next run alerts
+include_company = true        # company and action only; never URLs, emails or answers
 
 [guidance]
 # Writing guidance for resume bullets and the cover note. It changes STYLE only

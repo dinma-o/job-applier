@@ -550,6 +550,7 @@ def cmd_daily(ctx: Context) -> int:
     _run_sync(ctx)
     _run_digest(ctx, since=started, extra=extra, email=False)
     _run_dashboard(ctx, notify=True)
+    _notify_iphone(ctx)
     return 0
 
 
@@ -1006,7 +1007,44 @@ def _apply_all(ctx: Context, states, *, unattended: bool, reuse: bool = False) -
                 pass
     if unattended:
         _print_queue_counts(ctx)
+    _notify_iphone(ctx)
     return 0
+
+
+def _notify_iphone(ctx: Context) -> None:
+    """One summary reminder for anything waiting on you. Never fails the run."""
+    try:
+        from . import notify
+        res = notify.alert_pending(ctx.db, ctx.settings)
+        if res is not None:
+            print(f"iPhone alert: {res.status}")
+    except Exception as e:  # noqa: BLE001
+        log.warning("iphone alert failed: %s", type(e).__name__)
+
+
+def cmd_notify_test(ctx: Context) -> int:
+    """Send one harmless test reminder, or with --dry-run show what would be sent."""
+    from . import notify
+    cfg = ctx.settings.notify
+    if ctx.args.dry_run:
+        print("AppleScript (values are passed as arguments, never inside the script):")
+        print("\n".join("  " + l for l in notify.SCRIPT_LINES))
+        new, title, body = notify.pending_summary(ctx.db, ctx.settings)
+        print(f"\nList: {cfg.reminders_list}   iphone setting: {cfg.iphone}")
+        print("Summary for the current queue (nothing sent):")
+        print(f"  Title: {title}\n  Body:\n" + "\n".join("    " + l for l in body.splitlines())
+              if new else "  nothing new to alert")
+        return 0
+    print("Sending a test reminder to the Reminders list '%s'." % cfg.reminders_list)
+    print("First run: macOS asks 'Terminal wants to control Reminders'. Click Allow.")
+    print("iPhone: Reminders must be enabled in iCloud settings and notifications allowed for Reminders.")
+    print("Expect it in about a minute: 'Job applier test: if you see this on your iPhone, alerts work'.")
+    res = notify.reminders("Job applier test: if you see this on your iPhone, alerts work",
+                           "Test only. Nothing to do.", list_name=cfg.reminders_list)
+    print(f"Result: {res.status}" + (f" ({res.detail})" if res.detail else ""))
+    if cfg.iphone != "reminders":
+        print("Alerts are still off. After the test works, set iphone = \"reminders\" under [notify] in config/settings.toml.")
+    return 0 if res.ok else 1
 
 
 def _print_queue_counts(ctx: Context) -> None:
@@ -1196,6 +1234,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("dashboard", cmd_dashboard, "write data/dashboard/index.html (today's view) and open it")
     sp.add_argument("--no-open", action="store_true", help="write the page but do not open it")
     add("init", cmd_init, "create config/profile.toml and data/")
+    sp = add("notify-test", cmd_notify_test, "send one test reminder to your iPhone (via Apple Reminders)")
+    sp.add_argument("--dry-run", action="store_true", help="print the AppleScript and the summary for the current queue; send nothing")
     add_provider(add("doctor", cmd_doctor, "check configuration and model setup"))
 
     sp = add("import", cmd_import, "import companies from your spreadsheet (.xlsx or .csv)")
