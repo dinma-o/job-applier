@@ -76,4 +76,6 @@ class TestScoreLabels(unittest.TestCase):
             self.assertTrue(_OWNER_LABEL.search(label), label)
         for label in ("Active Security Clearance(s)", "Can you perform all of the essential functions of this job"):
             self.assertTrue(_OWNER_LABEL.search(label), label)
+        for label in ("Citizenship Status", "Are you legally authorized to work in the United States?"):
+            self.assertTrue(_OWNER_LABEL.search(label), label)
         self.assertFalse(_OWNER_LABEL.search("Favourite programming language"))
