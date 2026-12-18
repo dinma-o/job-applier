@@ -301,17 +301,25 @@ def _dedupe(items: list[str]) -> list[str]:
     return uniq
 
 
+_SEARCH_LABEL = re.compile(r"\b(school|university|college|institution|discipline|field of study|major|area of study|city|town)\b", re.I)
+
+
 def populate_options(frame, snapshot: FormSnapshot) -> None:
     """Open each combobox once, record its option list on the snapshot, close it."""
     for f in snapshot.fields:
         if f.kind != "combobox":
             continue
         try:
-            f.searchable = frame.evaluate(_WIDGET_JS, f.selector) == "wdmulti"
+            widget = frame.evaluate(_WIDGET_JS, f.selector)
+            f.searchable = widget == "wdmulti"
             frame.locator(f.selector).click(timeout=4000)
             frame.wait_for_timeout(400)
             opts = frame.evaluate(_MENU_OPTIONS_JS, f.selector)
             f.options = [clean_text(o) for o in opts if clean_text(o)][:MAX_OPTIONS]
+            if widget in ("rselect", "aria") and (len(f.options) >= 30 or _SEARCH_LABEL.search(f.label)):
+                # School / Discipline / City boxes search a server index: what is rendered before typing is only a
+                # page of it, so "no match in this list" proves nothing. The mapper types the value and choose() picks.
+                f.searchable = True
             if not f.options:  # could not read the list: at least know the value it already holds
                 shown = clean_text(frame.evaluate(_SHOWN_JS, f.selector))
                 if shown:
@@ -496,7 +504,8 @@ def _click_option(frame, selector: str, kind: str, text: str) -> bool:
     return False
 
 
-def _choose_rselect(frame, selector: str, value: str, why: list[str] | None, kind: str = "rselect") -> bool:
+def _choose_rselect(frame, selector: str, value: str, why: list[str] | None, kind: str = "rselect",
+                    location: str = "") -> bool:
     """react-select (or a custom role=combobox element): read the open list, then search with progressively
     shorter terms. Select only a match that is exact after normalisation or the single high-confidence option."""
     last = Match("none")
@@ -510,7 +519,10 @@ def _choose_rselect(frame, selector: str, value: str, why: list[str] | None, kin
         seen = opts
         last = match_option(value, opts)
         if last.status == "ambiguous":
-            break
+            broken = tiebreak_location(value, opts, location)
+            if broken is None:
+                break
+            last = broken
         if last.status == "match":
             if _click_option(frame, selector, kind, last.option):
                 shown = frame.evaluate(_SHOWN_JS, selector)
@@ -524,12 +536,46 @@ def _choose_rselect(frame, selector: str, value: str, why: list[str] | None, kin
     return False
 
 
+_COUNTRY_ALIAS = {"ca": "canada", "can": "canada", "us": "united states", "usa": "united states",
+                  "united states of america": "united states", "uk": "united kingdom", "gb": "united kingdom"}
+
+
+def _loc_tokens(text: str) -> list[str]:
+    """Folded comma parts of a place, with province codes and country codes spelled out."""
+    out = []
+    for seg in re.split(r"[,/]", text or ""):
+        f = _fold(seg)
+        if f:
+            out.append(_PROV.get(f, _COUNTRY_ALIAS.get(f, f)))
+    return out
+
+
+def tiebreak_location(value: str, options: list[str], location: str) -> Match | None:
+    """Several options are the same city name in different places ('Edmonton, Alberta, Canada' | 'Edmonton,
+    England, United Kingdom'): the owner's own location ('City, Province, Country') picks the one it agrees
+    with. Needs a single best agreement on region or country, else None (the human decides)."""
+    if not location:
+        return None
+    city = _fold(value.split(",")[0])
+    pool = _unique([o for o in options if _fold(o.split(",")[0]) == city])
+    if len(pool) < 2:
+        return None
+    mine = set(_loc_tokens(location)[1:])
+    if not mine:
+        return None
+    scored = sorted(((len(mine & set(_loc_tokens(o)[1:])), o) for o in pool), reverse=True)
+    if scored[0][0] > 0 and scored[0][0] > scored[1][0]:
+        return Match("match", scored[0][1], reason="tie broken by your location")
+    return None
+
+
 def _starts_with_city(option: str, city: str) -> bool:
     o, c = _fold(option), _fold(city)
     return bool(c) and (o == c or o.startswith(c + " "))
 
 
-def _city_fallback(frame, selector: str, kind: str, cities: list[str], why: list[str] | None) -> bool:
+def _city_fallback(frame, selector: str, kind: str, cities: list[str], why: list[str] | None,
+                   location: str = "") -> bool:
     """A city box that lists places as 'Toronto, ON, Canada': type the city, take the option that starts with it.
     One option, or several that are the same place, is taken; different places stay for the human."""
     for city in cities:
@@ -543,6 +589,10 @@ def _city_fallback(frame, selector: str, kind: str, cities: list[str], why: list
             continue
         places = {_loc_parts(o) for o in starts}
         if len(starts) > 1 and (None in places or len(places) > 1):
+            broken = tiebreak_location(city, starts, location)
+            if broken is not None:
+                starts = [broken.option]
+        if len(starts) > 1 and (None in places or len(places) > 1):
             if why is not None:
                 why.append("several options fit: " + " | ".join(starts[:3]))
             return False
@@ -554,7 +604,7 @@ def _city_fallback(frame, selector: str, kind: str, cities: list[str], why: list
 
 
 def choose(frame, selector: str, value: str, why: list[str] | None = None,
-           city_hints: list[str] | None = None) -> bool:
+           city_hints: list[str] | None = None, location: str = "") -> bool:
     """Select the option that is ``value`` (exact after normalisation, or the one clear match).
     True only if the widget shows it afterwards. Ties and weak matches are left alone.
 
@@ -573,14 +623,14 @@ def choose(frame, selector: str, value: str, why: list[str] | None = None,
             ok, notes = False, []
             for v in tries:
                 notes = []
-                if _choose_rselect(frame, selector, v, notes, kind):
+                if _choose_rselect(frame, selector, v, notes, kind, location):
                     ok = True
                     break
                 if any(n.startswith("several options fit") for n in notes):
                     break  # a tie stays for the human
             if not ok and city_hints is not None and not any(n.startswith("several options fit") for n in notes):
                 fb: list[str] = []
-                ok = _city_fallback(frame, selector, kind, tries, fb)
+                ok = _city_fallback(frame, selector, kind, tries, fb, location)
                 if fb:
                     notes = fb
             if not ok and why is not None:
@@ -630,9 +680,11 @@ _CITY_LABEL = re.compile(r"\b(city|town)\b", re.I)
 _NOT_CITY = re.compile(r"\b(country|state|province|region|postal|zip)\b", re.I)
 
 
-def fill_comboboxes(frame, plan: FillPlan, profile_city: str = "") -> tuple[list[str], list[str]]:
+def fill_comboboxes(frame, plan: FillPlan, profile_city: str = "",
+                    profile_location: str = "") -> tuple[list[str], list[str]]:
     """Returns (labels set, labels that could not be set). Failed ones become manual.
-    ``profile_city`` is the owner's own city (job-agnostic); City boxes try it before the job's value."""
+    ``profile_city`` is the owner's own city (job-agnostic); City boxes try it before the job's value.
+    ``profile_location`` ('City, Province, Country') breaks a tie between same-named cities."""
     done: list[str] = []
     failed: list[str] = []
     for fill in list(plan.fills):
@@ -641,7 +693,7 @@ def fill_comboboxes(frame, plan: FillPlan, profile_city: str = "") -> tuple[list
         why: list[str] = []
         is_city = bool(_CITY_LABEL.search(fill.label) and not _NOT_CITY.search(fill.label))
         hints = ([profile_city] if profile_city else []) if is_city else None
-        if choose(frame, fill.selector, fill.value, why, hints):
+        if choose(frame, fill.selector, fill.value, why, hints, profile_location if is_city else ""):
             done.append(fill.label)
             _outline(frame, fill.selector, fill.needs_review)
         else:
@@ -683,3 +735,68 @@ def _collapse_repeat(text: str) -> str:
 
 def dumps(values: dict[str, str]) -> str:  # for debugging
     return json.dumps(values, indent=2, ensure_ascii=False)
+
+
+# ============================================================== numeric ranges (GPA, scores)
+
+_NUM = r"(\d+(?:[.,]\d+)?)"
+
+
+def _f(x: str) -> float:
+    return float(x.replace(",", "."))
+
+
+def _parse_number(value: str) -> tuple[float, float | None] | None:
+    """('3.75 / 4.0' | '3.75 out of 4.0' | '3.75') -> (3.75, 4.0 | None)."""
+    m = re.search(_NUM + r"\s*(?:/|out of)\s*" + _NUM, value or "", re.I)
+    if m:
+        return _f(m.group(1)), _f(m.group(2))
+    m = re.search(_NUM, value or "")
+    return (_f(m.group(1)), None) if m else None
+
+
+def match_numeric_range(value: str, options: list[str]) -> Match:
+    """Pick the option that CONTAINS a number: '3.5 - 4.0', '3.0 to 3.49', 'Below 3.0', '3.5 or above',
+    '90%+'. Point options ('3.7 out of 4.0', one per tenth) take the highest one not above the value (never
+    overstate). 'Not applicable' style options are never picked. A value on a different scale ('3.75/4.0' vs
+    options out of 5.0) is converted. A boundary shared by two ranges is ambiguous, so the human decides."""
+    parsed = _parse_number(value)
+    if parsed is None or not options:
+        return Match("none")
+    v, vscale = parsed
+    ranges: list[tuple[str, float, float, bool]] = []  # option, lo, hi, hi_inclusive
+    points: list[tuple[float, str]] = []
+    scale = None
+    for o in options:
+        m = re.search(r"(?:out of|/)\s*" + _NUM + r"\s*$", o.strip(), re.I)
+        if m:
+            scale = _f(m.group(1))
+    if vscale and scale and abs(vscale - scale) > 1e-9:
+        v = v * scale / vscale
+    for o in options:
+        t = " ".join(o.split())
+        t = re.sub(r"\s*(?:out of|/)\s*" + _NUM + r"\s*$", "", t, flags=re.I) if re.match(r"^" + _NUM + r"\s*(?:out of|/)", t, re.I) else t
+        m = re.match(r"^(?:below|under|less than|<)\s*" + _NUM, t, re.I)
+        if m:
+            ranges.append((o, float("-inf"), _f(m.group(1)), False)); continue
+        m = re.match(r"^(?:above|over|more than|greater than|>)\s*" + _NUM, t, re.I)
+        if m:
+            ranges.append((o, _f(m.group(1)), float("inf"), True)); continue
+        m = re.match(r"^" + _NUM + r"\s*(?:\+|%?\s*\+|or (?:above|higher|more|greater|over))", t, re.I)
+        if m:
+            ranges.append((o, _f(m.group(1)), float("inf"), True)); continue
+        m = re.match(r"^" + _NUM + r"\s*%?\s*(?:-|\u2013|\u2014|to)\s*" + _NUM, t, re.I)
+        if m:
+            ranges.append((o, _f(m.group(1)), _f(m.group(2)), True)); continue
+        m = re.match(r"^" + _NUM + r"$", t)
+        if m:
+            points.append((_f(m.group(1)), o))
+    hits = [o for o, lo, hi, inc in ranges if v >= lo and (v <= hi if inc else v < hi)]
+    if len(hits) == 1:
+        return Match("match", hits[0], reason="inside the range")
+    if len(hits) > 1:
+        return Match("ambiguous", candidates=hits[:3], reason="on a boundary between ranges")
+    below = [(p, o) for p, o in points if p <= v + 1e-9]
+    if below:
+        return Match("match", max(below)[1], reason="highest listed value not above yours")
+    return Match("none", reason="no range contains it")

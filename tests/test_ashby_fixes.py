@@ -272,5 +272,142 @@ class ResumeFirstAndNewTabTests(_Base):
         self.assertEqual(res.status, "ready_to_review", res.summary.notes)
 
 
+# ------------------------------------------------------------------ Greenhouse follow-ups (SpaceX live run)
+
+
+class NumericRangeTests(unittest.TestCase):
+    GPA = ["Not applicable/Do not recall"] + [f"{x / 10:.1f} out of 4.0" for x in range(40, 29, -1)] + ["Below 3.0 out of 4.0"]
+
+    def pick(self, value, options):
+        from job_applier.apply.combobox import match_numeric_range
+        m = match_numeric_range(value, options)
+        return m.option if m.status == "match" else m.status
+
+    def test_point_grid_takes_highest_not_above(self):
+        self.assertEqual(self.pick("3.75", self.GPA), "3.7 out of 4.0")
+        self.assertEqual(self.pick("3.75 / 4.0", self.GPA), "3.7 out of 4.0")
+        self.assertEqual(self.pick("4.0", self.GPA), "4.0 out of 4.0")
+        self.assertEqual(self.pick("2.8", self.GPA), "Below 3.0 out of 4.0")
+
+    def test_other_scale_is_converted(self):
+        self.assertEqual(self.pick("4.5/5.0", self.GPA), "3.6 out of 4.0")
+
+    def test_ranges(self):
+        r = ["3.5 - 4.0", "3.0 - 3.49", "Below 3.0", "Not applicable"]
+        self.assertEqual(self.pick("3.8", r), "3.5 - 4.0")
+        self.assertEqual(self.pick("3.2", r), "3.0 - 3.49")
+        self.assertEqual(self.pick("2.5", r), "Below 3.0")
+        self.assertEqual(self.pick("3.9", ["3.7 or above", "Below 3.7"]), "3.7 or above")
+        self.assertEqual(self.pick("85", ["90%+", "80% - 89%", "Below 80%"]), "80% - 89%")
+
+    def test_boundary_and_junk_are_not_guessed(self):
+        self.assertEqual(self.pick("3.5", ["3.5 - 4.0", "3.0 - 3.5"]), "ambiguous")
+        self.assertEqual(self.pick("n/a", self.GPA), "none")
+        self.assertEqual(self.pick("3.9", ["Not applicable", "Other"]), "none")
+
+
+class TieBreakTests(unittest.TestCase):
+    EDM = ["Riverton, Manitoba, Canada", "Riverton, England, United Kingdom", "Riverton, Kentucky, United States"]
+
+    def test_province_and_country_break_the_tie(self):
+        from job_applier.apply.combobox import tiebreak_location
+        for loc in ("Riverton, Manitoba, Canada", "Riverton, MB, Canada", "Riverton, MB"):
+            m = tiebreak_location("Riverton", self.EDM, loc)
+            self.assertEqual(m.option, "Riverton, Manitoba, Canada", loc)
+
+    def test_no_agreement_stays_a_tie(self):
+        from job_applier.apply.combobox import tiebreak_location
+        self.assertIsNone(tiebreak_location("Riverton", self.EDM, ""))
+        self.assertIsNone(tiebreak_location("Riverton", self.EDM, "Paris, France"))
+        self.assertIsNone(tiebreak_location("Riverton", self.EDM, "Riverton"))  # city alone says nothing
+        two_canadian = ["Riverton, Manitoba, Canada", "Riverton, Ontario, Canada"]
+        self.assertIsNone(tiebreak_location("Riverton", two_canadian, "Toronto, Canada"))  # country ties
+
+
+class RemoteSearchBoxTests(_Base):
+    PAGE = (FIX / "remote_search_combobox.html").as_uri()
+
+    def test_school_with_a_rendered_page_of_options_is_marked_searchable(self):
+        from job_applier.apply.fields import FormField, FormSnapshot
+
+        def go(page):
+            page.evaluate("() => { DELAY = 0; DATA.school.preload = true; DATA.school.options = ['Aardvark College', 'Exampleton, University of']; }")
+            snap = FormSnapshot(fields=[FormField("#school", "combobox", "School", required=True),
+                                        FormField("#degree", "combobox", "Degree", required=True)])
+            combobox.populate_options(page.main_frame, snap)
+            return [(f.label, f.searchable, len(f.options)) for f in snap.fields]
+        got = self._page(self.PAGE, go)
+        self.assertEqual(got[0], ("School", True, 2))   # options present but only a page of the index
+        self.assertEqual(got[1][:2], ("Degree", False))  # a short fixed list stays a plain select
+
+    def test_long_unlabelled_list_is_searchable(self):
+        from job_applier.apply.fields import FormField, FormSnapshot
+
+        def go(page):
+            page.evaluate("() => { DELAY = 0; DATA.degree.options = Array.from({length: 40}, (_, i) => 'Option ' + i); }")
+            snap = FormSnapshot(fields=[FormField("#degree", "combobox", "Degree", required=True)])
+            combobox.populate_options(page.main_frame, snap)
+            return snap.fields[0].searchable
+        self.assertTrue(self._page(self.PAGE, go))
+
+    def test_school_is_typed_and_picked_among_variants(self):
+        def go(page):
+            page.evaluate("() => { DATA.school.options = ['University of Exampleton', 'University of Exampleton - Northfield Campus', 'Exampleton College']; }")
+            why: list[str] = []
+            ok = combobox.choose(page.main_frame, "#school", "University of Exampleton", why)
+            return ok, page.inner_text("#school >> xpath=ancestor::div[contains(@class,'select__control')]"), why
+        ok, shown, why = self._page(self.PAGE, go)
+        self.assertTrue(ok, why)
+        self.assertIn("University of Exampleton", shown)
+        self.assertNotIn("Northfield", shown)
+
+    def test_unlisted_school_is_not_replaced(self):
+        def go(page):
+            page.evaluate("() => { DATA.school.options = ['University of Exampletown', 'Exampleton College']; }")
+            why: list[str] = []
+            return combobox.choose(page.main_frame, "#school", "University of Exampleton", why), why
+        ok, why = self._page(self.PAGE, go)
+        self.assertFalse(ok)
+        self.assertTrue(why)
+
+    def test_city_tie_broken_by_profile_location_else_manual(self):
+        edm = TieBreakTests.EDM
+
+        def run(loc):
+            def go(page):
+                page.evaluate("o => { DATA.city.options = o; }", edm)
+                plan = FillPlan("x", fills=[_fill("#city", "combobox", "Location (City)", "Riverton")])
+                done, failed = combobox.fill_comboboxes(page.main_frame, plan, "Riverton", loc)
+                shown = page.evaluate("() => { const e = document.querySelector('#city').closest('.select__control').querySelector('.select__single-value'); return e ? e.textContent : ''; }")
+                return done, failed, shown
+            return self._page(self.PAGE, go)
+        done, failed, shown = run("Riverton, Manitoba, Canada")
+        self.assertEqual((shown, failed), ("Riverton, Manitoba, Canada", []))
+        done, failed, shown = run("")
+        self.assertEqual(shown, "")
+        self.assertTrue(failed and "several options fit" in failed[0], failed)
+
+
+class FillPlanNoteTests(unittest.TestCase):
+    def test_left_for_you_lines_carry_the_reason(self):
+        from types import SimpleNamespace
+        from job_applier.config import Settings
+        from job_applier.models import Job
+        from job_applier.packet import export as ex
+        tmp = Path(tempfile.mkdtemp())
+        job = Job(job_id="acme:x:1", company_id="acme", source="x", source_job_id="1", title="Engineer",
+                  url="https://example.invalid/1", location="Toronto", description_text="d")
+        ok = SimpleNamespace(label="Email", selector="#e", source="profile", value="SECRET", needs_review=False, note="")
+        bad = SimpleNamespace(label="School", selector="#s", source="manual", value="", needs_review=True,
+                              note="no matching option; closest: Example University")
+        bare = SimpleNamespace(label="Portfolio", selector="#p", source="manual", value="", needs_review=False, note="")
+        plan = SimpleNamespace(page_url="https://example.invalid/apply", fills=[ok], manual=[bad, bare])
+        text = ex.write_fill_plan(Settings(root=tmp), job, "Acme", plan).read_text()
+        self.assertIn("- School -> manual (needs review): no matching option; closest: Example University", text)
+        self.assertIn("- Portfolio -> manual", text)
+        self.assertIn("- Email -> profile", text)
+        self.assertNotIn("SECRET", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1109,7 +1109,7 @@ def _refill_empty(page, frame, snapshot: FormSnapshot, plan: FillPlan, empty: li
 
 
 def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, cover_note: str = "",
-               profile_city: str = "") -> FillPlan:
+               profile_city: str = "", profile_location: str = "") -> FillPlan:
     """Fill one page of the form and fold what happened into ``acc``."""
     uploaded: list[str] = []
     upload_problems: list[str] = []
@@ -1140,7 +1140,7 @@ def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, 
             if f.kind in _TEXTISH and f.label in missing and _not_fillable(frame, f.selector):
                 todo.fills[i] = dataclasses.replace(f, kind="combobox")
     _settle(page, 2000)
-    _, combo_failed = combobox.fill_comboboxes(frame, todo, profile_city)
+    _, combo_failed = combobox.fill_comboboxes(frame, todo, profile_city, profile_location)
     if combo_failed:
         acc.notes.append("dropdowns left for you: " + "; ".join(combo_failed))
     if not resume_first:
@@ -1463,6 +1463,7 @@ def run_application(
     cover_note: str = "",
     profile_city: str = "",
     login: LoginConfig | None = None,
+    profile_location: str = "",
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -1486,7 +1487,7 @@ def run_application(
     with _sync_playwright()() as pw:
         ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
         try:
-            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login)
+            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login, profile_location)
         except NeedsHuman as nh:
             acc.notes.append(str(nh))
             return BrowserResult("needs_human", acc, None, nh.reason)
@@ -1495,7 +1496,7 @@ def run_application(
 
 
 def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "",
-           profile_city: str = "", login: LoginConfig | None = None) -> BrowserResult:
+           profile_city: str = "", login: LoginConfig | None = None, profile_location: str = "") -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
@@ -1656,7 +1657,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             continue
         notes_before = len(acc.notes)
         # a resume already attached on an earlier step is not attached again (a resume-first step's box can stay on the page)
-        plan = _fill_step(page, frame, snapshot, make_plan, "" if acc.uploaded else resume_pdf, acc, cover_note, profile_city)
+        plan = _fill_step(page, frame, snapshot, make_plan, "" if acc.uploaded else resume_pdf, acc, cover_note, profile_city, profile_location)
         last = (frame, snapshot, plan)
         resume_only = all(f.kind == "file" for f in snapshot.fields)  # a resume-first step (Robert Half)
         nxt = _find_next(page, resume_only)

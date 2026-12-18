@@ -180,8 +180,20 @@ def write_job_summary(settings: Settings, job: Job, company_name: str, score: Sc
     return out
 
 
+def _manual_row(f) -> str:
+    """A 'Left for you' line with the reason the field stayed manual (never the answer value)."""
+    label = str(getattr(f, "label", "") or getattr(f, "selector", "")).replace("\n", " ")[:120]
+    note = " ".join(str(getattr(f, "note", "") or "").split())[:240]
+    flag = " (needs review)" if getattr(f, "needs_review", False) else ""
+    return f"- {label} -> manual{flag}: {note}" if note else f"- {label} -> {getattr(f, 'source', 'manual')}{flag}"
+
+
 def write_fill_plan(settings: Settings, job: Job, company_name: str, plan) -> Path:
-    return write_text(job_folder(settings, job, company_name) / FILL_PLAN_NAME, render_fill_plan(plan))
+    text = render_fill_plan(plan)
+    head, sep, _ = text.partition("## Left for you\n")
+    if sep:
+        text = head + sep + "\n".join([_manual_row(f) for f in plan.manual] or ["- none"]) + "\n"
+    return write_text(job_folder(settings, job, company_name) / FILL_PLAN_NAME, text)
 
 
 def write_application_json(

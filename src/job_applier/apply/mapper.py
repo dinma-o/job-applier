@@ -32,7 +32,7 @@ from ..llm.base import JsonLLM, LLMError
 from ..models import Company, Experience, Job, Profile
 from ..textutil import truncate
 from .answer_bank import match_learned, BankEntry, match, normalize, render_answer, uses_placeholder
-from .combobox import match_option
+from .combobox import match_numeric_range, match_option
 from .fields import DraftAnswer, FieldFill, FillPlan, FormField, FormSnapshot
 
 log = logging.getLogger(__name__)
@@ -423,8 +423,27 @@ _FIXED_RULE_KEYS = {"pronouns", "gender", "race", "veteran", "disability", "spon
                     "over_18", "background_check", "commute", "notice_period", "salary_ok", "gpa", "security_clearance", "essential_functions"}
 _SELF_ID_RULES = {"pronouns", "gender", "race", "veteran", "disability"}
 
-_OPTION_SYNONYMS = {"careers page": "company website", "careers site": "company website",
-                    "company careers": "company website", "company site": "company website"}
+# Each family is one answer: any member the page offers satisfies any member we want (symmetric).
+_OPTION_FAMILIES = [
+    {"company website", "careers page", "careers site", "company careers", "company site", "corporate website",
+     "our website", "company career site", "company careers page", "company career page"},
+    {"linkedin", "linked in"},
+    {"job board", "job boards", "online job board"},
+]
+
+
+def _family_option(desired: str, options: list[str]) -> str | None:
+    """The page option in the same synonym family as ``desired`` (exact member, either direction), or None."""
+    want = normalize(desired)
+    if not want:
+        return None
+    for fam in _OPTION_FAMILIES:
+        members = {normalize(m) for m in fam}
+        if want in members or any(m in want for m in members if len(m) >= 8):
+            hit = next((o for o in options if normalize(o) in members), None)
+            if hit:
+                return hit
+    return None
 
 
 def pick_option(desired: str, options: list[str], *, min_ratio: float | None = None) -> str | None:
@@ -432,11 +451,9 @@ def pick_option(desired: str, options: list[str], *, min_ratio: float | None = N
     want = desired.strip().lower()
     if not want or not options:
         return None
-    for phrase, alias in _OPTION_SYNONYMS.items():  # "careers page" and "Company Website" are the same answer
-        if phrase in want:
-            hit = next((o for o in options if o.strip().lower() == alias), None)
-            if hit:
-                return hit
+    fam = _family_option(desired, options)
+    if fam:
+        return fam
     for opt in options:  # 1. exact, case-insensitive
         if opt.strip().lower() == want:
             return opt
@@ -568,6 +585,9 @@ def _finalize(
         # if there is one; otherwise type the value and let the browser search and pick (combobox.choose only
         # clicks an exact or single clear match, and leaves the field for you otherwise).
         if field.options:
+            fam = _family_option(desired, field.options)
+            if fam:
+                return _fill(field, fam, source, review, note)
             m = match_option(desired, field.options)
             if m.status == "match":
                 return _fill(field, m.option, source, review, note)
@@ -1162,7 +1182,8 @@ def _heard_answer(ctx: _Ctx, field: FormField) -> FieldFill:
             hit = next((o for o in field.options if normalize(o) == normalize(want)), None)
             if hit:
                 return _fill(field, hit, "profile", False, note)
-        hit = next((o for o in field.options if normalize(o) in accept), None)
+        hit = next((o for o in field.options if normalize(o) in accept), None) or _family_option(
+            "Company website", field.options)
         if hit:
             return _fill(field, hit, "profile", False, note)
         return _manual(field, f"no matching option; wanted: 'Company website'; options: {_options_hint(field.options)}")
@@ -1278,6 +1299,13 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
         if rule.key == "gpa" and _GRAD_LEVEL_RE.search(field.label):
             return _manual(field, "graduate/doctorate GPA: the profile has no such degree; leave blank or "
                                   f"answer it yourself [field: {field.label[:80]!r}]")
+        if rule.key == "gpa" and value and field.options and field.kind in ("select", "combobox", "radio"):
+            m = match_numeric_range(value, field.options)
+            if m.status == "match":
+                ctx.tag = "fixed_answer"
+                return _fill(field, m.option, "profile", True, f"gpa range: {m.option}")
+            return _manual(field, f"no matching option; wanted GPA range for {value[:20]!r}; "
+                                  f"{m.note()}; options: {_options_hint(field.options)}")
         if rule.key in _SELF_ID_RULES:
             return _self_id(ctx, field, value)
         if not value:

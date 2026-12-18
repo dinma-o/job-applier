@@ -291,5 +291,61 @@ class ScreeningTests(unittest.TestCase):  # assumption A16
         self.assertEqual((filled, fill.value, fill.needs_review), (True, "Yes", True))
 
 
+class SynonymAndGpaRangeTests(unittest.TestCase):
+    def test_how_heard_family_is_symmetric(self):
+        for opts, want in ((["LinkedIn", "Careers site", "Other"], "Careers site"),
+                           (["LinkedIn", "Company Website", "Other"], "Company Website"),
+                           (["Our Website", "Agency"], "Our Website"),
+                           (["Corporate website", "Agency"], "Corporate website")):
+            fill, filled = _run("How did you hear about this job?", kind="select", options=opts, location="Toronto, ON")
+            self.assertEqual((filled, fill.value), (True, want), opts)
+
+    def test_pick_option_symmetry(self):
+        from job_applier.apply.mapper import pick_option
+        self.assertEqual(pick_option("Careers site", ["Company website", "X"]), "Company website")
+        self.assertEqual(pick_option("Company website", ["Careers site", "X"]), "Careers site")
+        self.assertEqual(pick_option("LinkedIn", ["Linked In", "X"]), "Linked In")
+        self.assertEqual(pick_option("Linked In", ["LinkedIn", "X"]), "LinkedIn")
+        self.assertIsNone(pick_option("Careers site", ["Employee referral", "Agency"]))
+
+    def test_searchable_combobox_uses_family(self):
+        field = FormField("#q", "combobox", "How did you hear about this job?", options=["LinkedIn", "Careers site"],
+                          searchable=True)
+        job = Job(job_id="r:a:1", company_id="r", source="a", source_job_id="1", title="x", location="Toronto, ON")
+        plan = build_plan(FormSnapshot("https://x.test", "A", [field]), job=job, company=Company("r", "Ramp"),
+                          profile=_profile(), bank=[], llm=None)
+        self.assertEqual(plan.fills[0].value, "Careers site")
+
+    OPTS = (["Not applicable/Do not recall"] + [f"{x / 10:.1f} out of 4.0" for x in range(40, 29, -1)]
+            + ["Below 3.0 out of 4.0"])
+
+    def _gpa(self, gpa, label="GPA (Undergraduate)", kind="select", options=None):
+        return _run(label, kind=kind, options=self.OPTS if options is None else options,
+                    profile=_profile(fixed={"gpa": gpa}))
+
+    def test_gpa_range_option(self):
+        fill, filled = self._gpa("2.71")
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "Below 3.0 out of 4.0", True))
+        self.assertIn("gpa range: Below 3.0 out of 4.0", fill.note)
+        fill, filled = self._gpa("3.0")
+        self.assertEqual((filled, fill.value), (True, "3.0 out of 4.0"))
+        fill, _ = self._gpa("3.76")
+        self.assertEqual(fill.value, "3.7 out of 4.0")  # never overstates
+
+    def test_gpa_never_picks_not_applicable(self):
+        fill, filled = self._gpa("not a number")
+        self.assertFalse(filled)
+        fill, filled = self._gpa("3.5", options=["Not applicable/Do not recall", "Yes"])
+        self.assertFalse(filled)
+
+    def test_gpa_unset_and_text_and_graduate(self):
+        _, filled = _run("GPA (Undergraduate)", kind="select", options=self.OPTS)
+        self.assertFalse(filled)
+        fill, filled = self._gpa("2.71", kind="text", options=())
+        self.assertEqual((filled, fill.value), (True, "2.71"))
+        fill, filled = _run("GPA (Graduate)", kind="select", options=self.OPTS, profile=_profile(fixed={"gpa": "3.5"}))
+        self.assertEqual((filled, fill.value), (True, "Not applicable/Do not recall"))  # N/A, never a range
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -923,6 +923,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             hold=hold_cb, headless=ctx.args.headless, learn=None if unattended else learn_cb,
             assist=assist_cb, unattended=unattended, cover_note=cover_text,
             profile_city=_profile_city(ctx.profile()),
+            profile_location=(ctx.profile().location or ""),
             login=_login_config(ctx),
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
