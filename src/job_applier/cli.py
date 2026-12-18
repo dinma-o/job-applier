@@ -541,6 +541,7 @@ def cmd_daily(ctx: Context) -> int:
     for line in report.summary_lines():
         print(line)
     extra: list[tuple[str, list[str]]] = [("Fetch run", report.summary_lines())]
+    _run_board_repair(ctx, extra)
     try:
         live = _run_liveness(ctx)
         extra.append(("Liveness", live.summary_lines()))
@@ -570,6 +571,35 @@ def cmd_daily(ctx: Context) -> int:
     _run_dashboard(ctx, notify=True)
     _notify_iphone(ctx)
     return 0
+
+
+def _run_board_repair(ctx, extra: list[tuple[str, list[str]]] | None = None):
+    """Daily self-healing of job boards, right after fetch. Never raises; log lines only (the digest and dashboard
+    read data/board_overrides.json themselves). Repaired boards are fetched once now so today's run sees their jobs."""
+    try:
+        if not getattr(ctx.settings.boards, "enabled", False):
+            return None
+        from .boards import repair
+
+        try:
+            terms = list(ctx.criteria().workday_search_terms)
+        except Exception:  # noqa: BLE001 - Workday verification then uses an empty term list
+            terms = []
+        rep = repair.run(ctx.db, ctx.settings, search_terms=terms)
+        for line in rep.summary_lines():
+            print(line)
+        if rep.repaired:
+            try:
+                from .pipeline.ingest import ingest_all
+
+                ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest,
+                           company_ids=[r.company_id for r in rep.repaired], force=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"Fetch of repaired boards skipped: {type(e).__name__}")
+        return rep
+    except Exception as e:  # noqa: BLE001 - the daily run must not fail because of this step
+        print(f"Board repair skipped: {type(e).__name__}")
+        return None
 
 
 def _run_dashboard(ctx: Context, *, notify: bool = False) -> Path | None:
@@ -1266,6 +1296,47 @@ def cmd_account_forget(ctx: Context) -> int:
     return 0
 
 
+def cmd_boards(ctx: Context) -> int:
+    from .boards import repair
+    from .boards.overrides import store_for_db
+
+    store = store_for_db(ctx.db)
+    if store is None:
+        print("No data folder.")
+        return 1
+    a = ctx.args
+    if a.boards_cmd == "list":
+        for line in repair.format_list(ctx.db, store):
+            print(line)
+        return 0
+    if a.boards_cmd == "forget":
+        found = [c for c in ctx.db.list_companies(active_only=False)
+                 if a.company.strip().lower() in (c.company_id.lower(), c.name.strip().lower())]
+        cid = found[0].company_id if found else a.company
+        if store.forget(cid):
+            print(f"{found[0].name if found else cid}: override removed; the sheet's value applies again")
+            return 0
+        print(f"{a.company}: no override")
+        return 1
+    if a.boards_cmd == "import":
+        rep = repair.import_csv(ctx.db, ctx.settings, Path(a.file), trust=a.trust, store=store,
+                                search_terms=list(ctx.criteria().workday_search_terms))
+        for line in rep.summary_lines():
+            print(line)
+        return 0
+    # repair
+    rep = repair.run(ctx.db, ctx.settings, dry_run=a.dry_run, limit=a.limit, only=a.company, store=store,
+                     search_terms=list(ctx.criteria().workday_search_terms))
+    if a.dry_run:
+        print(f"Dry run: no network, nothing written. {rep.candidates} unresolved candidate(s), oldest-attempted first:")
+        for line in rep.plan:
+            print(line)
+        return 0
+    for line in rep.summary_lines():
+        print(line)
+    return 0
+
+
 # ------------------------------------------------------------------------ parser
 
 
@@ -1293,6 +1364,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("account-forget", cmd_account_forget,
              "delete the saved login, saved session and consent for one host")
     sp.add_argument("host")
+    sp = add("boards", cmd_boards, "self-heal job-board sources: list / repair / forget / import (never edits your sheet)")
+    bsub = sp.add_subparsers(dest="boards_cmd", required=True, metavar="<action>")
+    bsub.add_parser("list", help="overrides, recent unresolved attempts and hosts being left alone")
+    bp = bsub.add_parser("repair", help="find and verify real boards for failing, empty or unknown companies")
+    bp.add_argument("--dry-run", action="store_true", help="no network: print the candidates and what would be tried")
+    bp.add_argument("--limit", type=int, help="try only the first N candidates (default: all, within the request and time caps)")
+    bp.add_argument("--company", help="one company (name or id), even if it was tried recently")
+    bp = bsub.add_parser("forget", help="remove one override; the sheet's value applies again")
+    bp.add_argument("company")
+    bp = bsub.add_parser("import", help="import verified=yes, high/med confidence rows from a research boards.csv")
+    bp.add_argument("file")
+    bp.add_argument("--trust", action="store_true", help="skip the fetcher check (the company-name check still runs)")
     add("track-sync", cmd_track_sync, "read job emails from your Gmail tracker feed and update application status")
     add("track-review", cmd_track_review, "list tracker emails that matched no job, and the last sync status")
     sp = add("track-match", cmd_track_match, "link one tracker email to a job")

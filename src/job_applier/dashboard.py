@@ -227,6 +227,12 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
         "SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND description_text = '' AND stage IN ('new', 'passed_filter')"
     ).fetchone()[0]
     d["stale"] = finish is None or now - finish > timedelta(hours=STALE_HOURS)
+    try:  # job boards repaired in the last 24 hours, and how many companies still look broken (names and counts only)
+        from .boards.repair import report_sections
+
+        d["boards"] = report_sections(db, (now - timedelta(hours=24)).replace(microsecond=0).isoformat())
+    except Exception:  # noqa: BLE001 - never break the dashboard
+        d["boards"] = []
     return d
 
 
@@ -325,6 +331,9 @@ def render(d: dict) -> str:
         pairs += [("Submitted this week", d["submitted_week"]), ("Awaiting response over 7 days", d["awaiting"])]
         body = "<dl>" + "".join(f"<dt>{escape(str(k))}</dt><dd>{v}</dd>" for k, v in pairs) + "</dl>"
         out.append(_section("Applications", body, "apps"))
+
+    for i, (title, lines) in enumerate(d.get("boards") or []):
+        out.append(_section(title, "<ul>" + "".join(f"<li>{escape(x)}</li>" for x in lines) + "</ul>", f"boards{i}"))
 
     # health
     last = d["last_run"]

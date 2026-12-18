@@ -173,6 +173,25 @@ class AutoSettings:
 
 
 @dataclass
+class BoardsSettings:
+    """Daily self-healing of job-board sources (``job_applier.boards``). Off in code; the shipped settings.toml turns it on."""
+
+    enabled: bool = False
+    empty_streak: int = 3  # a confirmed board empty this many runs in a row is re-checked (then 'no openings' or repaired)
+    max_requests: int = 1500  # hard cap on HTTP requests per run (detection, probes and verification together)
+    max_minutes: float = 25.0  # wall-clock cap; the rest resumes next run, oldest-attempted first
+    max_slug_probes: int = 6  # slug guesses per company (one GET each)
+    max_browser_verifies: int = 5  # candidates verified through the browser fetcher per run (it is the slow one)
+    request_timeout: float = 15.0  # seconds per detection or probe request
+    min_interval: float = 1.0  # seconds between any two requests of the repair step (global throttle)
+    block_hours: int = 24  # a host that answers 403/429/Cloudflare is left alone this long
+    repair_search: bool = True  # allow the model web-search step for companies nothing else could resolve
+    max_searches_per_day: int = 40  # model searches per day (also counted by the LLM budget)
+    search_retry_days: int = 3  # never search for the same company twice within this many days
+    max_retry_seconds: float = 60.0  # total back-off per search call on provider rate limits
+
+
+@dataclass
 class Settings:
     root: Path
     paths: PathSettings = field(default_factory=PathSettings)
@@ -186,6 +205,7 @@ class Settings:
     resume: ResumeSettings = field(default_factory=ResumeSettings)
     guidance: GuidanceSettings = field(default_factory=GuidanceSettings)
     auto: AutoSettings = field(default_factory=AutoSettings)
+    boards: BoardsSettings = field(default_factory=BoardsSettings)
 
     def path(self, rel: str) -> Path:
         """Resolve a path from settings relative to the project root."""
@@ -235,6 +255,7 @@ def load_settings(root: Path | None = None) -> Settings:
         resume=from_dict(ResumeSettings, raw.get("resume", {}), path="resume"),
         guidance=from_dict(GuidanceSettings, raw.get("guidance", {}), path="guidance"),
         auto=from_dict(AutoSettings, raw.get("auto", {}), path="auto"),
+        boards=from_dict(BoardsSettings, raw.get("boards", {}), path="boards"),
     )
 
 

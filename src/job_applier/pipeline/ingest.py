@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
+from ..boards.overrides import apply_override_for, apply_overrides
 from ..config import IngestSettings
 from ..db import EMPTY_FETCH, EMPTY_STREAK_WARN, SUSPECT_ZERO, Database
 from ..fetchers._common import RateLimitedError
@@ -184,7 +185,7 @@ def ingest_all(
 ) -> IngestReport:
     now = now or datetime.now(timezone.utc)
     report = IngestReport()
-    companies = db.list_companies(active_only=True)
+    companies = apply_overrides(db, db.list_companies(active_only=True))  # repaired boards (data/board_overrides.json) win
     if company_ids is not None:
         wanted = set(company_ids)
         known = {c.company_id for c in companies}
@@ -519,7 +520,7 @@ def enrich_missing(
         shared_urls[s.job.url] = shared_urls.get(s.job.url, 0) + 1
     for state in pending:
         job = state.job
-        company = db.get_company(job.company_id)
+        company = apply_override_for(db, db.get_company(job.company_id))
         if company is None:
             rep.count("unsupported")
             continue

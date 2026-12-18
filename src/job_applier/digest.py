@@ -110,7 +110,9 @@ def build_digest(
         out.append("None")
     out.append("")
 
-    for title, lines in extra_sections or []:
+    from .boards.repair import report_sections  # counts and company names only; [] without an overrides file
+
+    for title, lines in [*report_sections(db, since), *(extra_sections or [])]:
         out += [f"## {title}", ""]
         out += [f"- {line}" for line in lines] if lines else ["None"]
         out.append("")

@@ -1,0 +1,7 @@
+company,current_ats_type,detected_ats,listing_source,verified,job_count,evidence,confidence,notes
+Acme,unknown,greenhouse,https://boards-api.greenhouse.io/v1/boards/acmeco/jobs,yes,4,job-boards.greenhouse.io/acmeco,high,
+Exampleton,none,lever,https://api.lever.co/v0/postings/exampleton?mode=json,yes,2,jobs.lever.co/exampleton,med,
+Lowconf Ltd,unknown,ashby,https://api.ashbyhq.com/posting-api/job-board/lowconf,yes,3,jobs.ashbyhq.com/lowconf,low,
+Notverified Co,unknown,workable,https://apply.workable.com/api/v1/widget/accounts/notverified,no,,apply.workable.com/notverified,high,
+Missing Corp,unknown,greenhouse,https://boards-api.greenhouse.io/v1/boards/missing/jobs,yes,9,x,high,
+Wrongname Inc,unknown,ashby,https://api.ashbyhq.com/posting-api/job-board/someoneelse,yes,5,jobs.ashbyhq.com/someoneelse,high,

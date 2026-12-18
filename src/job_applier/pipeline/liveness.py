@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from ..boards.overrides import apply_override_for
 from ..db import Database
 from ..fetchers._common import TOKEN_RE
 from ..models import AtsType, Company, JobState, Stage
@@ -102,7 +103,7 @@ def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None
         by_company.setdefault(s.job.company_id, []).append(s)
 
     for cid, states in by_company.items():
-        company = db.get_company(cid)
+        company = apply_override_for(db, db.get_company(cid))
         gone: list[str] = []
         checked = 0
         ashby_ids: set[str] | None = None

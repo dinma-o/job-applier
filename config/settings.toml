@@ -151,6 +151,22 @@ browser_profile = "data/browser-profile"   # dedicated profile; never your real 
 max_per_run = 10               # applications opened per run
 max_attempts = 3               # unattended runs stop retrying a failed job after this many tries
 
+[boards]
+# Daily self-healing of job-board sources. EVERY company gets a board status each run (confirmed / repaired / no_openings /
+# unresolved). Companies whose fetch failed, stays empty or has no ATS are repaired every day: find the real board,
+# verify it with the real fetcher (>= 1 job), write an override to data/board_overrides.json. It never edits your sheet.
+# `./run boards list` shows counts and what it did; `./run boards forget <company>` undoes one override.
+enabled = true
+empty_streak = 3              # a confirmed board empty this many runs in a row is re-checked before it counts as 'no openings'
+max_requests = 1500           # hard cap on HTTP requests per run
+max_minutes = 25              # wall-clock cap; the rest resumes next run, oldest-attempted first
+max_slug_probes = 6           # slug guesses per company (Greenhouse, Lever, Ashby, SmartRecruiters, Workable)
+block_hours = 24              # a host answering 403/429/Cloudflare is left alone this long
+repair_search = true          # last resort: ask the model (with Google Search) for the official careers page; sends ONLY the company name
+max_searches_per_day = 40     # counts against the LLM budget; skipped silently when the budget or rate limit is hit
+search_retry_days = 3         # never search for the same company twice within this many days
+max_retry_seconds = 60        # cap on back-off per search call
+
 [handoff]
 # true = an unattended run keeps the browser open at a human step (sign-in, CAPTCHA, consent, your answers),
 # alerts your iPhone and waits instead of closing the page. Jobs run one at a time. Nothing is ever submitted.
