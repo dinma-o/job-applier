@@ -145,44 +145,6 @@ class GuidanceSettings:
 
 
 @dataclass
-class EmployerLimit:
-    """An employer's published cap: at most ``max`` applications per ``days`` days; ``same_role_days`` > 0 also
-    forbids re-applying to the same role (same normalised title) within that many days."""
-
-    max: int
-    days: int = 90
-    same_role_days: int = 0
-
-
-def _pos_int(value: Any, default: int, *, allow_zero: bool = False) -> int:
-    """An int from config, or ``default`` when it is missing, a bool, non-numeric or out of range."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return default
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return default
-    return n if (n > 0 or (allow_zero and n == 0)) else default
-
-
-def parse_employer_limits(raw: Any, default_days: int = 90) -> dict[str, EmployerLimit]:
-    """Parse ``[auto.employer_limits]`` defensively: a bad entry is dropped, a bad field falls back."""
-    out: dict[str, EmployerLimit] = {}
-    if not isinstance(raw, dict):
-        return out
-    for key, entry in raw.items():
-        if not isinstance(entry, dict) or not str(key).strip():
-            continue
-        mx = _pos_int(entry.get("max"), 0)
-        if mx <= 0:
-            continue  # no usable cap: treat as no limit rather than guess
-        out[str(key).strip().lower()] = EmployerLimit(
-            max=mx, days=_pos_int(entry.get("days"), default_days),
-            same_role_days=_pos_int(entry.get("same_role_days"), 0, allow_zero=True))
-    return out
-
-
-@dataclass
 class AutoSettings:
     """`./run autoapply`: automated packet building, resume export and browser filling."""
 
@@ -195,17 +157,6 @@ class AutoSettings:
     browser_profile: str = "data/browser-profile"  # dedicated profile, never your real Chrome
     max_per_run: int = 10  # applications opened per run
     max_attempts: int = 3  # unattended runs stop retrying a FAILED job after this many tries
-    default_employer_limit: int = 0  # applications per window for employers without their own entry (0 = none)
-    default_employer_window_days: int = 90
-    employer_limits: dict[str, EmployerLimit] = field(default_factory=dict)  # company_id -> published limit
-
-    def limit_for(self, company_id: str) -> EmployerLimit | None:
-        own = self.employer_limits.get((company_id or "").lower())
-        if own:
-            return own
-        if self.default_employer_limit > 0:
-            return EmployerLimit(self.default_employer_limit, self.default_employer_window_days)
-        return None
 
 
 @dataclass
@@ -257,13 +208,6 @@ def load_settings(root: Path | None = None) -> Settings:
         max_scored_per_run=int(limits.get("max_scored_per_run", 0)),
         max_retry_seconds=float(llm_raw.get("max_retry_seconds", 90.0)),
     )
-    auto_raw = dict(raw.get("auto", {}))
-    window = _pos_int(auto_raw.pop("default_employer_window_days", 90), 90)
-    default_cap = _pos_int(auto_raw.pop("default_employer_limit", 0), 0, allow_zero=True)
-    limits_raw = auto_raw.pop("employer_limits", {})
-    auto = from_dict(AutoSettings, auto_raw, path="auto")
-    auto.default_employer_limit, auto.default_employer_window_days = default_cap, window
-    auto.employer_limits = parse_employer_limits(limits_raw, window)
     return Settings(
         root=root,
         paths=from_dict(PathSettings, raw.get("paths", {}), path="paths"),
@@ -275,7 +219,7 @@ def load_settings(root: Path | None = None) -> Settings:
         notify=from_dict(NotifySettings, raw.get("notify", {}), path="notify"),
         resume=from_dict(ResumeSettings, raw.get("resume", {}), path="resume"),
         guidance=from_dict(GuidanceSettings, raw.get("guidance", {}), path="guidance"),
-        auto=auto,
+        auto=from_dict(AutoSettings, raw.get("auto", {}), path="auto"),
     )
 
 

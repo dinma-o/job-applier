@@ -10,7 +10,6 @@ import dataclasses
 import json
 import logging
 import re
-from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -38,86 +37,10 @@ class Prepared:
     notes: list[str] = field(default_factory=list)
 
 
-def normalize_title(title: str) -> str:
-    """Lowercase, punctuation-free, single-spaced: 'Sr. Engineer (Remote)' == 'sr engineer remote'."""
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).split())
-
-
-def _iso(dt: datetime) -> str:
-    return dt.replace(microsecond=0).isoformat()
-
-
-class LimitGuard:
-    """Decides whether one more application to an employer would break its published limit.
-
-    Counts submitted queue rows in the window plus ready_to_review rows (pending), plus whatever this
-    selection has already taken. ``check`` returns a skip reason, or "" when the job may go ahead."""
-
-    def __init__(self, db: Database, settings: Settings, now: datetime | None = None):
-        self.db, self.auto = db, settings.auto
-        self.now = now or datetime.now(timezone.utc)
-        self.taken: dict[str, int] = {}  # company_id -> jobs taken this selection
-        self.taken_titles: dict[str, set[str]] = {}
-
-    def usage(self, company_id: str):
-        """(limit, rows counted in the window, submitted, pending) or None when the employer has no limit."""
-        lim = self.auto.limit_for(company_id)
-        if lim is None:
-            return None
-        since = _iso(self.now - timedelta(days=max(lim.days, lim.same_role_days)))
-        rows = self.db.employer_queue_rows(company_id, since)
-        cut = _iso(self.now - timedelta(days=lim.days))
-        counted = [r for r in rows if r["status"] == "ready_to_review" or r["updated_at"] >= cut]
-        pending = sum(r["status"] == "ready_to_review" for r in counted)
-        return lim, rows, len(counted) - pending, pending
-
-    def check(self, company_id: str, title: str) -> str:
-        u = self.usage(company_id)
-        if u is None:
-            return ""
-        lim, rows, submitted, pending = u
-        if lim.same_role_days:
-            cut = _iso(self.now - timedelta(days=lim.same_role_days))
-            norm = normalize_title(title)
-            if norm in self.taken_titles.get(company_id, set()) or any(
-                    normalize_title(r["title"]) == norm and (r["status"] == "ready_to_review" or r["updated_at"] >= cut)
-                    for r in rows):
-                return f"{company_id}: already applied to this role within {lim.same_role_days} days"
-        used = submitted + pending + self.taken.get(company_id, 0)
-        if used >= lim.max:
-            extra = f" ({pending} pending review)" if pending else ""
-            return f"{company_id}: {used} of {lim.max} used in {lim.days} days{extra}"
-        return ""
-
-    def take(self, company_id: str, title: str) -> None:
-        if self.auto.limit_for(company_id) is not None:
-            self.taken[company_id] = self.taken.get(company_id, 0) + 1
-            self.taken_titles.setdefault(company_id, set()).add(normalize_title(title))
-
-
-def filter_explicit(db: Database, settings: Settings, states: list[JobState], *,
-                    now: datetime | None = None) -> tuple[list[JobState], list[str]]:
-    """Drop explicitly named jobs that would break an employer limit. Returns (kept, skip reasons)."""
-    guard, kept, skips = LimitGuard(db, settings, now), [], []
-    for st in states:
-        why = guard.check(st.job.company_id, st.job.title)
-        if why:
-            skips.append(f"{st.job.title}: {why}")
-        else:
-            guard.take(st.job.company_id, st.job.title)
-            kept.append(st)
-    return kept, skips
-
-
-def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: int, max_years: int = 0,
-                ignore_limits: bool = False, skipped: list[str] | None = None,
-                now: datetime | None = None) -> list[JobState]:
+def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: int, max_years: int = 0) -> list[JobState]:
     """Open jobs worth applying to that you have not applied to: FIT at or above ``min_match``, and (unless
     turned off) STRETCH at or above the stretch minimum. FIT comes first, best match first. There is no cap
-    per employer except a published limit (see ``[auto.employer_limits]``): an employer at its limit is
-    skipped (reason appended to ``skipped``), and because jobs are taken best match first, a capped employer
-    gets its top N, not N arbitrary ones. ``max_years`` drops postings that require more years of
-    experience than that (0 = off)."""
+    per employer. ``max_years`` drops postings that require more years of experience than that (0 = off)."""
     from .pipeline.filter import required_years
 
     auto = settings.auto
@@ -140,41 +63,7 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
             continue  # a reach is fine; a posting that wants 8 years is not
         out.append(s)
     out.sort(key=lambda s: (s.tier != Tier.FIT, -(s.match_pct or 0)))
-    if ignore_limits:
-        return out[:limit]
-    guard, picked, seen = LimitGuard(db, settings, now), [], set()
-    for s in out:
-        if len(picked) >= limit:
-            break
-        why = guard.check(s.job.company_id, s.job.title)
-        if why:
-            if skipped is not None and why not in seen:
-                seen.add(why)
-                skipped.append(why)
-            continue
-        guard.take(s.job.company_id, s.job.title)
-        picked.append(s)
-    return picked
-
-
-def limits_report(db: Database, settings: Settings, now: datetime | None = None) -> list[dict]:
-    """One row per employer with a limit: used, pending, max, window, and when the oldest counted
-    submission ages out ('' when only pending rows count)."""
-    guard = LimitGuard(db, settings, now)
-    ids = set(settings.auto.employer_limits)
-    if settings.auto.default_employer_limit > 0:
-        ids |= set(db.employer_ids_with_queue_use())
-    rows = []
-    for cid in sorted(ids):
-        lim, qrows, submitted, pending = guard.usage(cid)
-        cut = _iso(guard.now - timedelta(days=lim.days))
-        subs = [r["updated_at"] for r in qrows if r["status"] == "submitted" and r["updated_at"] >= cut]
-        ages = ""
-        if subs:
-            ages = _iso(datetime.fromisoformat(min(subs)) + timedelta(days=lim.days))[:10]
-        rows.append({"company_id": cid, "submitted": submitted, "pending": pending, "max": lim.max,
-                     "days": lim.days, "same_role_days": lim.same_role_days, "oldest_ages_out": ages})
-    return rows
+    return out[:limit]
 
 
 def application_url(job, company) -> str:
