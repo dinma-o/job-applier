@@ -59,7 +59,7 @@ _NOISE_LABEL = re.compile(r"svgs? not supported|^\W*(type|enter) your (response|
 _ACK_LABEL = re.compile(r"\b(acknowledg\w*|consent\w*|agree\w*|terms|privacy|certify|i have read|i understand|"
                         r"i confirm|accept)\b|^\W*this (role|position|job) is (a |an )?(hybrid|on-?site|remote|in-office)", re.I)
 # a question the owner answers: facts missing from the profile and personal decisions
-_OWNER_LABEL = re.compile(r"\b(gpa|sat|act)\b( score)?|\baddress\b|travel|relocat|hybrid|on-?site|in-office|"
+_OWNER_LABEL = re.compile(r"\b(gpa|sat|act|gre|gmat|lsat|mcat|toefl|ielts)\b( score)?|\b(test|exam) scores?\b|security clearance|essential (job )?functions|\baddress\b|travel|relocat|hybrid|on-?site|in-office|"
                           r"personal relationships?|family members?|relatives?|conflicts? of interest|"
                           r"your own call|availab\w*|notice period|start date|visa", re.I)
 OWNER_REASON = "owner_input"

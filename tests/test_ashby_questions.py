@@ -204,5 +204,92 @@ class StarlinkTests(unittest.TestCase):
         self.assertEqual((filled, fill.value), (True, "Yes"))
 
 
+def _star(label, *, kind="select", options=(), profile=None, llm=None, company="Starlink / SpaceX",
+          url="https://job-boards.greenhouse.io/spacex/jobs/1", cid="spacex"):
+    job = Job(job_id="s:gh:1", company_id=cid, source="greenhouse", source_job_id="1", title="Engineer",
+              location="Redmond, WA", url=url, description_text="Build.")
+    field = FormField("#q", kind, label, options=list(options), required=True)
+    plan = build_plan(FormSnapshot("https://x.test", "Apply", [field]), job=job, company=Company(cid, company),
+                      profile=profile or _profile(), bank=[], llm=llm)
+    fills = plan.fills + plan.manual
+    return fills[0], bool(plan.fills)
+
+
+class ScreeningTests(unittest.TestCase):  # assumption A16
+    CLEAR = ["None", "Secret", "Top Secret"]
+    EMP = ["Current employee", "Former employee", "Never employed"]
+    HIST = "SpaceX & SpaceXAI Employment History"
+    ESS = "Can you perform all of the essential functions of the job with or without reasonable accommodation?"
+
+    def test_clearance_unset_is_manual_and_never_modelled(self):
+        llm = ChoiceLLM("None")
+        fill, filled = _star("Active Security Clearance(s)", options=self.CLEAR, llm=llm)
+        self.assertFalse(filled)
+        self.assertIn("clearance: not in your profile", fill.note)
+        self.assertEqual(llm.calls, [])
+
+    def test_clearance_none_picks_the_none_option(self):
+        fill, filled = _star("Active Security Clearance(s)", options=self.CLEAR,
+                             profile=_profile(fixed={"security_clearance": "None"}))
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "None", True))
+        self.assertIn("[src:fixed_answer]", fill.note)
+
+    def test_clearance_secret_does_not_pick_top_secret(self):
+        fill, _ = _star("Active Security Clearance(s)", options=self.CLEAR,
+                        profile=_profile(fixed={"security_clearance": "Secret"}))
+        self.assertEqual(fill.value, "Secret")
+
+    def test_clearance_none_with_no_none_option_stays_manual(self):
+        _, filled = _star("Active Security Clearance(s)", options=["Secret", "Top Secret"],
+                          profile=_profile(fixed={"security_clearance": "None"}))
+        self.assertFalse(filled)
+
+    def test_clearance_yes_no_form(self):
+        fill, _ = _star("Do you hold an active security clearance?", kind="radio", options=["Yes", "No"],
+                        profile=_profile(fixed={"security_clearance": "None"}))
+        self.assertEqual(fill.value, "No")
+
+    def test_employment_history_alias_match_answers_never(self):
+        fill, filled = _star(self.HIST, options=self.EMP)
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "Never employed", True))
+
+    def test_alias_from_url_when_company_string_differs(self):
+        fill, filled = _star("Have you previously worked for SpaceX?", kind="radio", options=["Yes", "No"],
+                             company="Starlink", cid="starlink")
+        self.assertEqual((filled, fill.value), (True, "No"))
+
+    def test_employer_named_in_profile_is_manual(self):
+        prof = _profile(work=[("Engineer", "2022-01", "2023-01")])
+        prof.experiences[-1].org = "SpaceX"
+        fill, filled = _star(self.HIST, options=self.EMP, profile=prof)
+        self.assertFalse(filled)
+        self.assertIn("you worked there: your own answer", fill.note)
+
+    def test_unrelated_company_in_label_is_manual(self):
+        fill, filled = _star("Have you previously been employed by Initech Holdings?", kind="radio",
+                             options=["Yes", "No"])
+        self.assertFalse(filled)
+        self.assertIn("does not match", fill.note)
+
+    def test_ambiguous_or_missing_never_option_is_manual_and_never_yes(self):
+        _, filled = _star(self.HIST, options=["Current employee", "Former employee"])
+        self.assertFalse(filled)
+
+    def test_generic_us_wording(self):
+        fill, _ = _star("Are you a current or former employee?", kind="radio", options=["Yes", "No"])
+        self.assertEqual(fill.value, "No")
+
+    def test_essential_functions(self):
+        llm = ChoiceLLM("Yes")
+        for kind in ("radio", "select"):
+            fill, filled = _star(self.ESS, kind=kind, options=["Yes", "No"], llm=llm)
+            self.assertFalse(filled)
+            self.assertIn("accommodation question: your own answer", fill.note)
+        self.assertEqual(llm.calls, [])
+        fill, filled = _star(self.ESS, kind="radio", options=["Yes", "No"],
+                             profile=_profile(fixed={"essential_functions_ok": "Yes"}))
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "Yes", True))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -244,6 +244,11 @@ _RULES: list[_Rule] = [
               r"office (based|attendance))\b"),
           _fixed("willing_onsite"), "no willing_onsite in fixed_answers"),
     _Rule("notice_period", _re(r"\bnotice period\b"), _fixed("notice_period"), "no notice_period in fixed_answers"),
+    _Rule("security_clearance", _re(r"\bsecurity clearances?\b|\bclearance level\b|\bactive clearances?\b|^\W*clearances?\W*$"),
+          _fixed("security_clearance"), "clearance: not in your profile; set security_clearance in fixed_answers"),
+    _Rule("essential_functions", _re(r"\bessential functions?\b|\bwith or without (a )?(reasonable )?accommodations?\b"),
+          _fixed("essential_functions_ok"),
+          "accommodation question: your own answer; set essential_functions_ok in fixed_answers"),
     _Rule("sponsorship", _re(r"\b(sponsor\w*|visa)\b"), _fixed("sponsorship_required"),
           "no sponsorship_required in fixed_answers"),
     _Rule("work_authorization",
@@ -362,7 +367,8 @@ def _haystack(field: FormField) -> str:
 _YES_NO_LEAD = re.compile(r"^\s*(do|does|did|are|is|have|has|will|can|would|were|was)\b", re.I)
 _YESNO_RULES = {"pronouns", "gender", "race", "veteran", "disability", "sponsorship", "work_authorization",
                 "relocate", "legal_agreements", "referred", "previously_applied", "relative_at_company", "over_18",
-                "criminal", "background_check", "commute", "salary_ok"}  # rules that can answer a yes/no question
+                "criminal", "background_check", "commute", "salary_ok", "security_clearance",
+                "essential_functions"}  # rules that can answer a yes/no question
 
 
 def _is_yes_no_question(field: FormField) -> bool:
@@ -414,7 +420,7 @@ _CONFIRM_RULES = {"sponsorship", "work_authorization", "education_status", "over
 # Rules answered from fixed_answers (tag "fixed_answer"); the rest of the rules derive from other profile data.
 _FIXED_RULE_KEYS = {"pronouns", "gender", "race", "veteran", "disability", "sponsorship", "work_authorization",
                     "available_from", "salary", "relocate", "referred", "previously_applied", "relative_at_company",
-                    "over_18", "background_check", "commute", "notice_period", "salary_ok", "gpa"}
+                    "over_18", "background_check", "commute", "notice_period", "salary_ok", "gpa", "security_clearance", "essential_functions"}
 _SELF_ID_RULES = {"pronouns", "gender", "race", "veteran", "disability"}
 
 _OPTION_SYNONYMS = {"careers page": "company website", "careers site": "company website",
@@ -983,6 +989,98 @@ def _test_score(ctx: _Ctx, field: FormField) -> FieldFill:
                           f"set {key} in fixed_answers [field: {field.label[:80]!r}]")
 
 
+_EMPLOY_RE = _re(r"\b(employment history|previously employed|(current|present) (or|and|/) (former|previous|past) "
+                 r"(employee|employer)|(former|previous|prior|past) (employee|employer)|"
+                 r"(ever|previously) (been )?(employed|worked)|worked (for|at|with) .{0,60} before)\b")
+_GENERIC_ORG_WORDS = {"inc", "llc", "ltd", "corp", "corporation", "co", "company", "the", "and", "group", "holdings",
+                      "technologies", "technology", "labs", "systems", "careers", "jobs", "www", "com", "ai"}
+_ATS_HOSTS = ("greenhouse.io", "lever.co", "ashbyhq.com", "workable.com", "smartrecruiters.com", "myworkdayjobs.com",
+              "icims.com", "bamboohr.com", "recruitee.com")
+_LABEL_STOP = {"have", "has", "are", "were", "was", "do", "does", "did", "you", "your", "i", "ever", "been", "current",
+               "currently", "present", "former", "previous", "previously", "prior", "past", "or", "and", "employee",
+               "employees", "employer", "employed", "employment", "history", "worked", "work", "for", "at", "with", "by",
+               "before", "the", "company", "us", "we", "our", "a", "an", "of", "any", "to", "this", "please", "select",
+               "if", "yes", "no", "is", "in", "as", "on", "please", "answer", "that", "apply", "applying"}
+
+
+def _company_aliases(ctx: _Ctx) -> set[str]:
+    """Lower-case alias tokens (>= 4 chars) for the job's employer: its name parts, id, and the URL's company part."""
+    raw = [ctx.company_name, ctx.job.company_id]
+    url = (ctx.job.apply_url or ctx.job.url or "").strip()
+    m = re.match(r"https?://([^/]+)/?([^/?#]*)", url)
+    if m:
+        host, first = m.group(1).lower(), m.group(2)
+        if any(host.endswith(h) for h in _ATS_HOSTS):
+            raw.append(first)
+        else:
+            labels = [x for x in host.split(".") if x not in ("www", "careers", "jobs", "com", "co", "ca", "org", "net")]
+            raw.extend(labels[:1])
+    out: set[str] = set()
+    for text in raw:
+        for tok in re.split(r"[^a-z0-9]+", (text or "").lower()):
+            if len(tok) >= 4 and tok not in _GENERIC_ORG_WORDS:
+                out.add(tok)
+    return out
+
+
+def _employment_history(ctx: _Ctx, field: FormField) -> FieldFill | None:
+    """'Have you worked for <employer> before?': No, unless the profile names the employer. Flagged, never Yes."""
+    aliases = _company_aliases(ctx)
+    low = normalize_org(field.label)
+    named = any(a in low for a in aliases)
+    if not named:
+        others = [w for w in re.findall(r"[A-Za-z0-9&]+", field.label)
+                  if w[:1].isupper() and w.casefold() not in _LABEL_STOP]
+        if others or not aliases:
+            return _manual(field, "employment history: the company in the label does not match this job's company "
+                                  f"({ctx.company_name!r}); answer it yourself [field: {field.label[:80]!r}]")
+    orgs = [normalize_org(e.org) for e in ctx.profile.experiences if e.kind == "work"]
+    if any(a in o or o in a for a in aliases for o in orgs if o):
+        if _PREV_WORKED_RE.search(field.label):
+            return None  # the older "previously worked at" path derives a flagged Yes from the experience list
+        return _manual(field, "you worked there: your own answer")
+    note = "no work history with this employer in your profile: answered No; confirm it"
+    if field.kind in ("select", "combobox", "radio"):
+        ok = [o for o in field.options if _canonical(o) == "no" or _NEVER_RE.search(o)]
+        ok = [o for o in ok if _canonical(o) != "yes"]
+        if len(ok) != 1:
+            return _manual(field, f"no matching option; wanted: 'Never employed'; options: {_options_hint(field.options)}")
+        ctx.tag = "profile"
+        return _fill(field, ok[0], "profile", True, note)
+    if field.kind == "checkbox":
+        return _manual(field, "employment history: checkbox, answer it yourself")
+    ctx.tag = "profile"
+    return _finalize(field, "No", "profile", review=True, note=note)
+
+
+_NEVER_RE = _re(r"\b(never|none|neither|not applicable|n/?a|haven t|have not|no prior|not previously)\b")
+_NONE_CLEARANCE_RE = _re(r"^\W*(none|no|no clearance|n/?a|not applicable|nil)\W*$")
+
+
+def _clearance(ctx: _Ctx, field: FormField) -> FieldFill:
+    value = (ctx.profile.fixed_answers.get("security_clearance") or "").strip()
+    if not value:
+        return _manual(field, f"clearance: not in your profile; set security_clearance in fixed_answers "
+                              f"[field: {field.label[:80]!r}]")
+    ctx.tag = "fixed_answer"
+    note = "security clearance from fixed_answers: confirm it"
+    none = bool(_NONE_CLEARANCE_RE.search(value))
+    if field.kind in ("select", "combobox", "radio") and field.options:
+        canon = {_canonical(o) for o in field.options if o.strip()}
+        if canon <= {"yes", "no", "decline"}:  # "Do you hold an active clearance?"
+            return _finalize(field, "No" if none else "Yes", "profile", review=True, note=note)
+        if none:
+            hits = [o for o in field.options if _NONE_CLEARANCE_RE.search(o) or re.search(r"\bno (active )?clearance\b", o, re.I)]
+            if len(hits) == 1:
+                return _fill(field, hits[0], "profile", True, note)
+            return _manual(field, f"no matching option; wanted: 'None'; options: {_options_hint(field.options)}")
+        hit = pick_option(value, field.options, min_ratio=0.85)
+        if hit:
+            return _fill(field, hit, "profile", True, note)
+        return _manual(field, f"no matching option; wanted: {value[:60]!r}; options: {_options_hint(field.options)}")
+    return _finalize(field, value, "profile", review=True, note=note)
+
+
 def _decline_option(field: FormField) -> str:
     """The page's own explicit 'decline to answer' option, or ''. Never invented."""
     if field.kind not in ("select", "combobox", "radio"):
@@ -1118,6 +1216,12 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
     if field.kind not in TEXT_KINDS and field.kind not in CHOICE_KINDS:
         return _manual(field, f"unsupported field type {field.kind!r}")
 
+    if _EMPLOY_RE.search(field.label) and (field.kind in CHOICE_KINDS or
+                                           (field.kind in TEXT_KINDS and field.label.strip().endswith("?"))):
+        hist = _employment_history(ctx, field)
+        if hist is not None:
+            return hist
+
     if (_PREV_WORKED_RE.search(field.label) and not re.search(r"\bapplied\b", field.label, re.I)
             and field.kind in CHOICE_KINDS | TEXT_KINDS):
         orgs = {normalize_org(e.org) for e in ctx.profile.experiences}
@@ -1158,6 +1262,14 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
     if rule:
         if rule.key == "commute":
             return _based_answer(ctx, field) or _commute_answer(ctx, field)
+        if rule.key == "security_clearance":
+            return _clearance(ctx, field)
+        if rule.key == "essential_functions":
+            value = rule.resolve(ctx.profile)
+            if not value:
+                return _manual(field, f"{rule.missing} [field: {field.label[:80]!r}]")
+            ctx.tag = "fixed_answer"
+            return _finalize(field, value, "profile", review=True, note="accommodation/ability statement: confirm it")
         if rule.key == "gpa_grad":
             return _grad_gpa(ctx, field)
         if rule.key == "test_score":

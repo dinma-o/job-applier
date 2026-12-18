@@ -67,3 +67,13 @@ class OwnerInput(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScoreLabels(unittest.TestCase):
+    def test_every_standardised_test_score_label_is_an_owner_item(self):
+        from job_applier.apply.probe import _OWNER_LABEL
+        for label in ("SAT Score", "ACT Score", "GRE Score", "GMAT Score", "LSAT", "TOEFL score", "Test scores"):
+            self.assertTrue(_OWNER_LABEL.search(label), label)
+        for label in ("Active Security Clearance(s)", "Can you perform all of the essential functions of this job"):
+            self.assertTrue(_OWNER_LABEL.search(label), label)
+        self.assertFalse(_OWNER_LABEL.search("Favourite programming language"))
