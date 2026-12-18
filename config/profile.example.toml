@@ -31,6 +31,12 @@ sponsorship_required = "No"
 available_from = "January 2027"
 salary_expectation = "Open to discussing; flexible within the posted range"
 willing_to_relocate = "Yes"
+# Optional availability answers. When unset, such questions stay blank for you to answer:
+# willing_onsite = "Yes"            # commute / on-site / hybrid questions (default Yes for jobs in Canada, flagged)
+# weekend_shifts_ok = "No"          # weekend, night or shift work questions
+# on_call_ok = "No"                 # on-call, overtime, standard-work-week questions
+# travel_percent_ok = "Yes"         # "willing to travel up to N%" questions
+# salary_ok = "Yes"                 # "does the posted salary meet your expectations"
 willing_onsite = "Yes"             # commute / on-site / hybrid questions; leave out to have them flagged
 gpa = "0.00"                       # cumulative undergraduate GPA on a 4.0 scale (copy from your transcript)
 salary_ok = "Yes"                  # "does the salary range meet your expectations?"; leave out to accept posted ranges (flagged)

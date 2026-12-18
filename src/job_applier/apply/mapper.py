@@ -352,7 +352,9 @@ def _haystack(field: FormField) -> str:
 
 
 _YES_NO_LEAD = re.compile(r"^\s*(do|does|did|are|is|have|has|will|can|would|were|was)\b", re.I)
-_NAME_VALUE_RULES = {"country", "school"}  # rules whose answer is a name, never a Yes/No
+_YESNO_RULES = {"pronouns", "gender", "race", "veteran", "disability", "sponsorship", "work_authorization",
+                "relocate", "legal_agreements", "referred", "previously_applied", "relative_at_company", "over_18",
+                "criminal", "background_check", "commute", "salary_ok"}  # rules that can answer a yes/no question
 
 
 def _is_yes_no_question(field: FormField) -> bool:
@@ -369,8 +371,10 @@ def _match_rule(field: FormField) -> _Rule | None:
     label = normalize(field.label)  # anchored patterns such as ^name$ only make sense here
     yes_no = _is_yes_no_question(field)
     for rule in _RULES:
-        if rule.key in _NAME_VALUE_RULES and yes_no:
-            continue  # "Do you reside in Canada?" must not receive a country or school name
+        if yes_no and rule.key not in _YESNO_RULES:
+            # "Do you have 2 years of mobile experience?" must not receive a phone number, nor "Are you based in
+            # NYC?" a city: a yes/no question only takes a rule whose answer can be Yes/No
+            continue
         if rule.pattern.search(hay) or rule.pattern.search(label):
             return rule
     return None
@@ -777,12 +781,21 @@ def _is_choice_question(field: FormField) -> bool:
                 or re.search(r"\bhow many\b", label, re.I))
 
 
-def _profile_years(profile: Profile) -> int:
-    """Whole years of work experience the profile can evidence (months summed, rounded up; open end = today)."""
+_INTERN_TITLE_RE = _re(r"\b(intern\w*|co-?op|student|trainee|apprentice\w*)\b")
+_EXCL_INTERN_RE = _re(r"\b(not including|excluding|exclusive of|other than|without|not counting|besides)\b[^?.]*"
+                      r"\b(intern\w*|co-?op\w*)\b")
+_MIN_YEARS_RE = _re(r"\b(\d+)\s*\+?\s*(?:or more\s+)?years?\b")
+
+
+def _profile_years(profile: Profile, *, exclude_interns: bool = False) -> int:
+    """Whole years of work experience the profile can evidence (months summed, rounded DOWN; open end = today).
+    ``exclude_interns`` drops internship/co-op entries (judged by title)."""
     now = datetime.now(timezone.utc)
     months = 0
     for e in profile.experiences:
         if e.kind != "work" or len(e.start) < 7:
+            continue
+        if exclude_interns and _INTERN_TITLE_RE.search(e.title):
             continue
         try:
             sy, sm = int(e.start[:4]), int(e.start[5:7])
@@ -790,7 +803,7 @@ def _profile_years(profile: Profile) -> int:
         except ValueError:
             continue
         months += max(0, (ey - sy) * 12 + (em - sm) + 1)
-    return -(-months // 12)
+    return months // 12
 
 
 def _lower_bound(option: str) -> int | None:
@@ -801,6 +814,10 @@ def _lower_bound(option: str) -> int | None:
 def _lowest_option(options: list[str]) -> str:
     nums = [(n, o) for o in options if (n := _lower_bound(o)) is not None]
     return min(nums)[1] if nums else ""
+
+
+def _excl(field: FormField) -> bool:
+    return bool(_EXCL_INTERN_RE.search(field.label))
 
 
 def _llm_choice(ctx: _Ctx, field: FormField) -> FieldFill:
@@ -814,7 +831,8 @@ def _llm_choice(ctx: _Ctx, field: FormField) -> FieldFill:
             + "\n".join(_defang(o) for o in opts) + "\n</options>\n\n"
             f"<job_posting>\nCompany: {_defang(ctx.company_name)}\nRole: {_defang(ctx.job.title)}\n{_defang(desc)}\n"
             f"</job_posting>\n\nCandidate profile (trusted):\nSummary: {p.summary}\n"
-            f"Total work experience evidenced: about {_profile_years(p)} year(s).\n"
+            f"Total work experience evidenced: about {_profile_years(p, exclude_interns=_excl(field))} year(s)"
+            f"{' (internships and co-ops excluded, as the question says)' if _excl(field) else ''}.\n"
             f"Bullets (cite these IDs only):\n{bullets}\n")
     try:
         draft = ctx.llm.call_json(task="apply.choice", prompt_version=PROMPT_VERSION, system=_CHOICE_SYSTEM,
@@ -829,7 +847,12 @@ def _llm_choice(ctx: _Ctx, field: FormField) -> FieldFill:
         return _manual(field, f"LLM choice was not one of the options; answer it yourself; options: {_options_hint(opts)}")
     notes = [f"LLM choice (confidence {draft.confidence.value})"]
     if _YEARS_RE.search(field.label):
-        lb, cap = _lower_bound(chosen), _profile_years(p)
+        cap = _profile_years(p, exclude_interns=_excl(field))
+        need = _MIN_YEARS_RE.search(field.label)
+        if need and _canonical(chosen) == "yes" and int(need.group(1)) > cap:
+            notes.append(f"changed Yes to No: profile evidences about {cap} year(s), question needs {need.group(1)}")
+            chosen = next((o for o in opts if _canonical(o) == "no"), chosen)
+        lb = _lower_bound(chosen) if _canonical(chosen) not in ("yes", "no") else None
         if lb is not None and lb > cap:
             low = _lowest_option(opts)
             if not low:
@@ -844,6 +867,73 @@ def _llm_choice(ctx: _Ctx, field: FormField) -> FieldFill:
             return _fill(field, "true" if canon == "yes" else "false", "llm", True, note)
         return _manual(field, f"choice question; needs_model: checkbox group, model suggested {chosen!r}")
     return _fill(field, chosen, "llm", True, note)
+
+
+_AVAIL_KEYS = [
+    ("weekend_shifts_ok", _re(r"\b(weekends?|shifts?|nights?|overnight|graveyard|holidays?)\b")),
+    ("on_call_ok", _re(r"\b(on-?\s?call|overtime|after[- ]hours|standard work ?week|work(ing)? hours|"
+                      r"hours per week|flexible hours)\b")),
+    ("travel_percent_ok", _re(r"\b(travel\w*)\b")),
+]
+_AVAIL_RE = _re(r"\b(weekends?|shifts?|nights?|overnight|on-?\s?call|overtime|after[- ]hours|standard work ?week|"
+                r"work(ing)? hours|hours per week|flexible hours|travel\w*|start immediately|immediate start|"
+                r"available to start|able to start|start (date|within)|days (a|per|each) week|days in (the )?office)\b")
+_BASED_RE = _re(r"\b(based|located)\b.*?\b(in|out of|near|within|around)\b")
+_REGION_RE = _re(r"\b(north america\w*|americas?|emea|apac|europe\w*|asia|east coast|west coast|time ?zone|"
+                 r"remote|anywhere)\b")
+_NOT_PLACES = {"I", "We", "Are", "Do", "Is", "Have", "Will", "Can", "Would", "Yes", "No", "AI", "The", "Please"}
+
+
+def _places_named(label: str) -> list[str]:
+    """Capitalised place-like phrases after 'based in / out of / located in'; empty if none can be told."""
+    m = _BASED_RE.search(label)
+    if not m:
+        return []
+    tail = label[m.end():]
+    found = re.findall(r"\b[A-Z][A-Za-z.]+(?: (?:of |de )?[A-Z][A-Za-z.]+)*", tail)
+    return [f for f in found if f not in _NOT_PLACES]
+
+
+def _profile_place_tokens(profile: Profile) -> set[str]:
+    toks = {x.casefold() for x in [*_location_parts(profile), _province(profile)] if len(x) >= 3}
+    if "canada" in toks:
+        toks.add("canadian")
+    return toks
+
+
+def _based_answer(ctx: _Ctx, field: FormField) -> FieldFill | None:
+    """'Are you based in <cities> and able to work in the office?' decided from the profile location, never the model.
+    None when the question does not name places we can compare."""
+    label = field.label
+    if _REGION_RE.search(label) or not _YES_NO_LEAD.match(label):
+        return None
+    places = _places_named(label)
+    if not places or not _profile_place_tokens(ctx.profile):
+        return None
+    low = label.casefold()
+    near = any(t in low for t in _profile_place_tokens(ctx.profile))
+    ctx.tag = "profile"
+    loc = ctx.profile.location.strip()
+    if near:
+        if (ctx.profile.fixed_answers.get("willing_onsite") or "").strip().casefold().startswith("no"):
+            return _finalize(field, "No", "profile", review=True, note="willing_onsite is No in fixed_answers")
+        return _finalize(field, "Yes", "profile", review=True,
+                         note=f"your profile location ({loc}) is among the places named; confirm it")
+    return _finalize(field, "No", "profile", review=True,
+                     note=f"your profile location ({loc}) is not among the places named: {', '.join(places[:3])}")
+
+
+def _availability(ctx: _Ctx, field: FormField) -> FieldFill:
+    """Availability / commitment: your own call, unless a matching fixed answer is set. Never the model."""
+    for key, rx in _AVAIL_KEYS:
+        if rx.search(field.label):
+            value = (ctx.profile.fixed_answers.get(key) or "").strip()
+            if value:
+                ctx.tag = "fixed_answer"
+                return _finalize(field, value, "profile", review=True, note=f"availability answer from {key}: confirm it")
+            return _manual(field, f"availability: your own call (optionally set {key} in fixed_answers) "
+                                  f"[field: {field.label[:80]!r}]")
+    return _manual(field, f"availability: your own call [field: {field.label[:80]!r}]")
 
 
 def _decline_option(field: FormField) -> str:
@@ -1020,7 +1110,7 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
 
     if rule:
         if rule.key == "commute":
-            return _commute_answer(ctx, field)
+            return _based_answer(ctx, field) or _commute_answer(ctx, field)
         value = rule.resolve(ctx.profile)
         if rule.key == "gpa" and _GRAD_LEVEL_RE.search(field.label):
             return _manual(field, "graduate/doctorate GPA: the profile has no such degree; leave blank or "
@@ -1061,6 +1151,13 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
 
     if _HOW_HEARD_RE.search(field.label) and field.kind in CHOICE_KINDS | TEXT_KINDS:
         return _heard_answer(ctx, field)
+
+    if field.kind != "textarea" and field.kind in CHOICE_KINDS | TEXT_KINDS:
+        based = _based_answer(ctx, field)
+        if based is not None:
+            return based
+        if _AVAIL_RE.search(field.label):
+            return _availability(ctx, field)
 
     if _is_free_text_question(field):
         if ctx.llm is None:
