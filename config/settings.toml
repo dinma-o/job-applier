@@ -150,3 +150,9 @@ critique_min_score = 8         # stop improving once the critic scores >= this (
 browser_profile = "data/browser-profile"   # dedicated profile; never your real Chrome
 max_per_run = 10               # applications opened per run
 max_attempts = 3               # unattended runs stop retrying a failed job after this many tries
+
+[handoff]
+# true = an unattended run keeps the browser open at a human step (sign-in, CAPTCHA, consent, your answers),
+# alerts your iPhone and waits instead of closing the page. Jobs run one at a time. Nothing is ever submitted.
+enabled = false
+wait_minutes = 30              # after this the job is parked as needs_human and the browser closes

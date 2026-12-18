@@ -917,6 +917,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         cover_text = Path(cover_path).read_text(encoding="utf-8") if cover_path else ""
     except OSError:
         cover_text = ""
+    hand = _handoff_for(ctx, jid, name) if unattended else None
     try:
         result = run_application(
             url, s.path(s.auto.browser_profile), make_plan, resume_pdf=prepared.pdf,
@@ -925,7 +926,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             assist=assist_cb, unattended=unattended, cover_note=cover_text,
             profile_city=_profile_city(ctx.profile()),
             profile_location=(ctx.profile().location or ""),
-            login=_login_config(ctx),
+            login=_login_config(ctx), handoff=hand,
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")
@@ -981,6 +982,42 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
                          reason=QueueReason.LOGIN if result.status == "needs_login" else QueueReason.NO_FORM, detail=detail)
     else:
         _q(QueueStatus.HELD, detail=detail)
+
+
+def _handoff_for(ctx: Context, job_id: str, company: str):
+    """The hand-off for one job when ``[handoff] enabled``; None otherwise (behaviour as before)."""
+    s = ctx.settings
+    if not s.handoff.enabled:
+        return None
+    from . import notify
+    from .apply.handoff import Handoff
+
+    def alert(who: str, reason: str) -> None:
+        notify.handoff_needed(s, who, reason)
+
+    print(f"  hand-off on: a human step keeps the browser open for up to {s.handoff.wait_minutes} min")
+    return Handoff(data_dir=s.data_dir, wait_minutes=s.handoff.wait_minutes, notify=alert, company=company, job_id=job_id)
+
+
+def cmd_handoff(ctx: Context) -> int:
+    """Show the jobs waiting at a human step, or signal one to resume or skip."""
+    from .apply import handoff as h
+    a = ctx.args
+    for ref in a.resume or []:
+        jid = ctx.require_job(ref).job.job_id
+        h.signal_resume(jid, ctx.settings.data_dir)
+        print(f"  resume signalled for {job_ref(jid)}")
+    for ref in a.skip or []:
+        jid = ctx.require_job(ref).job.job_id
+        h.signal_skip(jid, ctx.settings.data_dir)
+        print(f"  skip signalled for {job_ref(jid)}")
+    if a.list or not (a.resume or a.skip):
+        items = h.list_waiting(ctx.settings.data_dir)
+        if not items:
+            print("Nothing waiting at a human step.")
+        for it in items:
+            print(f"  {job_ref(it['id'])}  {it['company'] or '-':24} {it['reason']:12} {it['minutes_left']:.0f} min left")
+    return 0
 
 
 def _apply_all(ctx: Context, states, *, unattended: bool, reuse: bool = False) -> int:
@@ -1285,6 +1322,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--unattended", action="store_true",
                     help="fill as far as possible without you; park jobs that need you (see `review`); never submits")
     add_provider(sp)
+
+    sp = add("handoff", cmd_handoff, "jobs waiting with the browser open at a human step (needs [handoff] enabled)")
+    sp.add_argument("--list", action="store_true", help="show the waiting jobs (the default)")
+    sp.add_argument("--resume", action="append", metavar="REF", help="tell a waiting job you finished the step")
+    sp.add_argument("--skip", action="append", metavar="REF", help="tell a waiting job to give up and park")
 
     sp = add("review", cmd_review, "your sitting: do the steps parked for you, then decide on the filled applications")
     sp.add_argument("--list", action="store_true", help="show the apply queue and exit")

@@ -263,3 +263,34 @@ def alert_pending(db, settings, *, runner: Callable[..., Any] = subprocess.run,
     except Exception as e:  # noqa: BLE001
         log.warning("iphone alert failed: %s", type(e).__name__)
         return None
+
+
+# ---------------------------------------------------------------- hand-off alert (one per waiting job)
+
+_HANDOFF_ACTIONS = {
+    "login": "sign in or create the account",
+    "captcha": "complete the check",
+    "consent": "tick the consent boxes",
+    "needs_input": "answer the open questions",
+}
+
+
+def handoff_needed(settings, company: str, reason: str, *, runner: Callable[..., Any] = subprocess.run,
+                   now: datetime | None = None) -> Result | None:
+    """One reminder for one job waiting at a human step. Company and action only; never a URL, email or answer.
+    Respects ``[notify] iphone`` and quiet hours. Never raises; None = nothing sent."""
+    try:
+        cfg = settings.notify
+        if cfg.iphone != "reminders":
+            return None
+        now = now or datetime.now(timezone.utc)
+        local = now.astimezone() if now.tzinfo else now
+        if in_quiet_hours(cfg.quiet_hours, local):
+            log.info("iphone hand-off alert skipped: quiet hours")
+            return None
+        who = clean(company, 60) if cfg.include_company and company else "a job"
+        action = _HANDOFF_ACTIONS.get(reason, "needs you")
+        return reminders("Job applier: needs you now", f"{who}: {action}", list_name=cfg.reminders_list, runner=runner)
+    except Exception as e:  # noqa: BLE001
+        log.warning("iphone hand-off alert failed: %s", type(e).__name__)
+        return None

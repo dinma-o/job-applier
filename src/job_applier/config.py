@@ -128,6 +128,13 @@ class NotifySettings:
 
 
 @dataclass
+class HandoffSettings:
+    """Keep the browser open at a human step (sign-in, CAPTCHA, consent, owner-only answers) instead of parking the job."""
+    enabled: bool = False
+    wait_minutes: int = 30  # how long one job may wait for you before it is parked as needs_human
+
+
+@dataclass
 class ResumeSettings:
     # Off by default in code so tests and library use are unaffected; the shipped
     # config/settings.toml turns it on.
@@ -175,6 +182,7 @@ class Settings:
     search: SearchSettings = field(default_factory=SearchSettings)
     email: EmailSettings = field(default_factory=EmailSettings)
     notify: NotifySettings = field(default_factory=NotifySettings)
+    handoff: HandoffSettings = field(default_factory=HandoffSettings)
     resume: ResumeSettings = field(default_factory=ResumeSettings)
     guidance: GuidanceSettings = field(default_factory=GuidanceSettings)
     auto: AutoSettings = field(default_factory=AutoSettings)
@@ -223,6 +231,7 @@ def load_settings(root: Path | None = None) -> Settings:
         search=from_dict(SearchSettings, raw.get("search", {}), path="search"),
         email=from_dict(EmailSettings, raw.get("email", {}), path="email"),
         notify=from_dict(NotifySettings, raw.get("notify", {}), path="notify"),
+        handoff=from_dict(HandoffSettings, raw.get("handoff", {}), path="handoff"),
         resume=from_dict(ResumeSettings, raw.get("resume", {}), path="resume"),
         guidance=from_dict(GuidanceSettings, raw.get("guidance", {}), path="guidance"),
         auto=from_dict(AutoSettings, raw.get("auto", {}), path="auto"),

@@ -22,6 +22,7 @@ from . import combobox
 from .extract_js import extract_script
 from .fields import FillPlan, FormField, FormSnapshot, parse_snapshot
 from .fill_js import fill_script
+from .handoff import HANDOFF_REASONS, Handoff
 
 _REAL_CHROME_MARKERS = ("Google/Chrome", "google-chrome", "chromium")
 MIN_FORM_FIELDS = 3
@@ -835,6 +836,24 @@ def _block_reason(page, status: int = 200) -> str:
     return ""
 
 
+def _handoff_cleared(page, why: str, acc: Summary) -> bool:
+    """Has the human step been done? Reuses the loop's own detectors; a page mid-navigation counts as not yet."""
+    try:
+        if why == "captcha":
+            text = page.title() + " " + _safe_text(page)[:1500]
+            return not (_BOT_WALL.search(text) or html_bot_wall(page) or any(_has_captcha(f) for f in page.frames))
+        if why in ("login", "consent"):
+            text = page.title() + " " + _safe_text(page)[:1500]
+            return not (_login_wall(page) or _OTP_PROMPT.search(text) or _BOT_WALL.search(text) or html_bot_wall(page))
+        if why == "needs_input":
+            found = _locate_form(page)
+            return found is not None and not _required_empty(found[0], found[1], set(acc.uploaded)) \
+                and not any(_has_captcha(f) for f in page.frames)
+    except PlaywrightError:
+        pass
+    return False
+
+
 def _wall_kind(page) -> str:
     """sign-in, create-account or bot wall, for the needs_login note."""
     try:
@@ -1464,6 +1483,7 @@ def run_application(
     profile_city: str = "",
     login: LoginConfig | None = None,
     profile_location: str = "",
+    handoff: Handoff | None = None,
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -1475,6 +1495,10 @@ def run_application(
     ``unattended=True`` never waits for a person: where an attended run would call ``assist`` it stops with
     status ``needs_human`` (and a ``reason``), and on reaching the review page it stops with
     ``ready_to_review`` without asking or submitting. Nothing is ever submitted in this mode.
+
+    ``handoff`` (unattended runs only): at a sign-in, CAPTCHA, consent or owner-answer step the page stays open
+    and the run waits for the step to clear, a resume signal or the time limit (see ``apply.handoff``); on resume
+    the normal loop carries on, on expiry or skip the job is parked as needs_human exactly as without it.
     """
     if any(m in str(profile_dir.resolve()) for m in _REAL_CHROME_MARKERS):
         raise ValueError("refusing to use a real browser profile; use data/browser-profile")
@@ -1487,7 +1511,7 @@ def run_application(
     with _sync_playwright()() as pw:
         ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
         try:
-            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login, profile_location)
+            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login, profile_location, handoff)
         except NeedsHuman as nh:
             acc.notes.append(str(nh))
             return BrowserResult("needs_human", acc, None, nh.reason)
@@ -1496,10 +1520,26 @@ def run_application(
 
 
 def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "",
-           profile_city: str = "", login: LoginConfig | None = None, profile_location: str = "") -> BrowserResult:
+           profile_city: str = "", login: LoginConfig | None = None, profile_location: str = "",
+           handoff: Handoff | None = None) -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
+    hand = handoff if unattended else None
+
+    def _wait(message: str, reason: str | None = None) -> None:
+        """Unattended: at a human step keep the page open and wait (hand-off); otherwise, or on expiry/skip, park it."""
+        reason = reason or classify_assist(message)
+        why = "consent" if "consent box" in message.lower() else reason
+        if hand is None or why not in HANDOFF_REASONS:
+            raise NeedsHuman(reason, message)
+        got = hand.wait(why, lambda: _handoff_cleared(page, why, acc), page_kind=_wall_kind(page))
+        if got in ("expired", "skipped"):
+            acc.notes.append(f"hand-off {got}: {message[:160]}")
+            raise NeedsHuman(reason, message)
+
+    if hand is not None:
+        ask = _wait  # noqa: F811
     nav_error = None
     status = 200
     login_tried: set[str] = set()  # hosts whose stored session was already loaded
@@ -1565,13 +1605,16 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                         continue
             if outcome is not None:
                 note = outcome.note
-                if unattended:
+                if unattended and hand is None:
                     raise NeedsHuman(outcome.reason, note)
                 acc.notes.append(note)
                 if blocked or assists >= MAX_ASSISTS:
                     return BrowserResult("needs_login", acc)
                 assists += 1
-                ask(note)
+                if hand is not None:
+                    _wait(note, outcome.reason)
+                else:
+                    ask(note)
                 _settle(page)
                 continue
             if blocked or assists >= MAX_ASSISTS:  # (c) the plain hand-off
