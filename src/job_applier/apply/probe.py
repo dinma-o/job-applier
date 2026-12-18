@@ -54,9 +54,15 @@ _PROFILE_MISSING = re.compile(r"in fixed_answers|not stored in the profile|profi
 _NOISE_LABEL = re.compile(r"svgs? not supported|^\W*(type|enter) your (response|answer)\W*$|^\W*(select|choose)\W*(one|\.+)?\W*$|"
                           r"^\(unlabelled\)$|^[\W\d_]*$", re.I)
 
-# a required checkbox that only acknowledges / consents: ticked by the owner at review (decision D44)
+# Owner input: facts or decisions only the owner can supply at review (decision D44 for acknowledgements).
+# A required checkbox that only acknowledges / consents:
 _ACK_LABEL = re.compile(r"\b(acknowledg\w*|consent\w*|agree\w*|terms|privacy|certify|i have read|i understand|"
-                        r"i confirm|accept)\b", re.I)
+                        r"i confirm|accept)\b|^\W*this (role|position|job) is (a |an )?(hybrid|on-?site|remote|in-office)", re.I)
+# a question the owner answers: facts missing from the profile and personal decisions
+_OWNER_LABEL = re.compile(r"\b(gpa|sat|act)\b( score)?|\baddress\b|travel|relocat|hybrid|on-?site|in-office|"
+                          r"personal relationships?|family members?|relatives?|conflicts? of interest|"
+                          r"your own call|availab\w*|notice period|start date|visa", re.I)
+OWNER_REASON = "owner_input"
 
 # job-level reason priority when several required fields are unfilled (a model would fix needs_model, so last)
 _REASON_PRIORITY = ("profile_missing", "option_mismatch", "consent_checkbox", "demographic", "file_other",
@@ -196,6 +202,17 @@ def _manual_reason(note: str, kind: str, has_options: bool) -> str:
     return "other_manual"
 
 
+def _is_owner_item(kind: str, raw: str, reason: str) -> bool:
+    """An unfilled required field only the owner can answer. option_mismatch stays a failure."""
+    if reason in ("profile_missing", "consent_checkbox"):
+        return True
+    if reason in ("no_answer", "other_manual") and not _NOISE_LABEL.search(raw or ""):
+        if kind == "checkbox" and _ACK_LABEL.search(raw or ""):
+            return True
+        return bool(_OWNER_LABEL.search(raw or ""))
+    return False
+
+
 def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[str], list[str], list[str], list[str]]:
     """(bucket, reason, first-3 unfilled labels, notes, profile_missing labels, noise labels) for one form. Pure.
 
@@ -209,6 +226,7 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
     pm_labels: list[str] = []
     noise: list[str] = []
     ack: list[str] = []
+    blank_choice: list[str] = []
     for f in snapshot.fields:
         if not f.required or f.selector in filled:
             continue
@@ -220,11 +238,16 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
             unverified += 1  # the real run opens the menu; the probe may not, so this is unknown, not a miss
             continue
         raw = f.label or f.name
-        if f.kind == "checkbox" and _ACK_LABEL.search(raw or "") and reason != "resume_upload":
-            ack.append(_label(raw))  # an acknowledgement the owner ticks at review (D44), not a missing fact
+        if _is_owner_item(f.kind, raw, reason):
+            if reason == "profile_missing":
+                pm_labels.append(_label(raw))
+            ack.append(_label(raw) if not _NOISE_LABEL.search(raw or "") else "(unlabelled question)")
             continue
         if reason == "needs_model" and not _NOISE_LABEL.search(raw or ""):
             model += 1
+            continue
+        if f.kind in ("radio", "checkbox") and f.options and _NOISE_LABEL.search(raw or ""):
+            blank_choice.append((raw or "")[:80])  # an unlabelled Yes/No: judged after the loop
             continue
         if _NOISE_LABEL.search(raw or "") and reason != "profile_missing":
             noise.append((raw or "")[:80])
@@ -233,10 +256,16 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
         if reason == "profile_missing":
             pm_labels.append(_label(raw))
         unfilled.append((_label(raw), reason))
+    for raw in blank_choice:
+        if ack:  # the owner is answering a question on this form anyway; an unlabelled Yes/No sits beside it
+            ack.append("(unlabelled question)")
+        else:
+            noise.append(raw)
+            unfilled.append(("(noise label)", "label_noise"))
     notes = []
     if ack:
-        notes.append(f"ack_tick_at_review x{len(ack)}")
-        notes += [f"ack: {lb}" for lb in ack]
+        notes.append(f"owner_input x{len(ack)}")
+        notes += [f"owner: {lb}" for lb in ack]
     if unverified:
         notes.append(f"dropdown_unverified x{unverified}")
     if model:
@@ -248,8 +277,8 @@ def judge_form(snapshot: FormSnapshot, plan: FillPlan) -> tuple[str, str, list[s
         return "partial", primary, [lb for lb, _ in unfilled][:3], notes, pm_labels, noise
     if model:
         return "ready", "needs_model", [], notes, pm_labels, noise
-    if ack and not unverified:
-        return "ready", "ack_tick_at_review", [], notes, pm_labels, noise
+    if ack:
+        return "ready", OWNER_REASON, [], notes, pm_labels, noise
     return "ready", "ready_dropdown_unverified" if unverified else "ready", [], notes, pm_labels, noise
 
 
@@ -266,13 +295,20 @@ def probe_page(page, url: str, make_plan: Callable[[FormSnapshot], FillPlan], *,
 
     page.on("dialog", lambda d: d.dismiss())
     try:
-        try:
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=int(min(30.0, check()) * 1000))
-        except _Timeout:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            name = type(exc).__name__
-            return "broken", "timeout" if "Timeout" in name else "site_error", [], []
+        resp = None
+        for attempt in (1, 2):  # one retry for a transient early failure; the per-job cap still bounds it all
+            started = clock()
+            try:
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=int(min(30.0, check()) * 1000))
+                break
+            except _Timeout:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                name = type(exc).__name__
+                if attempt == 1 and clock() - started < 10.0 and end - clock() > 25.0:
+                    page.wait_for_timeout(2000)
+                    continue
+                return "broken", "timeout" if "Timeout" in name else "site_error", [], []
         status = resp.status if resp is not None else 0
         _b._settle(page, int(min(6.0, check()) * 1000))
         _dismiss_cookie_banner(page)
@@ -384,6 +420,14 @@ def _pct(n: int, total: int) -> str:
     return f"{100 * n / total:.0f}%" if total else "-"
 
 
+def _is_owner(r: ProbeResult) -> bool:
+    return r.bucket == "ready" and r.reason in (OWNER_REASON, "ack_tick_at_review")  # old name from earlier runs
+
+
+def _owner_labels(r: ProbeResult) -> list[str]:
+    return [n[7:] for n in r.notes if n.startswith("owner: ")] + [n[5:] for n in r.notes if n.startswith("ack: ")]
+
+
 def summarize(results: list[ProbeResult], pages_visited: int | None = None) -> str:
     total = len(results)
     pages = total if pages_visited is None else pages_visited
@@ -392,18 +436,26 @@ def summarize(results: list[ProbeResult], pages_visited: int | None = None) -> s
     for r in results:
         by_ats[r.ats][r.bucket] += 1
     keys = [k for k in ATS_ORDER if k in by_ats] + sorted(k for k in by_ats if k not in ATS_ORDER)
-    head = ["ATS", "jobs", *BUCKETS, "ready+human"]
+    head = ["ATS", "jobs", *BUCKETS, "of which owner_input", "reached review", "zero-touch"]
     rows = []
     for k in keys + ["ALL"]:
-        c = sum(by_ats.values(), Counter()) if k == "ALL" else by_ats[k]
-        n = sum(c.values())
-        rows.append([k, str(n), *[f"{c[b]} ({_pct(c[b], n)})" for b in BUCKETS],
-                     f"{c['ready'] + c['human_expected']} ({_pct(c['ready'] + c['human_expected'], n)})"])
+        sub = results if k == "ALL" else [r for r in results if r.ats == k]
+        c = Counter(r.bucket for r in sub)
+        n = len(sub)
+        own = sum(_is_owner(r) for r in sub)
+        reached = sum(r.bucket in ("ready", "human_expected") for r in sub)
+        zero = sum(r.bucket == "ready" and not _is_owner(r) for r in sub)
+        rows.append([k, str(n), *[f"{c[b]} ({_pct(c[b], n)})" for b in BUCKETS], str(own),
+                     f"{reached} ({_pct(reached, n)})", f"{zero} ({_pct(zero, n)})"])
     widths = [max(len(x[i]) for x in [head, *rows]) for i in range(len(head))]
     for row in [head, *rows]:
         lines.append("  ".join(cell.ljust(w) for cell, w in zip(row, widths)))
     good = sum(r.bucket in ("ready", "human_expected") for r in results)
-    lines += ["", f"Overall ready + human_expected: {good}/{total} = {_pct(good, total)}  (target >= 90%)"]
+    zero_all = sum(r.bucket == "ready" and not _is_owner(r) for r in results)
+    lines += ["", f"Reached review (ready + human_expected + owner_input): {good}/{total} = {_pct(good, total)}  (target >= 90%)",
+              f"Zero-touch (ready without owner_input; needs_model counts as ready): {zero_all}/{total} = {_pct(zero_all, total)}",
+              "  (owner_input = the form is filled except facts or decisions only the owner can give; failures are "
+              "broken / partial)"]
     unv = sum(r.reason == "ready_dropdown_unverified" for r in results)
     if unv:
         lines.append(f"  caveat: {unv} 'ready' job(s) have custom dropdowns the probe does not open; "
@@ -412,12 +464,10 @@ def summarize(results: list[ProbeResult], pages_visited: int | None = None) -> s
     lines.append(f"  ready_if_model_answers: {sum(r.bucket == 'ready' for r in results)}   "
                  f"ready_without_model: {sum(r.bucket == 'ready' for r in results) - ready_model}   "
                  f"(model never called; {ready_model} job(s) need it for free-text questions)")
-    ack = Counter(n[5:] for r in results for n in r.notes if n.startswith("ack: "))
-    n_ack = sum(r.reason == "ack_tick_at_review" for r in results)
-    if ack or n_ack:
-        lines.append(f"  ack_tick_at_review: {n_ack} job(s) ready only because the owner ticks "
-                     f"{sum(ack.values())} acknowledgement checkbox(es) at review; labels:")
-        lines += [f"    {n:3}  {lb}" for lb, n in ack.most_common(10)]
+    owner = Counter(lb for r in results for lb in _owner_labels(r))
+    if owner:
+        lines += ["", "Owner input needed at review (label: jobs), the owner's to-do list:"]
+        lines += [f"  {n:3}  {lb}" for lb, n in sorted(owner.items(), key=lambda kv: (-kv[1], kv[0]))]
     pm = Counter(lb for r in results for lb in r.profile_missing_labels)
     if pm:
         lines += ["", "Profile facts missing (label: jobs it blocks fill-once candidates):"]
@@ -438,7 +488,13 @@ def summarize(results: list[ProbeResult], pages_visited: int | None = None) -> s
     return "\n".join(lines)
 
 
-_RANK = {"broken": 0, "partial": 1, "human_expected": 2, "ready": 3}
+_RANK = {"broken": 0, "partial": 1, "human_expected": 2, "owner_input": 2.5, "ready": 3}
+
+
+def _rank(bucket: str, reason: str) -> float:
+    if bucket == "ready" and reason in (OWNER_REASON, "ack_tick_at_review"):
+        return _RANK["owner_input"]
+    return _RANK.get(bucket, 0)
 
 
 def compare(old: dict, new: list[ProbeResult]) -> str:
@@ -450,7 +506,7 @@ def compare(old: dict, new: list[ProbeResult]) -> str:
         o = prev.get(r.ref)
         if o is None:
             continue
-        d = _RANK[r.bucket] - _RANK.get(o["bucket"], 0)
+        d = _rank(r.bucket, r.reason) - _rank(o.get("bucket", ""), o.get("reason", ""))
         kind = "improved" if d > 0 else "regressed" if d < 0 else "unchanged"
         per_ats[r.ats][kind] += 1
         if kind != "unchanged":
@@ -467,6 +523,8 @@ def results_json(results: list[ProbeResult], pages_visited: int, seed: int) -> d
     return {"pages_visited": pages_visited, "seed": seed, "jobs": len(results),
             "ready_or_human_pct": round(100 * sum(r.bucket in ("ready", "human_expected") for r in results)
                                         / max(1, len(results)), 1),
+            "zero_touch_pct": round(100 * sum(r.bucket == "ready" and not _is_owner(r) for r in results)
+                                    / max(1, len(results)), 1),
             "results": [asdict(r) for r in results]}
 
 

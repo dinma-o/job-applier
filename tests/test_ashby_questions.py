@@ -143,5 +143,66 @@ class AvailabilityTests(unittest.TestCase):
         self.assertEqual((filled, fill.value), (True, "Yes"))
 
 
+class StarlinkTests(unittest.TestCase):
+    def test_graduate_and_doctorate_gpa_text_is_na_flagged(self):
+        for label in ("GPA (Graduate)", "GPA (Doctorate)", "Master's GPA", "Doctorate GPA"):
+            fill, filled = _run(label, kind="text", options=())
+            self.assertEqual((filled, fill.value, fill.needs_review), (True, "N/A", True), label)
+
+    def test_graduate_gpa_choice_uses_na_option_or_stays_manual(self):
+        fill, filled = _run("GPA (Graduate)", kind="select", options=("3.5-4.0", "Not applicable", "Below 3.5"))
+        self.assertEqual((filled, fill.value), (True, "Not applicable"))
+        fill, filled = _run("GPA (Graduate)", kind="select", options=("3.5-4.0", "3.0-3.5"))
+        self.assertFalse(filled)
+        self.assertIn("no matching option", fill.note)
+
+    def test_graduate_gpa_not_na_when_profile_has_a_graduate_degree(self):
+        prof = _profile()
+        prof.experiences.append(Experience(id="m", kind="education", title="MSc Computing", org="Example University",
+                                           start="2027-09", end="2029-04"))
+        _, filled = _run("GPA (Graduate)", kind="text", options=(), profile=prof)
+        self.assertFalse(filled)
+
+    def test_undergraduate_gpa_stays_blank_unless_fixed(self):
+        for label in ("GPA (Undergraduate)", "GPA"):
+            fill, filled = _run(label, kind="text", options=())
+            self.assertFalse(filled)
+            self.assertIn("gpa", fill.note.lower())
+        fill, filled = _run("GPA (Undergraduate)", kind="text", options=(), profile=_profile(fixed={"gpa": "3.7/4.0"}))
+        self.assertEqual((filled, fill.value), (True, "3.7/4.0"))
+
+    def test_test_scores_never_get_na(self):
+        for label in ("SAT Score", "ACT Score", "GRE score", "GMAT Score", "SAT"):
+            fill, filled = _run(label, kind="text", options=())
+            self.assertFalse(filled, label)
+            self.assertIn("answer N/A yourself if you did not take it", fill.note)
+
+    def test_test_scores_from_fixed_answers(self):
+        fill, filled = _run("SAT Score", kind="text", options=(), profile=_profile(fixed={"sat_score": "1450"}))
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "1450", True))
+        _, filled = _run("ACT Score", kind="text", options=(), profile=_profile(fixed={"sat_score": "1450"}))
+        self.assertFalse(filled)  # the SAT key does not answer the ACT box
+
+    def test_close_personal_relationships(self):
+        label = "Do you have any close personal relationships (e.g. family members) with anyone at Starlink?"
+        llm = ChoiceLLM("No")
+        fill, filled = _run(label, llm)
+        self.assertFalse(filled)
+        self.assertIn("conflict question: your own answer", fill.note)
+        self.assertEqual(llm.calls, [])
+        fill, filled = _run(label, profile=_profile(fixed={"relative_at_company": "No"}))
+        self.assertEqual((filled, fill.value, fill.needs_review), (True, "No", True))
+
+    def test_comfortable_with_travel_is_availability(self):
+        label = "Are you comfortable with the travel requirements for this role?"
+        llm = ChoiceLLM("Yes")
+        fill, filled = _run(label, llm)
+        self.assertFalse(filled)
+        self.assertIn("availability: your own call", fill.note)
+        self.assertEqual(llm.calls, [])
+        fill, filled = _run(label, profile=_profile(fixed={"travel_percent_ok": "Yes"}))
+        self.assertEqual((filled, fill.value), (True, "Yes"))
+
+
 if __name__ == "__main__":
     unittest.main()

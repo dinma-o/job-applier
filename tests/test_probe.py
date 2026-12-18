@@ -97,21 +97,22 @@ class Judge(unittest.TestCase):
     def test_profile_missing_and_noise_labels(self):
         res = self._judge([FormField("#g", "text", "Street address", required=True),
                            FormField("#n", "text", "Address SVGs not supported by this browser.", required=True)])
-        self.assertEqual(res[:2], ("partial", "profile_missing"))
+        self.assertEqual(res[:2], ("partial", "label_noise"))
         self.assertEqual(res[4], ["Street address"])
         self.assertEqual(res[5], ["Address SVGs not supported by this browser."])
         self.assertNotIn("SVGs", " ".join(res[2]))
         res = self._judge([FormField("#n", "textarea", "Type your response", required=True)])
         self.assertEqual(res[:2], ("partial", "label_noise"))
 
-    def test_ack_checkbox_is_ready_but_address_still_missing(self):
+    def test_ack_checkbox_and_address_are_owner_input(self):
         lab = "This role is a Hybrid position. I acknowledge"
         res = self._judge([FormField("#a", "checkbox", lab, required=True)])
-        self.assertEqual(res[:2], ("ready", "ack_tick_at_review"))
-        self.assertIn(f"ack: {lab}", res[3])
+        self.assertEqual(res[:2], ("ready", "owner_input"))
+        self.assertIn(f"owner: {lab}", res[3])
         res = self._judge([FormField("#a", "checkbox", lab, required=True),
                            FormField("#g", "text", "Street address", required=True)])
-        self.assertEqual(res[:2], ("partial", "profile_missing"))
+        self.assertEqual(res[:2], ("ready", "owner_input"))
+        self.assertEqual(res[4], ["Street address"])
 
 
 class HtmlWallTests(unittest.TestCase):
@@ -152,7 +153,7 @@ class RunAndSummary(unittest.TestCase):
         self.assertTrue(all(2.0 <= s <= 3.0 for s in slept))
         text = probe.summarize(res, pages_visited=3)
         self.assertIn("3 page(s) visited", text)
-        self.assertIn("ready + human_expected: 1/3 = 33%", text)
+        self.assertIn("Reached review (ready + human_expected + owner_input): 1/3 = 33%", text)
         self.assertIn("partial/needs_model", text)
         old = {"results": [{"ref": "aaaaaaaa", "bucket": "partial", "reason": "x"},
                            {"ref": "cccccccc", "bucket": "ready", "reason": "ready"}]}

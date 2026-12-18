@@ -228,8 +228,9 @@ _RULES: list[_Rule] = [
           _fixed("previously_applied"), "no previously_applied in fixed_answers"),
     _Rule("relative_at_company",
           _re(r"\b(relatives?|family members?|spouse|related to)\b.*\b(work\w*|employ\w*|company)\b|"
-              r"\bconflicts? of interest\b"),
-          _fixed("relative_at_company"), "no relative_at_company in fixed_answers"),
+              r"\bconflicts? of interest\b|\bclose personal (relationships?|relatives?|connections?)\b|"
+              r"\bpersonal relationships?\b.*\b(at|with|within)\b"),
+          _fixed("relative_at_company"), "conflict question: your own answer; set relative_at_company in fixed_answers"),
     _Rule("over_18",
           _re(r"\b(18|eighteen)\b.*\b(years|age|older|over)\b|\b(at least|over|older than) (the age of )?(18|eighteen)\b|"
               r"\b(age of majority|legal (working )?age|minimum (working )?age)\b"),
@@ -314,6 +315,13 @@ _RULES: list[_Rule] = [
     _Rule("education_status", _re(r"\b(education status|current (level|year) of (study|education)|year in school|"
                                    r"class standing|academic (year|standing|level))\b"),
           _education_status, "profile has no education dates"),
+    _Rule("gpa_grad",
+          _re(r"\b(gpa|grade point)\b.*\b(graduate|grad|master'?s?|doctora\w*|ph\.?\s?d|post-?graduate|mba)\b|"
+              r"\b(graduate|master'?s?|doctora\w*|ph\.?\s?d|post-?graduate|mba)\b.*\b(gpa|grade point)\b"),
+          lambda p: "N/A", "no graduate degree"),
+    _Rule("test_score", _re(r"\b(sat|act|gre|gmat)\b\s*(composite |total |combined |math |verbal )?(scores?|results?)\b|"
+                            r"^\W*(sat|act|gre|gmat)\W*$"),
+          lambda p: "", "test score: not in your profile (answer N/A yourself if you did not take it)"),
     _Rule("gpa", _re(r"\b(gpa|grade point)\b"), lambda p: _gpa_answer(p),
           "no gpa in fixed_answers: add it to your profile (cumulative, 4.0 scale)"),
     _Rule("field_of_study", _re(r"\b(field of study|major|discipline|area of study)\b"), _field_of_study,
@@ -406,7 +414,7 @@ _CONFIRM_RULES = {"sponsorship", "work_authorization", "education_status", "over
 # Rules answered from fixed_answers (tag "fixed_answer"); the rest of the rules derive from other profile data.
 _FIXED_RULE_KEYS = {"pronouns", "gender", "race", "veteran", "disability", "sponsorship", "work_authorization",
                     "available_from", "salary", "relocate", "referred", "previously_applied", "relative_at_company",
-                    "over_18", "background_check", "commute", "notice_period", "salary_ok"}
+                    "over_18", "background_check", "commute", "notice_period", "salary_ok", "gpa"}
 _SELF_ID_RULES = {"pronouns", "gender", "race", "veteran", "disability"}
 
 _OPTION_SYNONYMS = {"careers page": "company website", "careers site": "company website",
@@ -936,6 +944,45 @@ def _availability(ctx: _Ctx, field: FormField) -> FieldFill:
     return _manual(field, f"availability: your own call [field: {field.label[:80]!r}]")
 
 
+_GRAD_DEGREE_RE = _re(r"\b(master|m\.?\s?sc|m\.?\s?eng|mba|ph\.?\s?d|doctor\w*|postgraduate)\b")
+_NA_OPTIONS = ["N/A", "NA", "Not applicable", "None", "Did not attend", "No degree", "Not attended"]
+
+
+def _grad_gpa(ctx: _Ctx, field: FormField) -> FieldFill:
+    """Graduate / master's / doctorate GPA. The profile has no such degree, so the factual answer is N/A (flagged)."""
+    if any(e.kind == "education" and _GRAD_DEGREE_RE.search(e.title) for e in ctx.profile.experiences):
+        return _manual(field, f"graduate GPA: the profile lists a graduate degree and no GPA; answer it yourself "
+                              f"[field: {field.label[:80]!r}]")
+    note = "no graduate degree in your profile: N/A (assumption A15); confirm it"
+    ctx.tag = "default"
+    if field.kind in ("select", "combobox", "radio"):
+        for want in _NA_OPTIONS:
+            hit = next((o for o in field.options if normalize(o) == normalize(want)), None)
+            if hit:
+                return _fill(field, hit, "profile", True, note)
+        hit = next((o for o in field.options if re.search(r"\b(n/?a|not applicable|did not attend|no degree)\b",
+                                                          o, re.I)), None)
+        if hit:
+            return _fill(field, hit, "profile", True, note)
+        return _manual(field, f"no matching option; wanted: 'N/A' (graduate GPA, no graduate degree); "
+                              f"options: {_options_hint(field.options)}")
+    if field.kind == "checkbox":
+        return _manual(field, "graduate GPA: checkbox, answer it yourself")
+    return _finalize(field, "N/A", "profile", review=True, note=note)
+
+
+def _test_score(ctx: _Ctx, field: FormField) -> FieldFill:
+    """SAT/ACT/GRE/GMAT: a stored score or blank. 'N/A' is never invented (you may not have taken it)."""
+    m = re.search(r"\b(sat|act|gre|gmat)\b", field.label, re.I)
+    key = f"{m.group(1).lower()}_score" if m else "test_score"
+    value = (ctx.profile.fixed_answers.get(key) or "").strip()
+    if value:
+        ctx.tag = "fixed_answer"
+        return _finalize(field, value, "profile", review=True, note=f"test score from {key}: confirm it")
+    return _manual(field, f"test score: not in your profile (answer N/A yourself if you did not take it); "
+                          f"set {key} in fixed_answers [field: {field.label[:80]!r}]")
+
+
 def _decline_option(field: FormField) -> str:
     """The page's own explicit 'decline to answer' option, or ''. Never invented."""
     if field.kind not in ("select", "combobox", "radio"):
@@ -1111,6 +1158,10 @@ def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
     if rule:
         if rule.key == "commute":
             return _based_answer(ctx, field) or _commute_answer(ctx, field)
+        if rule.key == "gpa_grad":
+            return _grad_gpa(ctx, field)
+        if rule.key == "test_score":
+            return _test_score(ctx, field)
         value = rule.resolve(ctx.profile)
         if rule.key == "gpa" and _GRAD_LEVEL_RE.search(field.label):
             return _manual(field, "graduate/doctorate GPA: the profile has no such degree; leave blank or "

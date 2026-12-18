@@ -453,11 +453,10 @@ class GpaTests(unittest.TestCase):
             self.assertTrue(filled, label)
             self.assertEqual(fill.value, "2.71", label)
 
-    def test_graduate_and_doctorate_stay_blank(self):
+    def test_graduate_and_doctorate_are_na_not_the_undergrad_gpa(self):  # assumption A15
         for label in ("GPA (Graduate)", "GPA (Doctorate)", "Master's GPA", "PhD GPA"):
             fill, filled = self._fill(label)
-            self.assertFalse(filled, label)
-            self.assertIn("graduate/doctorate", fill.note)
+            self.assertEqual((filled, fill.value, fill.needs_review), (True, "N/A", True), label)
 
     def test_missing_gpa_is_flagged(self):
         fill, filled = self._fill("GPA", gpa=None)
