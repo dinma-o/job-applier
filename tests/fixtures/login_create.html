@@ -1,0 +1,14 @@
+<!doctype html><html><head><title>Create account</title></head><body>
+<h1>Create Account</h1>
+<form id="f" onsubmit="return false;">
+  <label for="fn">First Name</label><input id="fn" name="firstName" autocomplete="given-name">
+  <label for="ln">Last Name</label><input id="ln" name="lastName" autocomplete="family-name">
+  <label for="em">Email Address</label><input id="em" data-automation-id="email" type="text">
+  <label for="pw">Password</label><input id="pw" data-automation-id="password" type="password">
+  <label for="vp">Verify New Password</label><input id="vp" data-automation-id="verifyPassword" type="password">
+  <label><input id="terms" type="checkbox" data-automation-id="createAccountCheckbox"> I agree to the terms and the privacy notice</label>
+  <button type="button" id="create" data-automation-id="createAccountSubmitButton">Create Account</button>
+</form>
+<a href="/signin" data-automation-id="signInLink">Sign In</a>
+<script>document.getElementById("create").addEventListener("click", function () { window.__created = true; });</script>
+</body></html>

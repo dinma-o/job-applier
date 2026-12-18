@@ -140,6 +140,17 @@ class VaultTest(unittest.TestCase):
         self.assertIsNone(self.v.load_session(HOST))
         self.assertFalse(self.v.mark_rejected(HOST))
 
+    def test_mark_rejected_deletes_credential_and_session_but_keeps_consent(self):
+        self.v.record_consent(HOST)
+        self.v.save_credential(HOST, EMAIL, "Fake-pw-1234567890abc")
+        self.v.save_session(HOST, {"cookies": []})
+        self.assertTrue(self.v.mark_rejected(HOST))
+        self.assertIsNone(self.v.get_credential(HOST))
+        self.assertIsNone(self.v.load_session(HOST))
+        self.assertEqual(self.sec.items, {})
+        self.assertTrue(self.v.create_account_allowed(HOST))
+        self.assertFalse(self.v.mark_rejected(HOST))
+
     def test_status_names_only(self):
         self.v.save_credential(HOST, EMAIL, "SecretPw-fake-1234567", pending=True)
         self.v.save_session("jobs.example.com", {"cookies": [{"value": "COOKIEVAL"}]})

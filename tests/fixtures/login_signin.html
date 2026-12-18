@@ -1,0 +1,19 @@
+<!doctype html><html><head><title>Candidate sign in</title></head><body>
+<h1>Sign In</h1>
+<form id="f" onsubmit="return false;">
+  <label for="em">Email Address</label><input id="em" data-automation-id="email" autocomplete="username" type="text">
+  <label for="pw">Password</label><input id="pw" data-automation-id="password" type="password">
+  <button type="button" data-automation-id="signInSubmitButton" id="go">Sign In</button>
+</form>
+<a href="/create" data-automation-id="createAccountLink">Create Account</a>
+<div id="msg" role="alert"></div>
+<script>
+document.getElementById("go").addEventListener("click", function () {
+  var pw = document.getElementById("pw").value, box = document.getElementById("msg");
+  window.__signins = (window.__signins || 0) + 1;
+  if (pw === "pw-fake-123") { document.cookie = "sid=ok; path=/"; location.href = "/job"; }
+  else if (pw === "pw-captcha-123") { box.innerHTML = '<div class="g-recaptcha">Verify you are human</div>'; }
+  else if (pw === "pw-otp-123") { box.textContent = "Enter the verification code we sent to your email."; document.getElementById("f").style.display = "none"; }
+  else { box.textContent = "Invalid username or password."; }
+});
+</script></body></html>

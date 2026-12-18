@@ -923,6 +923,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             hold=hold_cb, headless=ctx.args.headless, learn=None if unattended else learn_cb,
             assist=assist_cb, unattended=unattended, cover_note=cover_text,
             profile_city=_profile_city(ctx.profile()),
+            login=_login_config(ctx),
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")
@@ -1064,6 +1065,101 @@ def cmd_review(ctx: Context) -> int:
     return _apply_all(ctx, states, unattended=False, reuse=not getattr(ctx.args, "regenerate", False))
 
 
+# ---------------------------------------------------------------- employer accounts (saved logins)
+
+
+def _login_config(ctx: Context):
+    """Vault + profile email for the browser's login hand-off. The vault only acts on hosts you consented to."""
+    from .apply.browser import LoginConfig
+    from .apply.vault import Vault
+    try:
+        prof = ctx.profile()
+        return LoginConfig(vault=Vault(ctx.settings.data_dir), email=prof.email or "", name=prof.name or "")
+    except Exception:  # noqa: BLE001 - no profile: no saved-login help, the plain hand-off still works
+        return None
+
+
+def _account_host(raw: str) -> tuple[str, bool]:
+    """Exact host from a hostname or a pasted URL; (host, was_url). Wildcards and junk raise ValueError."""
+    from urllib.parse import urlsplit
+    from .apply.vault import DomainError, normalize_domain
+    raw = (raw or "").strip()
+    if "*" in raw or raw.startswith(".") or raw.startswith("*"):
+        raise ValueError("wildcards are not allowed: give one exact host, e.g. acme.wd5.myworkdayjobs.com")
+    was_url = "://" in raw
+    if was_url:
+        raw = urlsplit(raw).hostname or ""
+    elif "/" in raw:
+        raise ValueError("give a host name or a full https URL, not a partial path")
+    try:
+        return normalize_domain(raw), was_url
+    except DomainError as e:
+        raise ValueError(str(e)) from e
+
+
+def cmd_accounts(ctx: Context) -> int:
+    from .apply.vault import Vault
+    st = Vault(ctx.settings.data_dir).status()
+    creds = {c["domain"]: c for c in st["credentials"]}
+    hosts = sorted(set(st["consent"]) | set(creds) | set(st["sessions"]))
+    if not hosts:
+        print("no employer accounts yet; allow one with ./run account-consent <host>")
+        return 0
+    print(f"  {'host':44} {'consent':8} {'login':10} session")
+    for h in hosts:
+        c = creds.get(h)
+        login = "-" if c is None else ("pending" if c["pending"] else "saved")
+        print(f"  {h:44} {'yes' if h in st['consent'] else 'no':8} {login:10} {'yes' if h in st['sessions'] else 'no'}")
+    return 0
+
+
+def cmd_account_consent(ctx: Context) -> int:
+    from .apply.vault import Vault
+    try:
+        host, was_url = _account_host(ctx.args.host)
+    except ValueError as e:
+        log.error("%s", e)
+        return 1
+    if was_url:
+        print(f"That is a URL; consent is per exact host. Host: {host}")
+        if input(f"  Use {host}? [y/N]: ").strip().lower() != "y":
+            print("nothing recorded")
+            return 1
+    q = (f"Let the tool fill sign-in and create-account forms on {host} using the profile email and a "
+         f"generated password stored in your macOS Keychain? You still tick every consent box, press Create "
+         f"yourself, and do any CAPTCHA or code. [y/N]: ")
+    if input(q).strip().lower() != "y":
+        print("nothing recorded")
+        return 1
+    Vault(ctx.settings.data_dir).record_consent(host)
+    print(f"recorded for {host} only (not its parent or sibling hosts)")
+    return 0
+
+
+def cmd_account_confirm(ctx: Context) -> int:
+    from .apply.vault import Vault, VaultError
+    try:
+        host, _ = _account_host(ctx.args.host)
+        Vault(ctx.settings.data_dir).confirm_account(host)
+    except (ValueError, VaultError) as e:
+        log.error("%s", e)
+        return 1
+    print(f"{host}: saved login marked as a live account")
+    return 0
+
+
+def cmd_account_forget(ctx: Context) -> int:
+    from .apply.vault import Vault, VaultError
+    try:
+        host, _ = _account_host(ctx.args.host)
+        removed = Vault(ctx.settings.data_dir).forget(host)
+    except (ValueError, VaultError) as e:
+        log.error("%s", e)
+        return 1
+    print(f"{host}: credential, session and consent removed" if removed else f"{host}: nothing was stored")
+    return 0
+
+
 # ------------------------------------------------------------------------ parser
 
 
@@ -1080,6 +1176,17 @@ def build_parser() -> argparse.ArgumentParser:
     def add_provider(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--provider", help="override [llm] provider for this run (fake, ollama, gemini, ...)")
 
+    add("accounts", cmd_accounts, "list employer hosts with consent / saved login / session status (never shows secrets)")
+    sp = add("account-consent", cmd_account_consent,
+             "allow the tool to fill sign-in and create-account forms on ONE exact host, using the profile email and a "
+             "generated password kept in your macOS Keychain (asks y/N; no wildcards)")
+    sp.add_argument("host", help="exact host, e.g. acme.wd5.myworkdayjobs.com (a pasted URL is reduced to its host)")
+    sp = add("account-confirm", cmd_account_confirm,
+             "after YOU ticked the boxes and pressed Create on the filled form: mark that host's saved login as a live account")
+    sp.add_argument("host")
+    sp = add("account-forget", cmd_account_forget,
+             "delete the saved login, saved session and consent for one host")
+    sp.add_argument("host")
     add("track-sync", cmd_track_sync, "read job emails from your Gmail tracker feed and update application status")
     add("track-review", cmd_track_review, "list tracker emails that matched no job, and the last sync status")
     sp = add("track-match", cmd_track_match, "link one tracker email to a job")

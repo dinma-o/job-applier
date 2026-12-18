@@ -1,7 +1,7 @@
 """Per-employer credential vault, session reuse and account-creation consent.
 
-Nothing here is wired into the live flow. The app never signs in or creates
-accounts on its own; callers must check ``create_account_allowed`` first.
+The browser uses this only for hosts the owner consented to (``./run
+account-consent``); callers must check ``create_account_allowed`` first.
 
 Credentials (macOS Keychain, via the ``security`` CLI)
 ------------------------------------------------------
@@ -306,8 +306,20 @@ class Vault:
         return existed
 
     def mark_rejected(self, domain: str) -> bool:
-        """The site refused the saved session: drop it at once (no retries)."""
-        return self.delete_session(domain)
+        """D45: the site refused the login. Drop the session AND the saved credential at once (no
+        retries). Consent stays, so the owner can recreate the account. True if anything was removed."""
+        host = normalize_domain(domain)
+        had_session = self.delete_session(host)
+        had_cred = self.delete_credential(host)
+        return had_session or had_cred
+
+    def forget(self, domain: str) -> bool:
+        """Remove credential, session and consent for one exact host."""
+        host = normalize_domain(domain)
+        had_consent = host in self._load()["consent"]
+        removed = self.mark_rejected(host)
+        self.revoke_consent(host)
+        return removed or had_consent
 
     # ---------------------------------------------------------- status
     def status(self) -> dict:
