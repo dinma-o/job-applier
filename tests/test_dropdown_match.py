@@ -52,6 +52,18 @@ class NormaliserTests(unittest.TestCase):
         self.assertEqual(pick("Computer Science (Co-op)", ["Co-op"]), "none")
         self.assertEqual(pick("Computer Science (Co-op)", ["Computer Science"]), "Computer Science")
 
+    def test_country_code_options(self):
+        for opts in (["Canada +1", "United States +1", "United Kingdom +44"],
+                     ["+1 (Canada)", "+1 (United States)", "+44 (United Kingdom)"],
+                     ["Canada (+1)", "United States (+1)", "United Kingdom (+44)"]):
+            self.assertEqual(pick("Canada", opts), opts[0])
+            self.assertEqual(pick("United Kingdom", opts), opts[2])
+        self.assertEqual(pick("Canada", ["Canada Day Islands +1", "Other +9"]), "none")
+        self.assertEqual(pick("United States", ["United States Minor Outlying Islands +1", "United States +1"]),
+                         "United States +1")
+        self.assertEqual(pick("United States", ["United States Minor Outlying Islands +1", "Canada +1"]), "none")
+        self.assertEqual(pick("Canada +1", ["Canada +1", "Canada (+1)"]), "Canada +1")
+
     def test_canadian_places(self):
         opts = ["Toronto, Ontario, Canada", "London, Ontario, Canada", "London, United Kingdom"]
         self.assertEqual(pick("Toronto, ON", opts), "Toronto, Ontario, Canada")

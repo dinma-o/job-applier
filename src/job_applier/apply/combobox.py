@@ -221,6 +221,16 @@ def _verdict(hits: list[str], reason: str, value: str, options: list[str]) -> Ma
     return Match("ambiguous", candidates=hits[:3], reason=reason)
 
 
+_DIAL = re.compile(r"\(\s*\+\d[\d\s-]*\)|(?<!\w)\+\d[\d-]*(?!\w)")
+
+
+def _strip_dial(text: str) -> str:
+    """'Canada +1' / 'Canada (+1)' / '+1 (Canada)' / '+44-20 United Kingdom' -> the country name only."""
+    t = " ".join(_DIAL.sub(" ", text or "").split())
+    m = re.fullmatch(r"\(([^()]*)\)", t)
+    return (m.group(1) if m else t).strip(" -,")
+
+
 def match_option(value: str, options: list[str]) -> Match:
     """Which of ``options`` is ``value``? Exact after normalisation, or the single high-confidence option."""
     options = [o for o in (" ".join(x.split()) for x in options) if o]
@@ -231,6 +241,12 @@ def match_option(value: str, options: list[str]) -> Match:
     m = _verdict([o for o in options if o.casefold() == value.casefold()], "exact", value, options)
     if m:
         return m
+    # 1b. country-code lists: 'Canada' is 'Canada +1'; a longer name ('... Minor Outlying Islands +1') is not
+    sv = _strip_dial(value)
+    if sv and any(_strip_dial(o) != o for o in options):
+        m = _verdict([o for o in options if _strip_dial(o).casefold() == sv.casefold()], "dial-code", value, options)
+        if m:
+            return m
     # 2. same words after case/accent/punctuation, degree and school-name normalisation
     want = _variants(value, inner=False)
     m = _verdict([o for o in options if _variants(o) & want], "normalised", value, options)
