@@ -91,10 +91,10 @@ def sanitize_assessment(
                 notes.append(f"downgraded: no evidence for requirement: {r.requirement}")
         dealbreaker = r.dealbreaker
         if max_years and (dealbreaker or status == ReqStatus.GAP):
-            from ..pipeline.filter import required_years
+            from ..pipeline.filter import exceeds, required_years_info
 
-            years = required_years(r.requirement)
-            if 0 < years <= max_years:
+            years, plus, _ = required_years_info(r.requirement)
+            if 0 < years <= max_years and not exceeds(years, plus, max_years):
                 if dealbreaker:
                     dealbreaker = False
                     notes.append(f"not a dealbreaker (within the {max_years}-year limit): {r.requirement}")
@@ -194,8 +194,13 @@ def score_pending(
         report.deferred = len(pending) - cap
         pending = pending[:cap]
 
+    from ..pipeline.filter import rule_block
+
     for state in pending:
         job = state.job
+        if reason := rule_block(job, criteria):  # never tier a job the title/years rule excludes
+            db.set_stage(job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
+            continue
         try:
             result = score_job(
                 llm, job, company_of(job.company_id), profile, criteria,
@@ -307,8 +312,12 @@ def rescore_stale(
     report.selected = len(stale)
     if dry_run or llm is None:
         return report
+    from ..pipeline.filter import rule_block
+
     for state in stale:
         job = state.job
+        if rule_block(job, criteria):
+            continue  # excluded by the title/years rule: `refilter` moves it out, no point paying to rescore
         old_tier = state.tier.value if hasattr(state.tier, "value") else str(state.tier)
         try:
             result = score_job(
@@ -340,8 +349,10 @@ def retier(db: Database, profile: Profile, criteria: Criteria) -> list[tuple[str
     from ..validation import from_dict
 
     changes = []
+    from ..pipeline.filter import rule_block
+
     for state in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):
-        if not state.score_json:
+        if not state.score_json or rule_block(state.job, criteria):
             continue
         try:
             old = from_dict(ScoreResult, json.loads(state.score_json))

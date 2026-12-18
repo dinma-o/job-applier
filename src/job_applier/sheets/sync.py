@@ -450,7 +450,7 @@ def _find_sheet(sheets: dict[str, list[list[Cell]]], name: str) -> list[list[Cel
     return next((rows for n, rows in sheets.items() if n.strip().lower() == name.lower()), None)
 
 
-def import_decisions(db: Database, path: str | Path) -> DecisionReport:
+def import_decisions(db: Database, path: str | Path, criteria=None) -> DecisionReport:
     """Apply the user's edits from the workbook (decisions, notes, tracker fields)."""
     report = DecisionReport()
     path = Path(path)
@@ -459,7 +459,7 @@ def import_decisions(db: Database, path: str | Path) -> DecisionReport:
     sheets = xlsx.read_xlsx(path)
     jobs = _find_sheet(sheets, "Jobs")
     if jobs:
-        _apply_job_rows(db, _sheet_dicts(jobs), report)
+        _apply_job_rows(db, _sheet_dicts(jobs), report, criteria)
         _summarize_stale(report)
     apps = _find_sheet(sheets, "Applications")
     if apps:
@@ -480,7 +480,7 @@ def _summarize_stale(report: DecisionReport) -> None:
         )
 
 
-def _apply_job_rows(db: Database, rows: list[dict[str, str]], report: DecisionReport) -> None:
+def _apply_job_rows(db: Database, rows: list[dict[str, str]], report: DecisionReport, criteria=None) -> None:
     today = date.today()
     stale: set[str] = set()
     for row in rows:
@@ -503,7 +503,7 @@ def _apply_job_rows(db: Database, rows: list[dict[str, str]], report: DecisionRe
             if stage is None:
                 report.unknown.append(f"job {job_id}: unrecognized decision {decision!r}")
             else:
-                _apply_decision(db, state, stage, today, report)
+                _apply_decision(db, state, stage, today, report, criteria)
 
         if "usernotes" in row:
             new_notes = row["usernotes"].strip()
@@ -513,10 +513,16 @@ def _apply_job_rows(db: Database, rows: list[dict[str, str]], report: DecisionRe
 
 
 def _apply_decision(
-    db: Database, state: JobState, stage: Stage, today: date, report: DecisionReport
+    db: Database, state: JobState, stage: Stage, today: date, report: DecisionReport, criteria=None
 ) -> None:
     job = state.job
     changed = state.stage != stage
+    if stage == Stage.SHORTLISTED and changed and criteria is not None:
+        from ..pipeline.filter import rule_block
+
+        if block := rule_block(job, criteria):  # a sheet decision cannot bring back a rule-excluded job
+            report.unknown.append(f"job {job.job_id}: not shortlisted, {block} (`./run shortlist --force <ref>` overrides)")
+            return
     if changed:
         db.set_stage(job.job_id, stage)
     if stage == Stage.SHORTLISTED and changed:

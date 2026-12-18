@@ -37,11 +37,12 @@ class Prepared:
     notes: list[str] = field(default_factory=list)
 
 
-def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: int, max_years: int = 0) -> list[JobState]:
+def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: int, max_years: int = 0,
+                criteria: Criteria | None = None) -> list[JobState]:
     """Open jobs worth applying to that you have not applied to: FIT at or above ``min_match``, and (unless
     turned off) STRETCH at or above the stretch minimum. FIT comes first, best match first. There is no cap
     per employer. ``max_years`` drops postings that require more years of experience than that (0 = off)."""
-    from .pipeline.filter import required_years
+    from .pipeline.filter import exceeds, required_years_info, rule_block
 
     auto = settings.auto
     out = []
@@ -50,6 +51,8 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
             continue  # never apply on a score made without the posting text
         if db.get_application(s.job.job_id):
             continue
+        if criteria is not None and rule_block(s.job, criteria):
+            continue  # title/years rule: never queued (refilter moves it out of the stage)
         pct = s.match_pct or 0
         if s.tier == Tier.FIT:
             if pct < min_match:
@@ -59,7 +62,7 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
                 continue
         else:
             continue
-        if max_years and required_years(s.job.description_text) > max_years:
+        if exceeds(*required_years_info(s.job.description_text)[:2], max_years):
             continue  # a reach is fine; a posting that wants 8 years is not
         out.append(s)
     out.sort(key=lambda s: (s.tier != Tier.FIT, -(s.match_pct or 0)))
@@ -94,7 +97,7 @@ def prepare(
 ) -> Prepared:
     job_id = state.job.job_id
     if state.stage != Stage.SHORTLISTED:
-        shortlist(db, job_id)  # the model rated it FIT; automation shortlists it
+        shortlist(db, job_id, criteria=criteria)  # the model rated it FIT; automation shortlists it
     company = db.get_company(state.job.company_id)
     name = company.name if company else state.job.company_id
 

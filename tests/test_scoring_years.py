@@ -30,8 +30,11 @@ class YearsLimitTests(unittest.TestCase):
         tier, *_ = compute_tier(clean, Criteria())
         self.assertNotEqual(tier, Tier.SKIP)
 
-    def test_range_uses_the_lower_end(self):
+    def test_range_uses_the_upper_end(self):  # checker parity: "2-6 years" counts as 6
         a = ScoreAssessment([req("2-6 years of experience in a technical role")], "", [])
+        clean, _ = sanitize_assessment(a, PROFILE, max_years=3)
+        self.assertTrue(clean.requirements[0].dealbreaker)
+        a = ScoreAssessment([req("1-3 years of experience in a technical role")], "", [])
         clean, _ = sanitize_assessment(a, PROFILE, max_years=3)
         self.assertFalse(clean.requirements[0].dealbreaker)
 

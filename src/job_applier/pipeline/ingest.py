@@ -20,14 +20,14 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from ..config import IngestSettings
-from ..db import SUSPECT_ZERO, Database
+from ..db import EMPTY_FETCH, EMPTY_STREAK_WARN, SUSPECT_ZERO, Database
 from ..fetchers._common import RateLimitedError
 from ..fetchers.base import Fetcher
 from ..fetchers.browser import BrowserFallbackFetcher, start_shared_renderer, stop_shared_renderer
 from ..fetchers.registry import get_fetcher
-from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, Stage
+from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, QueueStatus, Stage
 from ..net import HttpClient
-from .filter import check_description, check_listing, location_ok
+from .filter import check_description, check_listing, location_ok, rule_block
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ class IngestReport:
     enrich_rate_limited: int = 0  # descriptions skipped on HTTP 429; retried on the next run
     dropped_location: int = 0
     canary_warnings: list[str] = field(default_factory=list)
+    empty_fetches: list[tuple[str, int]] = field(default_factory=list)  # (company_id, consecutive empty fetches)
     skipped_schedule: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why)
     skipped_no_url: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why): nothing to fetch
     partial_companies: list[str] = field(default_factory=list)  # fetched incompletely: nothing closed
@@ -66,6 +67,8 @@ class IngestReport:
                          f"(first: {', '.join(c for c, _ in self.skipped_no_url[:6])})")
         if self.skipped_schedule:
             lines.append(f"Not due this run (schedule): {len(self.skipped_schedule)} companies")
+        if self.empty_fetches:
+            lines.append("Empty fetches (ok, 0 jobs): " + ", ".join(f"{c} x{n}" for c, n in self.empty_fetches))
         if self.partial_companies:
             lines.append(f"Incomplete lists (kept, nothing closed): {', '.join(self.partial_companies)}")
         if self.timings:
@@ -325,7 +328,14 @@ def _apply_fetched(
         closed = db.mark_missing(
             company.company_id, {j.job_id for j in jobs}, close_after=settings.close_after_missed_runs
         )
-    db.record_fetch_run(company.company_id, started_at=started, ok=True, job_count=len(jobs))
+    # A successful fetch with zero jobs gets its own note, so `empty_fetch_streaks` can tell a quiet board from a
+    # broken one without any network call.
+    db.record_fetch_run(company.company_id, started_at=started, ok=True, job_count=len(jobs),
+                        error="" if jobs else EMPTY_FETCH)
+    if not jobs:
+        n = db.empty_fetch_streak(company.company_id)
+        if prev or n >= EMPTY_STREAK_WARN:
+            report.empty_fetches.append((company.company_id, n))
     report.companies_ok += 1
     report.new_jobs += len(new_ids)
     report.closed_jobs += len(closed)
@@ -379,24 +389,65 @@ def _settle(db, criteria, job: Job, ok: bool, reason: str, report: IngestReport)
         report.filtered_out += 1
 
 
-def refilter(db: Database, criteria: Criteria, *, now: datetime | None = None) -> tuple[int, int]:
-    """Re-run the rule filter on open FILTERED_OUT / PASSED_FILTER jobs.
+RULE_NOTE = "excluded by title rule"
+FORCED_PREFIX = "forced:"  # filter_reason a job keeps when the owner shortlisted it with --force
+_LATE_STAGES = [Stage.SCORED, Stage.SHORTLISTED]
 
-    Used after the user edits criteria.toml. Scored and user-decided jobs are
-    never touched. Returns (passed, filtered).
+
+@dataclass
+class RefilterResult:
+    passed: int = 0
+    filtered: int = 0
+    # old stage -> job ids the seniority rule newly excludes (scored / shortlisted, plus passed_filter)
+    newly_excluded: dict[str, list[str]] = field(default_factory=dict)
+    queue_skipped: int = 0
+
+
+def refilter_detail(
+    db: Database, criteria: Criteria, *, now: datetime | None = None, dry_run: bool = False
+) -> RefilterResult:
+    """Re-run the rules on every open job that has not been applied to. ``dry_run`` writes nothing.
+
+    FILTERED_OUT / PASSED_FILTER jobs get the full listing + description check. SCORED / SHORTLISTED jobs
+    (including their FIT/STRETCH tier and queue row) get the seniority rule (title and required years): a
+    newly excluded one moves to FILTERED_OUT with the reason; its row and score are kept and an apply_queue
+    row (unless already submitted) is marked skipped. A job the owner shortlisted with --force is left alone.
     """
     now = now or datetime.now(timezone.utc)
-    passed = filtered = 0
+    res = RefilterResult()
     for state in db.list_jobs(stages=[Stage.FILTERED_OUT, Stage.PASSED_FILTER]):
         ok, reason = check_listing(state.job, criteria, now=now)
         if ok:
             ok, reason = check_description(state.job, criteria)
         stage = Stage.PASSED_FILTER if ok else Stage.FILTERED_OUT
-        if stage != state.stage or reason != state.filter_reason:
+        if not dry_run and (stage != state.stage or reason != state.filter_reason):
             db.set_stage(state.job.job_id, stage, filter_reason=reason)
-        passed += ok
-        filtered += not ok
-    return passed, filtered
+        if not ok and state.stage == Stage.PASSED_FILTER:
+            res.newly_excluded.setdefault(state.stage.value, []).append(state.job.job_id)
+        res.passed += ok
+        res.filtered += not ok
+    for state in db.list_jobs(stages=_LATE_STAGES):
+        if state.filter_reason.startswith(FORCED_PREFIX):
+            continue
+        reason = rule_block(state.job, criteria)
+        if not reason:
+            continue
+        res.newly_excluded.setdefault(state.stage.value, []).append(state.job.job_id)
+        res.filtered += 1
+        if dry_run:
+            continue
+        db.set_stage(state.job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
+        q = db.get_queue(state.job.job_id)
+        if q is not None and q["status"] not in (QueueStatus.SUBMITTED, QueueStatus.SKIPPED):
+            db.set_queue(state.job.job_id, QueueStatus.SKIPPED, reason=q["reason"], detail=RULE_NOTE)
+            res.queue_skipped += 1
+    return res
+
+
+def refilter(db: Database, criteria: Criteria, *, now: datetime | None = None) -> tuple[int, int]:
+    """Re-run the rule filter after the user edits criteria.toml. Returns (passed, filtered)."""
+    r = refilter_detail(db, criteria, now=now)
+    return r.passed, r.filtered
 
 
 def _iso(now: datetime) -> str:

@@ -30,6 +30,8 @@ from .models import (
 )
 from .validation import to_jsonable
 
+EMPTY_FETCH = "empty"  # fetch_runs.error note on an ok run that returned zero jobs
+EMPTY_STREAK_WARN = 3  # this many empty fetches in a row are worth listing even if the board never had jobs
 SUSPECT_ZERO = "suspect-zero"  # fetch_runs.error prefix for a board that suddenly returned nothing
 
 SCHEMA = """
@@ -344,6 +346,26 @@ class Database:
                 break
             streak += 1
         return streak
+
+    def empty_fetch_streak(self, company_id: str) -> int:
+        """How many of the latest runs in a row returned zero jobs (ok-and-empty, or a suspect-zero run)."""
+        rows = self.conn.execute(
+            "SELECT ok, job_count, error FROM fetch_runs WHERE company_id = ? ORDER BY id DESC LIMIT 50",
+            (company_id,),
+        ).fetchall()
+        streak = 0
+        for r in rows:
+            if r["error"].startswith(SUSPECT_ZERO) or (r["ok"] and r["job_count"] == 0):
+                streak += 1
+            else:
+                break
+        return streak
+
+    def empty_fetch_streaks(self, min_runs: int = EMPTY_STREAK_WARN) -> list[tuple[str, int]]:
+        """(company_id, consecutive empty fetches) for companies at or over ``min_runs``, worst first. Read-only."""
+        ids = [r[0] for r in self.conn.execute("SELECT DISTINCT company_id FROM fetch_runs").fetchall()]
+        out = [(c, n) for c in ids if (n := self.empty_fetch_streak(c)) >= min_runs]
+        return sorted(out, key=lambda t: (-t[1], t[0]))
 
     def recent_fetch_outcomes(self, company_id: str, n: int = 3) -> list[tuple[bool, int]]:
         """(ok, job_count) of the latest ``n`` runs, newest first."""

@@ -27,7 +27,10 @@ title_include = [
 # non-software work that the broad include words above would otherwise let in.
 title_exclude = [
   "senior", "sr", "staff", "principal", "lead", "manager", "director",
-  "head of", "architect", "vp", "ii", "iii", "iv",
+  "head of", "architect", "vp", "vice president", "chief", "distinguished",
+  # Levels: III, IV and "Level 3/4" are senior. II is NOT listed: filter.py keeps "Engineer II" only when the
+  # description states 3 years or less. Intern, new grad, graduate, junior and entry never exclude a title.
+  "iii", "iv", "level 3", "level 4", "level iii", "level iv",
   # business and non-technical families
   "mba", "marketing", "sales", "account executive", "finance", "accounting",
   "legal", "counsel", "recruiter", "recruiting", "business development",
@@ -73,6 +76,10 @@ description_exclude = ["security clearance", "ts/sci", "must be a us citizen"]
 # Ignore postings older than this many days (0 = no limit). Only applies when
 # the source gives a posting date.
 max_age_days = 60
+
+# Hard floor, as in the older checker: nothing posted before this date. Both this and
+# max_age_days must pass. Postings with no (or an unreadable) date are kept.
+min_posted_date = "2026-09-01"
 
 # Tier thresholds: share of REQUIRED items met (a partial match counts as half).
 fit_threshold = 0.8

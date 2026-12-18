@@ -11,7 +11,7 @@ from datetime import date as _date
 from datetime import datetime, timedelta, timezone
 
 from .db import Database
-from .models import AppStatus, Application, JobState, Stage
+from .models import AppStatus, Application, Criteria, JobState, Stage
 
 log = logging.getLogger(__name__)
 
@@ -116,7 +116,26 @@ def _move(db: Database, job_id: str, stage: Stage) -> JobState:
     return db.get_job(job_id)  # type: ignore[return-value]
 
 
-def shortlist(db: Database, job_id: str) -> JobState:
+FORCED_PREFIX = "forced:"  # filter_reason kept by a job shortlisted with force; refilter leaves it alone
+
+
+def shortlist(db: Database, job_id: str, *, criteria: Criteria | None = None, force: bool = False) -> JobState:
+    """Shortlist a job. With ``criteria`` (every production caller passes them) a job the title/years rule
+    excludes is refused, unless ``force`` is set, which keeps it and logs a warning."""
+    from .pipeline.filter import rule_block
+
+    state = db.get_job(job_id)
+    if state is None:
+        raise ValueError(f"unknown job: {job_id}")
+    block = rule_block(state.job, criteria) if criteria is not None else ""
+    if block and not force:
+        raise ValueError(f"job {job_id} not shortlisted: {block} (use --force to override)")
+    if block:
+        log.warning("FORCED shortlist of %s against the rules: %s", job_id, block)
+        if state.stage == Stage.APPLIED:
+            raise ValueError(f"job {job_id} is already applied; refusing to move it back to shortlisted")
+        db.set_stage(job_id, Stage.SHORTLISTED, filter_reason=f"{FORCED_PREFIX} {block}")
+        return db.get_job(job_id)  # type: ignore[return-value]
     return _move(db, job_id, Stage.SHORTLISTED)
 
 

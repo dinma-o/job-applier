@@ -264,6 +264,8 @@ def cmd_fetch(ctx: Context) -> int:
     report = _run_fetch(ctx)
     for line in report.summary_lines():
         print(line)
+    for c, n in ctx.db.empty_fetch_streaks():
+        print(f"Empty fetches in a row: {c} x{n}")
     return 0
 
 
@@ -290,10 +292,15 @@ def cmd_verify_live(ctx: Context) -> int:
 
 
 def cmd_refilter(ctx: Context) -> int:
-    from .pipeline.ingest import refilter
+    from .pipeline.ingest import RULE_NOTE, refilter_detail
 
-    passed, filtered = refilter(ctx.db, ctx.criteria())
-    print(f"Re-filtered: {passed} pass, {filtered} filtered out")
+    dry = getattr(ctx.args, "dry_run", False)
+    res = refilter_detail(ctx.db, ctx.criteria(), dry_run=dry)
+    print(f"{'Would re-filter' if dry else 'Re-filtered'}: {res.passed} pass, {res.filtered} filtered out")
+    for stage, ids in sorted(res.newly_excluded.items()):
+        print(f"  newly excluded from {stage}: {len(ids)}")
+    if res.queue_skipped:
+        print(f"  apply-queue rows marked skipped ('{RULE_NOTE}'): {res.queue_skipped}")
     return 0
 
 
@@ -385,7 +392,7 @@ def _run_sync(ctx: Context) -> None:
     from .sheets.sync import export_workbook, import_decisions
 
     path = ctx.settings.path(ctx.settings.paths.workbook)
-    rep = import_decisions(ctx.db, path)
+    rep = import_decisions(ctx.db, path, ctx.criteria())
     print(f"Read decisions: {rep.shortlisted} shortlisted, {rep.skipped} skipped, {rep.applied} applied, "
           f"{rep.notes_updated} notes, {rep.apps_updated} application updates")
     for item in rep.unknown:
@@ -446,10 +453,17 @@ def cmd_show(ctx: Context) -> int:
 def cmd_shortlist(ctx: Context) -> int:
     from .tracker import shortlist
 
+    code = 0
+    force = getattr(ctx.args, "force", False)
     for job_id in ctx.args.job_ids:
-        shortlist(ctx.db, job_id)
+        try:
+            shortlist(ctx.db, job_id, criteria=ctx.criteria(), force=force)
+        except ValueError as e:
+            print(f"refused: {e}")
+            code = 1
+            continue
         print(f"shortlisted {job_id}")
-    return 0
+    return code
 
 
 def cmd_skip(ctx: Context) -> int:
@@ -535,6 +549,10 @@ def cmd_daily(ctx: Context) -> int:
         extra.append(("Liveness check skipped", [str(e)]))
     if report.canary_warnings:
         extra.append(("Canary warnings", report.canary_warnings))
+    empties = ctx.db.empty_fetch_streaks()
+    if empties:
+        extra.append(("Companies with consecutive empty fetches (count only, no network)",
+                      [f"{c}: {n} in a row" for c, n in empties]))
     try:
         score_report = _run_score(ctx, limit=ctx.args.score_limit)
         _print_score_report(score_report)
@@ -738,14 +756,26 @@ def cmd_apply_learn(ctx: Context) -> int:
 
 def _select_for_apply(ctx: Context):
     from . import autoapply as aa
+    from .pipeline.filter import rule_block
 
     s = ctx.settings
     if ctx.args.refs:
-        states = [ctx.require_job(r) for r in ctx.args.refs]
+        states = []
+        for r in ctx.args.refs:
+            st = ctx.require_job(r)
+            block = rule_block(st.job, ctx.criteria())
+            if block and not getattr(ctx.args, "force", False):
+                print(f"  skipped {r}: {block} (pass --force to override)")
+                continue
+            if block:
+                print(f"  WARNING: forcing {r} against the rules: {block}")
+                from .tracker import shortlist
+                st = shortlist(ctx.db, st.job.job_id, criteria=ctx.criteria(), force=True)
+            states.append(st)
     else:
         min_match = ctx.args.min_match if ctx.args.min_match is not None else s.auto.min_match_pct
         states = aa.select_jobs(ctx.db, s, min_match=min_match, limit=ctx.args.limit or s.auto.max_per_run,
-                                max_years=getattr(ctx.criteria(), "max_required_years", 0))
+                                max_years=getattr(ctx.criteria(), "max_required_years", 0), criteria=ctx.criteria())
         if getattr(ctx.args, "unattended", False):
             # a job already parked, filled or finished is not redone; only new or failed ones are
             # a FAILED job is retried only while it is under the [auto] max_attempts cap
@@ -1289,7 +1319,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("verify-live", cmd_verify_live, "check each open job is still posted; close the ones that are gone")
     sp.add_argument("--company", action="append", help="company_id (repeatable)")
 
-    add("refilter", cmd_refilter, "re-run the rule filter after editing config/criteria.toml")
+    sp = add("refilter", cmd_refilter, "re-run the rule filter after editing config/criteria.toml")
+    sp.add_argument("--dry-run", action="store_true", help="count what would change, write nothing")
 
     sp = add("score", cmd_score, "LLM-score jobs that passed the filter (fit / stretch / skip)")
     sp.add_argument("--limit", type=int)
@@ -1316,6 +1347,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("refs", nargs="*", help="job refs; default: every open FIT job not yet applied to")
     sp.add_argument("--min-match", type=float, default=None, help="minimum match (0-1), default from [auto]")
     sp.add_argument("--limit", type=int, default=None, help="max jobs this run, default [auto] max_per_run")
+    sp.add_argument("--force", action="store_true", help="queue refs even if the title/years rule excludes them")
     sp.add_argument("--prepare-only", action="store_true", help="build packets and resumes, do not open the browser")
     sp.add_argument("--no-critique", action="store_true", help="skip the critique-and-improve rounds")
     sp.add_argument("--headless", action="store_true", help="hidden browser (testing only; you cannot review)")
@@ -1346,6 +1378,8 @@ def build_parser() -> argparse.ArgumentParser:
                              ("skip", cmd_skip, "mark jobs as not interested")):
         sp = add(name, func, text)
         sp.add_argument("job_ids", nargs="+")
+        if name == "shortlist":
+            sp.add_argument("--force", action="store_true", help="shortlist even if the title/years rule excludes it")
 
     sp = add("packet", cmd_packet, "generate the application packet + tailored resume for a shortlisted job")
     sp.add_argument("job_id")

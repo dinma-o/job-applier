@@ -13,7 +13,7 @@ specific human-readable reason, stored with the job so criteria can be tuned.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 
 from ..models import Criteria, Job, Remote
@@ -52,12 +52,43 @@ def matches_location_term(text: str, term: str) -> bool:
     return matches_term(text, term)
 
 
+# Roman-numeral level II is NOT excluded by title alone (the older checker did not treat it as senior either):
+# "Software Engineer II" is kept only when the description states a requirement of 1 to 3 years. III, IV and
+# "Level 3/4" and above are excluded outright via title_exclude. Junior words (intern, new grad, graduate,
+# junior, entry) are never in title_exclude, so they can never trigger a title exclusion.
+_LEVEL_II = re.compile(r"(?<![A-Za-z0-9])II(?![A-Za-z0-9])", re.I)
+
+
+def title_block(job: Job, criteria: Criteria) -> str:
+    """Why the TITLE alone rules the job out ('' when it does not). Needs no description."""
+    if (term := _first_match(job.title, criteria.title_exclude)) is not None:
+        return f"title excluded: '{term}'"
+    if _LEVEL_II.search(job.title) and job.description_text.strip():
+        years, plus, _ = required_years_info(job.title + "\n" + job.description_text)
+        if not 0 < years <= 3 or exceeds(years, plus, 3):
+            return "title excluded: 'II' without a stated requirement of 3 years or less"
+    return ""
+
+
+def rule_block(job: Job, criteria: Criteria) -> str:
+    """The seniority rule (title, or required years in title+description), as a reason; '' when the job passes.
+
+    Every stage change into scored / shortlisted / tiered / queued re-asks this, so a job the rules now exclude
+    cannot reach the apply queue however it got there. It does not look at location, age or excluded phrases."""
+    if reason := title_block(job, criteria):
+        return reason
+    ok, reason = check_description(job, criteria)
+    if not ok and reason.startswith("requires "):
+        return reason
+    return ""
+
+
 def check_listing(job: Job, criteria: Criteria, *, now: datetime) -> tuple[bool, str]:
     """Return (passes, reason). ``reason`` is empty when the job passes."""
     if criteria.title_include and _first_match(job.title, criteria.title_include) is None:
         return False, "title has none of the include terms"
-    if (term := _first_match(job.title, criteria.title_exclude)) is not None:
-        return False, f"title excluded: '{term}'"
+    if reason := title_block(job, criteria):
+        return False, reason
     if not location_ok(job, criteria):
         return False, f"location '{job.location}' not in allowed list"
     if job.remote not in criteria.allowed_remote:
@@ -65,21 +96,38 @@ def check_listing(job: Job, criteria: Criteria, *, now: datetime) -> tuple[bool,
     return _age_ok(job, criteria, now)
 
 
-# "5+ years of experience", "3-5 years' relevant experience", "minimum 4 years of professional experience"
+# Years rule, copied from the owner's older checker: the FIRST explicit requirement in title + description
+# decides. A range uses its UPPER bound ("2-4 years" = 4). "N+ years" / "N or more" means more than N, so "3+"
+# is excluded and "2+" kept. "minimum / at least / requires N years" means N, so exactly 3 is kept.
+# Word numbers work ("three years of experience"). Years that describe the company, and optional ones
+# ("preferred", "an asset"), are skipped.
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+_NUM = r"(?:\d{1,2}|" + "|".join(_WORDS) + r")"
 _YEARS = re.compile(
-    r"(\d{1,2})\s*(?:\+|plus)?\s*(?:(?:-|\u2013|to)\s*\d{1,2}\s*)?\+?\s*years?\b[^.\n;]{0,60}?\bexperience", re.I)
+    r"(?<![\w.])(?P<lead>(?:minimum|min\.?|at least|requires?|with)\s+(?:of\s+)?)?"
+    rf"(?P<a>{_NUM})\s*(?:\(\d+\)\s*)?"
+    rf"(?:(?P<rng>-|\u2013|\u2014|to)\s*(?P<b>{_NUM})\s*)?"
+    r"(?P<plus>\+|plus\b|or more\b)?\s*(?:years?|yrs?)\b"
+    r"(?P<tail>[^.\n;]{0,60}?\bexperience)?", re.I)
 _ABOUT_THE_COMPANY = re.compile(r"\b(we|our|company|firm|founded|combined|collective|history|decades|legacy)\b", re.I)
 _OPTIONAL = re.compile(r"\b(preferred|bonus|nice to have|a plus|an asset|desirable|ideally)\b", re.I)
 
 
-def required_years(text: str) -> int:
-    """The most years of experience a posting REQUIRES (0 when none is stated).
+def _num(token: str) -> int:
+    return int(token) if token.isdigit() else _WORDS[token.lower()]
 
-    Ignores years that describe the company ("we have 20 years of experience") and ones marked optional
-    ("5+ years preferred"). Takes the lower end of a range ("3-5 years" -> 3), then the largest requirement.
-    A heuristic: it only has to be right about the obvious cases such as "8+ years of experience"."""
-    best = 0
-    for m in _YEARS.finditer(text or ""):
+
+def required_years_info(text: str) -> tuple[int, bool, str]:
+    """(years, plus, wording) of the largest explicit requirement; (0, False, '') when none.
+
+    ``years`` is the plain stated number (a range gives its upper bound); ``plus`` marks "N+" / "N or more".
+    DEVIATION from the older checker, on purpose: it stops at the FIRST requirement, this takes the LARGEST,
+    which is stricter and safer when a posting lists several. Use ``exceeds`` to compare with a limit."""
+    text = text or ""
+    best: tuple[int, bool, str] = (0, False, "")
+    for m in _YEARS.finditer(text):
+        if not (m.group("lead") or m.group("plus") or m.group("rng") or m.group("tail")):
+            continue  # "3 years old", "for 5 years": not an experience requirement
         before = text[max(0, m.start() - 45): m.start()]
         after = re.split(r"[.;\n]", text[m.end(): m.end() + 80])[0]  # the rest of THIS clause only
         sentence_start = max(before.rfind("."), before.rfind("\n"), before.rfind(";"))
@@ -87,8 +135,23 @@ def required_years(text: str) -> int:
             continue
         if _OPTIONAL.search(before[-25:]) or _OPTIONAL.search(after):
             continue
-        best = max(best, int(m.group(1)))
+        n = _num(m.group("a"))
+        if m.group("b"):
+            n = max(n, _num(m.group("b")))
+        plus = bool(m.group("plus")) and not m.group("b")
+        if (n, plus) > best[:2]:
+            best = (n, plus, text[m.start(): m.end()].strip())
     return best
+
+
+def exceeds(years: int, plus: bool, limit: int) -> bool:
+    """Checker rule: more than ``limit`` is excluded; "N+" is excluded from N = limit up ("3+" out, "2+" in)."""
+    return bool(limit) and (years > limit or (plus and years >= limit))
+
+
+def required_years(text: str) -> int:
+    """The plain number of years the posting REQUIRES (0 when none is stated); see ``required_years_info``."""
+    return required_years_info(text)[0]
 
 
 def check_description(job: Job, criteria: Criteria) -> tuple[bool, str]:
@@ -99,9 +162,9 @@ def check_description(job: Job, criteria: Criteria) -> tuple[bool, str]:
     if term is not None:
         return False, f"description excluded: '{term}'"
     if criteria.max_required_years:
-        years = required_years(job.description_text)
-        if years > criteria.max_required_years:
-            return False, f"requires {years}+ years of experience (limit {criteria.max_required_years})"
+        years, plus, wording = required_years_info(job.title + "\n" + job.description_text)
+        if exceeds(years, plus, criteria.max_required_years):
+            return False, f"requires more than {criteria.max_required_years} years of experience ('{wording}')"
     return True, ""
 
 
@@ -116,7 +179,10 @@ def location_ok(job: Job, criteria: Criteria) -> bool:
 
 
 def _age_ok(job: Job, criteria: Criteria, now: datetime) -> tuple[bool, str]:
-    if criteria.max_age_days <= 0 or not job.posted_at:
+    """Both the rolling ``max_age_days`` and the fixed ``min_posted_date`` floor must pass.
+
+    A missing or unparseable date is kept."""
+    if not job.posted_at:
         return True, ""
     try:
         posted = datetime.fromisoformat(job.posted_at.strip())
@@ -126,7 +192,15 @@ def _age_ok(job: Job, criteria: Criteria, now: datetime) -> tuple[bool, str]:
         posted = posted.replace(tzinfo=timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    age = (now - posted).days
-    if age > criteria.max_age_days:
-        return False, f"posted {age} days ago (max {criteria.max_age_days})"
+    if criteria.min_posted_date:
+        try:
+            floor = date.fromisoformat(criteria.min_posted_date.strip())
+        except ValueError:
+            floor = None  # a bad floor in the config must not drop everything
+        if floor is not None and posted.date() < floor:
+            return False, f"posted {posted.date()} before {floor}"
+    if criteria.max_age_days > 0:
+        age = (now - posted).days
+        if age > criteria.max_age_days:
+            return False, f"posted {age} days ago (max {criteria.max_age_days})"
     return True, ""

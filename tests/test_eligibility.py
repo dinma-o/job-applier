@@ -17,10 +17,10 @@ class RequiredYearsTests(unittest.TestCase):
         for text, years in (
             ("You have 8+ years of experience building services", 8),
             ("Minimum 5 years of professional experience in Java", 5),
-            ("3-5 years of relevant experience", 3),
+            ("3-5 years of relevant experience", 5),
             ("at least 4 years' experience with distributed systems", 4),
             ("1 year of experience with Python", 1),
-            ("0-2 years of experience", 0),
+            ("0-2 years of experience", 2),
             ("New grads welcome. No experience required.", 0),
             ("", 0),
         ):

@@ -241,6 +241,7 @@ class Criteria:
     )
     description_exclude: list[str] = field(default_factory=list)  # e.g. "clearance"
     max_age_days: int = 0  # 0 = no age limit
+    min_posted_date: str = ""  # YYYY-MM-DD floor: older postings are dropped too; "" = none
     max_required_years: int = 0  # reject postings that require more years of experience than this; 0 = off
     fit_threshold: float = 0.8  # share of required items met for FIT
     stretch_threshold: float = 0.5  # share for STRETCH
