@@ -272,6 +272,7 @@ _HANDOFF_ACTIONS = {
     "captcha": "complete the check",
     "consent": "tick the consent boxes",
     "needs_input": "answer the open questions",
+    "verify": "verify your email",
 }
 
 
@@ -290,7 +291,8 @@ def handoff_needed(settings, company: str, reason: str, *, runner: Callable[...,
             return None
         who = clean(company, 60) if cfg.include_company and company else "a job"
         action = _HANDOFF_ACTIONS.get(reason, "needs you")
-        return reminders("Job applier: needs you now", f"{who}: {action}", list_name=cfg.reminders_list, runner=runner)
+        body = f"Verify email: {who}" if reason == "verify" else f"{who}: {action}"
+        return reminders("Job applier: needs you now", body, list_name=cfg.reminders_list, runner=runner)
     except Exception as e:  # noqa: BLE001
         log.warning("iphone hand-off alert failed: %s", type(e).__name__)
         return None

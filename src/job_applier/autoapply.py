@@ -44,6 +44,10 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
     per employer. ``max_years`` drops postings that require more years of experience than that (0 = off)."""
     from .pipeline.filter import exceeds, required_years_info, rule_block
 
+    if not getattr(getattr(settings, "scoring", None), "gate", True):  # the score decides nothing: rules + description + pace (pipeline/tailor_queue.py)
+        from .pipeline import tailor_queue
+
+        return tailor_queue.select(db, settings, limit=limit, criteria=criteria, max_years=max_years).jobs
     auto = settings.auto
     out = []
     for s in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):

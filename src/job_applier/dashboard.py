@@ -270,8 +270,15 @@ def render(d: dict) -> str:
     out: list[str] = []
 
     # summary
-    bits = [f"{len(d['matches'])} new match{'es' if len(d['matches']) != 1 else ''}",
-            f"{d['need_you']} application{'s' if d['need_you'] != 1 else ''} need{'s' if d['need_you'] == 1 else ''} you"]
+    if d.get("pace"):
+        from .pipeline.tailor_queue import summary_text
+
+        bits = [summary_text(d["pace"])]
+        if d["matches"]:
+            bits.append(f"{len(d['matches'])} scored FIT or STRETCH")
+    else:
+        bits = [f"{len(d['matches'])} new match{'es' if len(d['matches']) != 1 else ''}",
+                f"{d['need_you']} application{'s' if d['need_you'] != 1 else ''} need{'s' if d['need_you'] == 1 else ''} you"]
     bits.append(f"last fetch finished {_hhmm(d['last_run'])}" if d["last_run"] else "no fetch has run yet")
     summary = ", ".join(bits)
 
@@ -393,12 +400,21 @@ def _mail_events(db: Database) -> tuple[list[dict], dict | None]:
     return events, {"awaiting": len(m["awaiting"]), "unmatched": len(m["unmatched"]), "last_sync": m["last_sync"]}
 
 
-def build_dashboard_html(db: Database, *, now: datetime | None = None, root: Path | None = None) -> tuple[str, dict]:
+def build_dashboard_html(db: Database, *, now: datetime | None = None, root: Path | None = None,
+                         pace: dict | None = None) -> tuple[str, dict]:
+    """``pace`` (pipeline.tailor_queue.counts) is given when the score no longer gates: the summary then says
+    'passed rules / tailored today / waiting for you / paused' instead of counting FIT and STRETCH matches."""
     d = collect(db, now=now, root=root)
+    d["pace"] = pace
     return render(d), d
 
 
 def summary_of(d: dict) -> str:
+    if d.get("pace"):
+        from .pipeline.tailor_queue import summary_text
+
+        extra = f", {d['fetch_problems']} fetch problem{'s' if d['fetch_problems'] != 1 else ''}" if d["fetch_problems"] else ""
+        return summary_text(d["pace"]) + extra
     return notification_summary(len(d["matches"]), d["need_you"], d["fetch_problems"])
 
 
@@ -423,6 +439,19 @@ def write_dashboard(html: str, path: Path) -> Path:
 
 def generate(db: Database, settings, *, now: datetime | None = None) -> tuple[Path, str]:
     """Build and write data/dashboard/index.html; return (path, one-line summary)."""
-    html, d = build_dashboard_html(db, now=now, root=settings.root)
+    pace = None
+    if not settings.scoring.gate:
+        try:
+            from .config import load_criteria
+            from .pipeline import tailor_queue
+
+            try:
+                criteria = load_criteria(settings)
+            except Exception:  # noqa: BLE001 - counts then use the stage alone
+                criteria = None
+            pace = tailor_queue.counts(db, settings, criteria)
+        except Exception:  # noqa: BLE001 - the dashboard must never fail
+            pace = None
+    html, d = build_dashboard_html(db, now=now, root=settings.root, pace=pace)
     path = write_dashboard(html, settings.data_dir / "dashboard" / "index.html")
     return path, summary_of(d)

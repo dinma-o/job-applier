@@ -1,7 +1,8 @@
-"""Per-employer credential vault, session reuse and account-creation consent.
+"""Per-employer credential vault, session reuse and account creation.
 
-The browser uses this only for hosts the owner consented to (``./run
-account-consent``); callers must check ``create_account_allowed`` first.
+D44 (reversed 2026-12-17): ``[accounts] auto_create`` supersedes the per-host consent prompt; the consent
+records stay only for compatibility (``./run account-consent``) and for ``auto_create = false`` runs, where
+callers must still check ``create_account_allowed`` first.
 
 Credentials (macOS Keychain, via the ``security`` CLI)
 ------------------------------------------------------
@@ -41,7 +42,7 @@ import string
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -118,6 +119,111 @@ def generate_password(length: int = 24, symbols: str = DEFAULT_SYMBOLS) -> str:
 
 
 @dataclass(frozen=True)
+class PasswordRules:
+    """What a create-account form visibly demands. Upper, lower and digit are always included; ``symbols`` is
+    the set of symbol characters to draw from ("" = the site takes none). 0 = no stated limit."""
+
+    min_len: int = 0
+    max_len: int = 0
+    symbols: str = DEFAULT_SYMBOLS
+    pattern: str = ""  # an HTML ``pattern`` attribute (anchored by the browser)
+
+
+_GEN_SAFE = "".join(c for c in string.punctuation if c not in "\"'\\`<>& ")
+_LEN_MIN = re.compile(r"(?:at least|minimum(?: of)?|min\.?|no (?:fewer|less) than|must be)\s*(\d{1,3})\s*(?:\+|or more)?\s*(?:characters?|chars?)", re.I)
+_LEN_MIN2 = re.compile(r"(\d{1,3})\s*(?:\+|or more)\s*(?:characters?|chars?)", re.I)
+_LEN_BETWEEN = re.compile(r"(?:between\s*)?(\d{1,3})\s*(?:and|to|-|\u2013)\s*(\d{1,3})\s*(?:characters?|chars?)", re.I)
+_LEN_MAX = re.compile(r"(?:at most|maximum(?: of)?|max\.?|no more than|up to|not exceed|under|fewer than)\s*(\d{1,3})\s*(?:characters?|chars?)", re.I)
+_NO_SYMBOLS = re.compile(
+    r"(?:no|without|not (?:allow|accept|use)|cannot contain|can'?t contain|must not contain)\s+(?:any\s+)?(?:special|symbols?)|"
+    r"special characters? (?:are |is )?(?:not (?:allowed|permitted|supported|accepted)|invalid)|"
+    r"letters and (?:numbers|digits) only|only (?:letters|alphanumeric)|alphanumeric (?:characters )?only|invalid character", re.I)
+_NEEDS_SYMBOL = re.compile(r"(?:special|symbol|punctuation)", re.I)
+_SYMBOL_LIST = re.compile(
+    r"(?:special characters?|symbols?)[^.\n]{0,40}?(?:such as|e\.g\.?|like|from|include|:)\s*([!-/:-@\[-`{-~ ,]{2,40})", re.I)
+_TOO_LONG = re.compile(r"too long|too many characters|exceeds? (?:the )?(?:maximum|limit)|maximum length", re.I)
+_PW_ERROR = re.compile(r"password|passcode|character|uppercase|lowercase|capital|digit|number|symbol|special|too (short|long)", re.I)
+
+
+def parse_password_hints(text: str, *, pattern: str = "", minlength: int = 0, maxlength: int = 0,
+                         base: PasswordRules | None = None) -> PasswordRules:
+    """Read visible rule text (hints, aria text, error text) into rules. Unknown text leaves the defaults."""
+    base = base or PasswordRules()
+    lo, hi, symbols = max(base.min_len, int(minlength or 0)), base.max_len, base.symbols
+    if maxlength and (not hi or maxlength < hi):
+        hi = int(maxlength)
+    t = text or ""
+    for m in _LEN_MIN.finditer(t):
+        lo = max(lo, int(m.group(1)))
+    for m in _LEN_MIN2.finditer(t):
+        lo = max(lo, int(m.group(1)))
+    for m in _LEN_BETWEEN.finditer(t):
+        a, b = int(m.group(1)), int(m.group(2))
+        if 4 <= a <= b <= 128:
+            lo, hi = max(lo, a), (b if not hi else min(hi, b))
+    for m in _LEN_MAX.finditer(t):
+        v = int(m.group(1))
+        if 8 <= v <= 128:
+            hi = v if not hi else min(hi, v)
+    lo = min(lo, 128)
+    if _NO_SYMBOLS.search(t):
+        symbols = ""
+    else:
+        found = _SYMBOL_LIST.search(t)
+        if found:
+            listed = "".join(sorted({c for c in found.group(1) if c in _GEN_SAFE}))
+            if listed:
+                symbols = listed
+        elif not symbols and re.search(r"(?:at least|one|must (?:contain|include))[^.\n]{0,30}(?:special|symbol)", t, re.I):
+            symbols = DEFAULT_SYMBOLS
+    return PasswordRules(lo, hi, symbols, pattern or base.pattern)
+
+
+def adjust_for_error(rules: PasswordRules, error_text: str, current_len: int) -> PasswordRules:
+    """Tighten the rules from a site's validation message; used before the one retry (D44 reversed)."""
+    new = parse_password_hints(error_text, base=rules)
+    if _TOO_LONG.search(error_text or "") and not new.max_len:
+        new = PasswordRules(new.min_len, max(10, current_len // 2), new.symbols, new.pattern)
+    if re.search(r"too short|not long enough|more characters", error_text or "", re.I) and new.min_len <= current_len:
+        new = PasswordRules(min(128, current_len + 6), new.max_len, new.symbols, new.pattern)
+    return new
+
+
+def password_error_text(text: str) -> bool:
+    return bool(_PW_ERROR.search(text or ""))
+
+
+def generate_for_rules(rules: PasswordRules | None = None, *, default_length: int = 24) -> str:
+    """Random password that satisfies ``rules``: at least one lower, upper and digit (and a symbol when the site
+    takes them). Falls back to 20+ mixed characters when no rule was found."""
+    r = rules or PasswordRules()
+    length = default_length
+    if r.max_len and r.max_len < length:
+        length = r.max_len
+    if r.min_len > length:
+        length = r.min_len
+    length = max(8, min(length, 128))
+    symbols = "".join(c for c in r.symbols if c in _GEN_SAFE)
+    pools = [_LOWER, _UPPER, _DIGITS] + ([symbols] if symbols else [])
+    rx = None
+    if r.pattern:
+        try:
+            rx = re.compile(r.pattern)
+        except re.error:
+            rx = None
+    pw = ""
+    for _ in range(40):
+        chars = [secrets.choice(p) for p in pools]
+        allchars = "".join(pools)
+        chars += [secrets.choice(allchars) for _ in range(length - len(chars))]
+        secrets.SystemRandom().shuffle(chars)
+        pw = "".join(chars)
+        if rx is None or rx.fullmatch(pw):
+            break
+    return pw
+
+
+@dataclass(frozen=True)
 class Credential:
     domain: str
     email: str
@@ -147,6 +253,7 @@ class Vault:
             data = {}
         data.setdefault("accounts", {})
         data.setdefault("consent", {})
+        data.setdefault("created", [])  # ISO times of account-creation attempts (the daily brake)
         return data
 
     def _save(self, data: dict) -> None:
@@ -247,12 +354,40 @@ class Vault:
     def create_account_allowed(self, domain: str) -> bool:
         return normalize_domain(domain) in self._load()["consent"]
 
+    # --------------------------------------------- daily creation brake
+    def record_creation(self, domain: str, now: datetime | None = None) -> None:
+        """Count one new-account attempt (the Create button was pressed). Hosts only, never emails."""
+        host = normalize_domain(domain)
+        data = self._load()
+        stamp = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=3)
+        keep = [e for e in data["created"] if self._ts(e.get("at", "")) and self._ts(e["at"]) >= cutoff]
+        keep.append({"host": host, "at": stamp})
+        data["created"] = keep
+        self._save(data)
+
+    @staticmethod
+    def _ts(value: str):
+        try:
+            t = datetime.fromisoformat(value)
+            return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    def created_today(self, now: datetime | None = None) -> int:
+        """Account-creation attempts in the last 24 hours."""
+        now = now or datetime.now(timezone.utc)
+        since = now - timedelta(hours=24)
+        return sum(1 for e in self._load()["created"] if (self._ts(e.get("at", "")) or since) > since)
+
     # -------------------------------------- account-creation workflow
     def create_pending_credential(
-        self, domain: str, email: str, *, length: int = 24, symbols: str = DEFAULT_SYMBOLS
+        self, domain: str, email: str, *, length: int = 24, symbols: str = DEFAULT_SYMBOLS,
+        require_consent: bool = True,
     ) -> str:
-        """D44: generate and store a pending password BEFORE the account exists."""
-        if not self.create_account_allowed(domain):
+        """D44: generate and store a pending password BEFORE the account exists. ``require_consent=False`` is
+        for ``[accounts] auto_create`` runs (D44 reversed)."""
+        if require_consent and not self.create_account_allowed(domain):
             raise ConsentRequired(f"no recorded user consent to create an account on {domain}")
         pw = generate_password(length, symbols)
         self.save_credential(domain, email, pw, pending=True)

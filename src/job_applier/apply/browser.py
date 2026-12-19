@@ -6,13 +6,14 @@ resume -> list what is still empty -> screenshot -> ask for approval.
 
 The ONLY click on a submit control happens after ``approve()`` returns "submit",
 which the CLI wires to an explicit typed confirmation. Uses a dedicated browser
-profile, never your real Chrome. CAPTCHAs, logins and account creation stay manual.
+profile, never your real Chrome. CAPTCHAs are never solved; accounts are created automatically only when [accounts] auto_create is on (D44 reversed).
 """
 
 from __future__ import annotations
 
 import json
 import dataclasses
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,8 @@ from .extract_js import extract_script
 from .fields import FillPlan, FormField, FormSnapshot, parse_snapshot
 from .fill_js import fill_script
 from .handoff import HANDOFF_REASONS, Handoff
+
+log = logging.getLogger("job_applier")
 
 _REAL_CHROME_MARKERS = ("Google/Chrome", "google-chrome", "chromium")
 MIN_FORM_FIELDS = 3
@@ -845,6 +848,9 @@ def _handoff_cleared(page, why: str, acc: Summary) -> bool:
         if why in ("login", "consent"):
             text = page.title() + " " + _safe_text(page)[:1500]
             return not (_login_wall(page) or _OTP_PROMPT.search(text) or _BOT_WALL.search(text) or html_bot_wall(page))
+        if why == "verify":  # the page moved on by itself: signed in, or the application form is showing
+            text = page.title() + " " + _safe_text(page)[:1500]
+            return _locate_form(page) is not None or not (_login_wall(page) or _VERIFY_RE.search(text))
         if why == "needs_input":
             found = _locate_form(page)
             return found is not None and not _required_empty(found[0], found[1], set(acc.uploaded)) \
@@ -1204,6 +1210,10 @@ class LoginConfig:
     vault: object
     email: str
     name: str = ""
+    phone: str = ""
+    auto_create: bool = False  # D44 reversed: create the account, tick required terms, press Create (needs allowed)
+    allowed: bool = True
+    max_new_per_day: int = 30
 
 
 @dataclass
@@ -1385,8 +1395,14 @@ def _sign_in(ctx, page, login: LoginConfig, host: str, cred) -> _LoginOutcome:
         if state is not None:
             if state.note == "REJECTED":
                 login.vault.mark_rejected(host)
-                return _LoginOutcome(False, "login", f"{host} rejected the saved login; the saved credential was deleted (re-run ./run account-consent {host} to start over)")
+                tail = "a new account is created on the next visit" if login.auto_create else f"re-run ./run account-consent {host} to start over"
+                return _LoginOutcome(False, "login", f"{host} rejected the saved login; the saved credential was deleted ({tail})")
             if state.ok:
+                if getattr(cred, "pending", False):
+                    try:
+                        login.vault.confirm_account(host)
+                    except Exception:  # noqa: BLE001
+                        pass
                 try:
                     login.vault.save_session(host, _scope_state(ctx.storage_state(), host))
                 except Exception:  # noqa: BLE001
@@ -1442,14 +1458,411 @@ def _fill_account_form(page, login: LoginConfig, host: str) -> _LoginOutcome:
     return _LoginOutcome(False, "login", f"account form filled for {host}: tick the consent boxes and press Create yourself, then run ./run account-confirm {host}")
 
 
-def _login_attempt(ctx, page, login: LoginConfig, host: str) -> _LoginOutcome | None:
-    """Try the saved login or fill the account form for this host. None means: do nothing special (no consent,
-    no credential, unknown host), so the caller keeps the plain hand-off."""
-    if not host:
-        return None
+# ------------------------------------------------------- automatic account creation (D44 reversed, 2026-12-17)
+# Order of events: generate a password that fits the form's visible rules, SAVE IT TO THE KEYCHAIN, then fill,
+# tick required terms only, press Create and read the outcome. The password is typed into the page only; it is
+# never logged, never in a note, never in a screenshot of ours. CAPTCHAs are handed over, never solved.
+
+_NEVER_TICK = re.compile(
+    r"market|newsletter|promotion|promo\b|special offers?|receive[^.]{0,40}(e-?mails?|messages?|updates?|offers?|communications?|texts?)|"
+    r"(e-?mails?|updates?|news|offers?)[^.]{0,30}(from us|about (other|new|our|similar))|stay (in touch|informed|connected|up to date)|keep me (posted|informed|updated|in the loop)|"
+    r"share (my|your|the)?\s*(personal )?(data|information|details|profile|resume|cv)|(partners?|third[- ]parties|third parties|affiliates?|vendors?)\b|"
+    r"talent (community|network|pool)|join (our|the) (talent|community)|\bsms\b|text (messages?|alerts?)|whatsapp|"
+    r"job alerts?|opt[- ]?in|subscribe", re.I)
+_TERMS_LABEL = re.compile(
+    r"terms (of (use|service)|(and|&) conditions?|(and|&) privacy)|terms\b|privacy (policy|notice|statement)|"
+    r"\bi (agree|accept|have read|acknowledge|understand)\b|\bagree to\b|user agreement|candidate (agreement|privacy)", re.I)
+_CREATE_STRONG = re.compile(r"^\s*(create( an| my| your)?( new)? account|sign[\s-]?up|register( now)?|create|join( now)?)\s*$", re.I)
+_CREATE_WEAK = re.compile(r"^\s*continue( to (create|register|sign[\s-]?up)[\w ]{0,20})?\s*$", re.I)
+_NOT_CREATE = re.compile(r"\b(sign[\s-]?in|log[\s-]?in|with|using|via|google|linkedin|apple|facebook|indeed|microsoft)\b", re.I)
+_VERIFY_RE = re.compile(
+    r"verify your (e-?mail|account)|confirm your e-?mail|confirmation (link|e-?mail|code)|check your (e-?mail|inbox)|"
+    r"(sent|emailed)( you)? (a |an |the )?(verification|confirmation|code|link|e-?mail)|one[- ]time (code|password|passcode)|"
+    r"verification code|activate your account|activation (link|e-?mail)", re.I)
+_EXISTS_RE = re.compile(
+    r"already (exists|registered|in use|taken|been (registered|used))|an account with (this|that|the same) e-?mail|"
+    r"e-?mail (address )?(is )?already|user already exists|account already exists", re.I)
+_CREATED_RE = re.compile(r"(account|registration) (was |has been |is )?(successfully )?(created|successful|complete)|"
+                         r"created (your |the )?account|thank you for (registering|signing up)", re.I)
+_ERROR_JS = """() => {
+  const sel = '[role=alert], [aria-live=assertive], .error, .errors, .error-message, .invalid-feedback, .field-error, '
+    + '[class*=error i], [id*=error i], [data-automation-id*=error i], [class*=invalid i]';
+  const out = [];
+  for (const e of document.querySelectorAll(sel)) {
+    if (!(e.getClientRects().length)) continue;
+    const t = (e.innerText || '').trim();
+    if (t && t.length < 300 && !out.includes(t)) out.push(t);
+  }
+  return out.slice(0, 8);
+}"""
+_FIELDS_JS = """() => Array.from(document.querySelectorAll('input')).map((e, i) => {
+  const lab = (e.labels && e.labels[0] ? e.labels[0].innerText : '') || e.getAttribute('aria-label') || '';
+  return {i: i, type: (e.type || 'text').toLowerCase(), name: e.name || '', id: e.id || '', auto: e.autocomplete || '',
+          label: (lab + ' ' + (e.placeholder || '')).trim(), value: e.value || '',
+          visible: !!(e.getClientRects().length) && !e.disabled && !e.readOnly,
+          auto_id: e.getAttribute('data-automation-id') || ''};
+})"""
+_CHECKS_JS = """() => Array.from(document.querySelectorAll('input[type=checkbox], [role=checkbox]')).map((e, i) => {
+  let lab = (e.labels && e.labels[0] ? e.labels[0].innerText : '');
+  if (!lab) { const l = e.closest('label'); lab = l ? l.innerText : ''; }
+  if (!lab) lab = e.getAttribute('aria-label') || '';
+  if (!lab && e.getAttribute('aria-labelledby')) {
+    lab = e.getAttribute('aria-labelledby').split(' ').map(x => (document.getElementById(x) || {}).innerText || '').join(' ');
+  }
+  if (!lab && e.parentElement) lab = e.parentElement.innerText || '';
+  lab = lab.replace(/\\s+/g, ' ').trim().slice(0, 400);
+  const req = !!(e.required || e.getAttribute('aria-required') === 'true' || e.getAttribute('data-required') === 'true' || /\\*/.test(lab));
+  const lbl = e.closest('label');
+  const vis = !!(e.getClientRects().length) || !!(lbl && lbl.getClientRects().length) || e.getAttribute('role') === 'checkbox';
+  const checked = e.checked === true || e.getAttribute('aria-checked') === 'true';
+  return {i: i, label: lab, required: req, visible: vis, checked: checked};
+})"""
+_HINT_JS = """() => {
+  const pw = document.querySelector('input[type=password]');
+  if (!pw) return null;
+  let desc = '';
+  (pw.getAttribute('aria-describedby') || '').split(' ').forEach(id => { const d = document.getElementById(id); if (d) desc += ' ' + d.innerText; });
+  const form = pw.closest('form') || pw.parentElement;
+  return {pattern: pw.getAttribute('pattern') || '', minlength: pw.minLength > 0 ? pw.minLength : 0,
+          maxlength: pw.maxLength > 0 && pw.maxLength < 1000 ? pw.maxLength : 0,
+          text: ((pw.title || '') + ' ' + (pw.placeholder || '') + ' ' + desc + ' ' + (form ? form.innerText : '')).slice(0, 3000)};
+}"""
+
+
+def _scrub(text: str, *secrets: str) -> str:
+    """Page text made safe for a note: no password, no email address, no URL."""
+    out = text or ""
+    for sec in secrets:
+        if sec:
+            out = out.replace(sec, "***")
+    out = re.sub(r"\S+@\S+", "<email>", out)
+    out = re.sub(r"https?://\S+", "<url>", out)
+    return re.sub(r"\s+", " ", out).strip()[:140]
+
+
+def _consent_decision(label: str, required: bool) -> bool:
+    """Tick only a required box or a clear terms / privacy / 'I agree' box, and never marketing, data sharing,
+    talent community or SMS boxes (the never-list wins even over 'required')."""
+    text = (label or "").strip()
+    if _NEVER_TICK.search(text):
+        return False
+    return bool(required or _TERMS_LABEL.search(text))
+
+
+def _tick_consents(frame) -> tuple[int, int]:
+    """Tick the allowed boxes in this frame. Returns (ticked, left_unticked); labels are never logged."""
+    ticked = left = 0
+    try:
+        boxes = frame.evaluate(_CHECKS_JS)
+    except PlaywrightError:
+        return 0, 0
+    for b in boxes:
+        if not b.get("visible"):
+            continue
+        if b.get("checked"):
+            continue
+        if not _consent_decision(b.get("label", ""), bool(b.get("required"))):
+            left += 1
+            continue
+        loc = frame.locator('input[type=checkbox], [role=checkbox]').nth(b["i"])
+        try:
+            loc.check(timeout=3000)
+            ticked += 1
+        except Exception:  # noqa: BLE001 - a custom checkbox: a plain click on it, then on its label
+            try:
+                loc.click(timeout=3000, force=True)
+                ticked += 1
+            except Exception:  # noqa: BLE001
+                left += 1
+    return ticked, left
+
+
+def _fill_account_fields(frame, login: LoginConfig, password: str) -> bool:
+    """Name, email, phone, password and confirm-password from the profile. Returns False if a password box failed.
+    Text fields that already hold something are left alone (except email, which must match)."""
+    try:
+        fields = frame.evaluate(_FIELDS_JS)
+    except PlaywrightError:
+        return False
+    first, _, rest = (login.name or "").strip().partition(" ")
+    last = rest.strip().split(" ")[-1] if rest.strip() else ""
+    pw_seen, ok = 0, True
+    for f in fields:
+        if not f["visible"] or f["type"] in ("checkbox", "radio", "hidden", "submit", "button", "file", "image"):
+            continue
+        loc = frame.locator("input").nth(f["i"])
+        desc = " ".join((f["name"], f["id"], f["auto"], f["label"], f["auto_id"])).lower()
+        if f["type"] == "password":
+            pw_seen += 1
+            ok &= _fill_quiet(loc, password)  # first box = new password, later boxes = confirm
+            continue
+        if f["type"] == "email" or re.search(r"e-?mail|user ?name|login", desc):
+            if login.email:
+                _fill_quiet(loc, login.email)
+        elif f["value"]:
+            continue
+        elif f["type"] == "tel" or re.search(r"phone|mobile|\btel\b", desc):
+            if login.phone:
+                _fill_quiet(loc, login.phone)
+        elif re.search(r"first|given|fname|forename", desc):
+            if first:
+                _fill_quiet(loc, first)
+        elif re.search(r"last|family|surname|lname", desc):
+            if last:
+                _fill_quiet(loc, last)
+        elif re.search(r"\bname\b", desc) and not re.search(r"company|employer|school|user", desc):
+            if login.name:
+                _fill_quiet(loc, login.name)
+    return ok and pw_seen >= 1
+
+
+def _create_button(frame):
+    """The Create / Sign up / Register control (or, weaker, 'Continue'), never Sign In and never an SSO button."""
+    strong, weak = [], []
+    loc = frame.locator('button, input[type="submit"], input[type="button"], [role="button"], a[role="button"]')
+    for i in range(min(loc.count(), 60)):
+        item = loc.nth(i)
+        try:
+            if not item.is_visible():
+                continue
+            label = _control_label(item)
+            if not label or _NOT_CREATE.search(label) or _SUBMIT_REJECT.search(label):
+                continue
+            if _CREATE_STRONG.match(label):
+                strong.append(item)
+            elif _CREATE_WEAK.match(label):
+                weak.append(item)
+        except PlaywrightError:
+            continue
+    pool = strong or weak
+    near = [c for c in pool if _in_filled_form(c)]
+    return (near or pool or [None])[0]
+
+
+def _press_create(page, frame) -> bool:
+    for _ in range(4):  # the button can stay disabled until the form validates
+        btn = _create_button(frame)
+        if btn is not None:
+            try:
+                if btn.is_enabled():
+                    btn.click(timeout=5000)
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def _read_rules(frame):
+    from .vault import PasswordRules, parse_password_hints
+    try:
+        h = frame.evaluate(_HINT_JS)
+    except PlaywrightError:
+        h = None
+    if not h:
+        return PasswordRules()
+    return parse_password_hints(h.get("text", ""), pattern=h.get("pattern", ""),
+                                minlength=int(h.get("minlength") or 0), maxlength=int(h.get("maxlength") or 0))
+
+
+def _outcome_matches(rx, text: str, baseline: set[str]) -> bool:
+    return any(m.group(0).lower() not in baseline for m in rx.finditer(text))
+
+
+def _await_create_outcome(page, baseline: dict[str, set[str]]) -> tuple[str, str]:
+    """After Create: captcha | exists | verify | errors | success | success_signin | unknown, plus error text."""
+    for _ in range(LOGIN_WAIT_SECONDS * 2):
+        page.wait_for_timeout(500)
+        try:
+            text = _safe_text(page)[:4000]
+            if any(_has_captcha(f) for f in page.frames) or html_bot_wall(page) or \
+                    _outcome_matches(_CAPTCHA_TEXT, text, baseline["captcha"]):
+                return "captcha", ""
+            if _outcome_matches(_EXISTS_RE, text, baseline["exists"]):
+                return "exists", ""
+            if _outcome_matches(_VERIFY_RE, text, baseline["verify"]):
+                return "verify", ""
+            n_pw = len(_password_inputs(page))
+            if n_pw >= 2:
+                errs = []
+                for f in page.frames:
+                    try:
+                        errs += f.evaluate(_ERROR_JS)
+                    except PlaywrightError:
+                        continue
+                if errs:
+                    return "errors", " | ".join(errs)[:600]
+                continue
+            if n_pw == 1:
+                if _CREATED_RE.search(text):
+                    return "success_signin", ""
+                continue
+            return "success", ""
+        except PlaywrightError:
+            continue  # a page mid-navigation is "not yet"
+    return "unknown", ""
+
+
+def _baseline(page) -> dict[str, set[str]]:
+    try:
+        text = _safe_text(page)[:4000]
+    except PlaywrightError:
+        text = ""
+    return {k: {m.group(0).lower() for m in rx.finditer(text)}
+            for k, rx in (("captcha", _CAPTCHA_TEXT), ("exists", _EXISTS_RE), ("verify", _VERIFY_RE))}
+
+
+def _click_signin_link(page) -> bool:
+    """On a create-account view, follow the 'Sign In' link to the sign-in view (navigation only)."""
+    for frame in page.frames:
+        try:
+            loc = frame.locator('a, button, [role="button"], [data-automation-id="signInLink"]')
+            for i in range(min(loc.count(), 60)):
+                item = loc.nth(i)
+                if item.is_visible() and _SIGNIN_LABEL.match(_control_label(item)) and item.evaluate(
+                        "e => e.tagName === 'A' || !e.closest('form') || e.hasAttribute('data-automation-id') || e.type === 'button'"):
+                    item.click(timeout=5000)
+                    page.wait_for_timeout(1000)
+                    return True
+        except PlaywrightError:
+            continue
+    return False
+
+
+def _switch_and_sign_in(ctx, page, login: LoginConfig, host: str, cred, why: str) -> _LoginOutcome:
+    if _click_signin_link(page) and len(_password_inputs(page)) == 1:
+        log.info("account: %s on %s; signing in with the saved login", why, host)
+        return _sign_in(ctx, page, login, host, cred)
+    return _LoginOutcome(False, "login", f"{why} on {host} but the sign-in view was not found; sign in yourself")
+
+
+def _create_account(ctx, page, login: LoginConfig, host: str, wait, return_url: str) -> _LoginOutcome:
+    """Create the employer account completely (D44 reversed). ``wait(message, reason)`` hands a step to the owner
+    (captcha, verify) and returns when it clears; it raises NeedsHuman when the wait is over or not possible."""
+    from .vault import adjust_for_error, generate_for_rules, password_error_text
+    vault = login.vault
+    cred = vault.get_credential(host)
+    if cred is not None and not cred.pending:  # a working login is saved: use it, never create a second account
+        return _switch_and_sign_in(ctx, page, login, host, cred, "a saved login exists")
+    if vault.created_today() >= max(0, int(login.max_new_per_day)):
+        return _LoginOutcome(False, "login", f"daily limit of {login.max_new_per_day} new accounts reached "
+                             f"([accounts] max_new_per_day); create the account on {host} yourself or wait")
+    frame, pws = _wall_frame(page), _password_inputs(page)
+    if frame is None or len(pws) < 2:
+        return _LoginOutcome(False, "login", f"create-account form for {host} not recognised; create the account yourself")
+    reused = cred is not None and cred.email == login.email  # a pending password from an earlier visit
+    rules = _read_rules(frame)
+    password = cred.password if reused else generate_for_rules(rules)
+    if not reused:
+        vault.save_credential(host, login.email, password, pending=True)  # saved to the Keychain BEFORE any field is touched
+    log.info("account: credential saved to the Keychain before filling the form on %s", host)
+    if not _fill_account_fields(frame, login, password):
+        return _LoginOutcome(False, "login", f"could not fill the account form for {host}; the password is saved in the Keychain "
+                             f"(service job-applier:{host}); finish by hand")
+    ticked, left = _tick_consents(frame)
+    log.info("account: ticked %d required terms box(es), left %d unticked on %s", ticked, left, host)
+    if any(_has_captcha(f) for f in page.frames):  # a visible challenge before Create: the owner clears it, then we press
+        wait(f"CAPTCHA on the account form for {host}: complete it in the browser window", "captcha")
+    base = _baseline(page)
+    if not _press_create(page, frame):
+        return _LoginOutcome(False, "login", f"no Create Account button found on {host}; the form is filled and the password is "
+                             f"saved in the Keychain; press it yourself")
+    vault.record_creation(host)
+    log.info("account: pressed Create on %s", host)
+    retries, captcha_waits = 0, 0
+    state, detail = _await_create_outcome(page, base)
+    while True:
+        if state == "success":
+            vault.confirm_account(host)
+            _save_session_quiet(ctx, vault, host)
+            log.info("account: created and signed in on %s", host)
+            return _LoginOutcome(True)
+        if state == "success_signin":
+            vault.confirm_account(host)
+            c = vault.get_credential(host)
+            return _sign_in(ctx, page, login, host, c) if c is not None else _LoginOutcome(False, "login", f"account created on {host}; sign in yourself")
+        if state == "captcha":
+            if captcha_waits >= 1:
+                return _LoginOutcome(False, "captcha", f"CAPTCHA again on {host}; solve it yourself in the browser window")
+            captcha_waits += 1
+            wait(f"CAPTCHA after Create on {host}: solve it in the browser window", "captcha")
+            state, detail = _await_create_outcome(page, base)
+            continue
+        if state == "verify":
+            log.info("account: email verification needed on %s", host)
+            wait(f"Verify email for {host}: open the message the site sent you, then resume", "verify")
+            return _after_verify(ctx, page, login, host, return_url)
+        if state == "exists":
+            if reused and vault.get_credential(host) is not None:
+                return _switch_and_sign_in(ctx, page, login, host, vault.get_credential(host), "the account already exists")
+            vault.discard_pending(host)  # this run's password belongs to no account
+            return _LoginOutcome(False, "login", f"existing account on {host}, password unknown: reset it yourself "
+                                 "(a new account was not created)")
+        if state == "errors":
+            if retries >= 2:
+                return _LoginOutcome(False, "login", f"{host} kept rejecting the new account ({_scrub(detail, password)}); "
+                                     f"the last password is saved in the Keychain (service job-applier:{host}); finish by hand")
+            new_rules = adjust_for_error(rules, detail, len(password))
+            if new_rules == rules and not password_error_text(detail):
+                return _LoginOutcome(False, "login", f"the account form on {host} shows errors that are not about the password "
+                                     f"({_scrub(detail, password)}); fix it yourself")
+            retries += 1
+            rules = new_rules
+            password = generate_for_rules(rules)
+            vault.save_credential(host, login.email, password, pending=True)  # Keychain updated BEFORE the retry
+            log.info("account: validation errors on %s; retry %d with an adjusted password", host, retries)
+            frame = _wall_frame(page) or frame
+            if not _fill_account_fields(frame, login, password):
+                return _LoginOutcome(False, "login", f"could not refill the account form on {host}; password saved in the Keychain; finish by hand")
+            _tick_consents(frame)
+            base = _baseline(page)
+            if not _press_create(page, frame):
+                return _LoginOutcome(False, "login", f"could not press Create again on {host}; password saved in the Keychain; finish by hand")
+            state, detail = _await_create_outcome(page, base)
+            continue
+        return _LoginOutcome(False, "login", f"could not tell whether the account was created on {host}; check the page "
+                             f"(the password is saved in the Keychain, service job-applier:{host})")
+
+
+def _save_session_quiet(ctx, vault, host: str) -> None:
+    try:
+        vault.save_session(host, _scope_state(ctx.storage_state(), host))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _after_verify(ctx, page, login: LoginConfig, host: str, return_url: str) -> _LoginOutcome:
+    """The owner verified the email (or the page moved on): mark the account live, return to the job, sign in."""
     vault = login.vault
     try:
-        if not vault.create_account_allowed(host):
+        vault.confirm_account(host)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        page.goto(return_url, wait_until="domcontentloaded", timeout=30000)
+        _settle(page)
+    except Exception:  # noqa: BLE001
+        pass
+    n = len(_password_inputs(page))
+    if n == 1:
+        cred = vault.get_credential(host)
+        if cred is not None:
+            return _sign_in(ctx, page, login, host, cred)
+    if n == 0:
+        _save_session_quiet(ctx, vault, host)
+        return _LoginOutcome(True)
+    return _LoginOutcome(False, "login", f"{host} still shows the create-account form after verification; sign in yourself")
+
+
+def _login_attempt(ctx, page, login: LoginConfig, host: str, wait=None, return_url: str = "") -> _LoginOutcome | None:
+    """Try the saved login or the account form for this host. None means: do nothing special (not allowed, no
+    consent in the old mode, unknown host), so the caller keeps the plain hand-off."""
+    if not host or not login.allowed:
+        return None
+    vault = login.vault
+    auto = bool(login.auto_create and wait is not None)
+    try:
+        if not auto and not vault.create_account_allowed(host):
             return None
         n_pw = len(_password_inputs(page))  # one box = sign-in view; two or more = create-account form
         cred = vault.get_credential(host)
@@ -1457,10 +1870,14 @@ def _login_attempt(ctx, page, login: LoginConfig, host: str) -> _LoginOutcome | 
             if cred is not None and cred.email:
                 return _sign_in(ctx, page, login, host, cred)
             if _click_create_link(page) and len(_password_inputs(page)) >= 2:
-                return _fill_account_form(page, login, host)
+                return _create_account(ctx, page, login, host, wait, return_url or page.url) if auto else _fill_account_form(page, login, host)
             return None
         if n_pw >= 2:
+            if auto:
+                return _create_account(ctx, page, login, host, wait, return_url or page.url)
             return _fill_account_form(page, login, host)
+    except NeedsHuman:
+        raise
     except Exception as e:  # noqa: BLE001 - VaultError text carries no secrets; anything else: type only
         return _LoginOutcome(False, "login", f"saved-login step failed for {host} ({type(e).__name__}); sign in by hand")
     return None
@@ -1531,12 +1948,22 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         """Unattended: at a human step keep the page open and wait (hand-off); otherwise, or on expiry/skip, park it."""
         reason = reason or classify_assist(message)
         why = "consent" if "consent box" in message.lower() else reason
+        park = "login" if reason == "verify" else reason  # the queue has no 'verify' reason
         if hand is None or why not in HANDOFF_REASONS:
-            raise NeedsHuman(reason, message)
+            raise NeedsHuman(park, message)
         got = hand.wait(why, lambda: _handoff_cleared(page, why, acc), page_kind=_wall_kind(page))
         if got in ("expired", "skipped"):
             acc.notes.append(f"hand-off {got}: {message[:160]}")
-            raise NeedsHuman(reason, message)
+            raise NeedsHuman(park, message)
+
+    def human_step(message: str, reason: str) -> None:
+        """A step only the owner can do, with an explicit reason (account creation: captcha, verify)."""
+        if hand is not None:
+            _wait(message, reason)
+        elif unattended:
+            raise NeedsHuman("login" if reason == "verify" else reason, message)
+        else:
+            ask(message)
 
     if hand is not None:
         ask = _wait  # noqa: F811
@@ -1599,7 +2026,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                             continue
                 if vhost not in cred_tried:
                     cred_tried.add(vhost)
-                    outcome = _login_attempt(ctx, page, login, vhost)  # (b) saved credential / account form
+                    outcome = _login_attempt(ctx, page, login, vhost, human_step, url)  # (b) saved credential / account form
                     if outcome is not None and outcome.ok:
                         _settle(page)
                         continue

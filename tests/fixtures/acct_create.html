@@ -1,0 +1,42 @@
+<!doctype html><html><head><title>Create your account</title></head><body>
+<h1>Create Account</h1>
+<div id="hint">Use at least 12 characters with upper and lower case letters, a number and a symbol.</div>
+<form id="f" onsubmit="return false;">
+  <label for="fn">First Name</label><input id="fn" name="firstName" autocomplete="given-name">
+  <label for="ln">Last Name</label><input id="ln" name="lastName" autocomplete="family-name">
+  <label for="em">Email Address</label><input id="em" name="email" type="email">
+  <label for="ph">Mobile phone</label><input id="ph" name="phone" type="tel">
+  <label for="pw">Password</label><input id="pw" name="password" type="password">
+  <label for="vp">Confirm Password</label><input id="vp" name="confirmPassword" type="password">
+  <label><input id="terms" type="checkbox" required> I agree to the Terms of Use and Privacy Policy *</label>
+  <label><input id="priv" type="checkbox"> I have read the privacy notice</label>
+  <label><input id="mk" type="checkbox"> Send me promotional emails and special offers</label>
+  <label><input id="nl" type="checkbox"> Subscribe to our newsletter</label>
+  <label><input id="sh" type="checkbox"> Share my information with partner companies</label>
+  <label><input id="tc" type="checkbox"> Join our talent community</label>
+  <label><input id="sms" type="checkbox"> Text me job alerts by SMS</label>
+  <label><input id="rm" type="checkbox"> Remember me on this device</label>
+  <div id="err" role="alert"></div>
+  <button type="button" id="signup-google">Sign up with Google</button>
+  <button type="button" id="create">Create Account</button>
+</form>
+<a href="/signin">Sign In</a> <span>Already have an account?</span>
+<script>
+function $(i) { return document.getElementById(i); }
+$("create").addEventListener("click", function () {
+  var s = window.SCENARIO, pw = $("pw").value, box = $("err");
+  var state = {first: $("fn").value, last: $("ln").value, email: $("em").value, phone: $("ph").value, pw: pw, vp: $("vp").value,
+    terms: $("terms").checked, priv: $("priv").checked, mk: $("mk").checked, nl: $("nl").checked, sh: $("sh").checked,
+    tc: $("tc").checked, sms: $("sms").checked, rm: $("rm").checked};
+  fetch("/__record", {method: "POST", body: JSON.stringify(state), keepalive: true});
+  box.textContent = "";
+  if (!state.terms) { box.textContent = "You must accept the terms."; return; }
+  if (pw !== state.vp) { box.textContent = "Passwords do not match."; return; }
+  if (s === "pwlen" && pw.length > 16) { box.textContent = "Password must be at most 16 characters."; return; }
+  if (s === "captcha") { box.innerHTML = '<div class="g-recaptcha">Verify you are human</div>'; return; }
+  if (s === "verify") { document.body.innerHTML = "<h1>Almost there</h1><p>Check your inbox: we sent a confirmation link.</p>"; return; }
+  if (s === "exists") { box.textContent = "An account with this email already exists."; return; }
+  document.cookie = "sid=ok; path=/";
+  setTimeout(function () { location.href = "/job"; }, 150);
+});
+</script></body></html>

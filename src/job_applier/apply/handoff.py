@@ -23,7 +23,7 @@ from typing import Callable
 log = logging.getLogger("job_applier")
 
 POLL_SECONDS = 2.0
-HANDOFF_REASONS = frozenset({"login", "captcha", "consent", "needs_input"})  # human steps worth waiting for
+HANDOFF_REASONS = frozenset({"login", "captcha", "consent", "needs_input", "verify"})  # human steps worth waiting for; verify = emailed link/code (D44 reversed)
 STATUSES = ("waiting", "resumed", "expired", "skipped")
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]")
 

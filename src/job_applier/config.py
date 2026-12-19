@@ -135,6 +135,15 @@ class HandoffSettings:
 
 
 @dataclass
+class AccountsSettings:
+    """Employer accounts. ``auto_create`` supersedes the per-host ``account-consent`` prompt (D44 reversed by the owner,
+    2026-12-17): the tool creates the account, saves the generated password to the Keychain first and signs in later."""
+    allowed: bool = True  # false = never touch sign-in or create-account forms
+    auto_create: bool = True
+    max_new_per_day: int = 30  # safety brake: new-account attempts per rolling 24 h
+
+
+@dataclass
 class ResumeSettings:
     # Off by default in code so tests and library use are unaffected; the shipped
     # config/settings.toml turns it on.
@@ -173,6 +182,23 @@ class AutoSettings:
 
 
 @dataclass
+class ScoringSettings:
+    """Whether the AI score decides anything. In code the defaults keep the old behaviour (library use and tests);
+    the shipped config/settings.toml sets gate = false and enabled = false."""
+
+    gate: bool = True  # true: only FIT / STRETCH jobs are tailored and queued; false: every job that passed the rules
+    enabled: bool = True  # false: the daily run makes no scoring calls (`./run score` still works on request)
+
+
+@dataclass
+class PaceSettings:
+    """How fast new jobs are tailored when the score does not gate (see pipeline/tailor_queue.py)."""
+
+    max_tailored_per_day: int = 40  # new packets per local day (0 = no cap)
+    max_queued_unreviewed: int = 120  # pause new tailoring while this many items wait for you (0 = never pause)
+
+
+@dataclass
 class BoardsSettings:
     """Daily self-healing of job-board sources (``job_applier.boards``). Off in code; the shipped settings.toml turns it on."""
 
@@ -202,10 +228,13 @@ class Settings:
     email: EmailSettings = field(default_factory=EmailSettings)
     notify: NotifySettings = field(default_factory=NotifySettings)
     handoff: HandoffSettings = field(default_factory=HandoffSettings)
+    accounts: AccountsSettings = field(default_factory=AccountsSettings)
     resume: ResumeSettings = field(default_factory=ResumeSettings)
     guidance: GuidanceSettings = field(default_factory=GuidanceSettings)
     auto: AutoSettings = field(default_factory=AutoSettings)
     boards: BoardsSettings = field(default_factory=BoardsSettings)
+    scoring: ScoringSettings = field(default_factory=ScoringSettings)
+    pace: PaceSettings = field(default_factory=PaceSettings)
 
     def path(self, rel: str) -> Path:
         """Resolve a path from settings relative to the project root."""
@@ -252,10 +281,13 @@ def load_settings(root: Path | None = None) -> Settings:
         email=from_dict(EmailSettings, raw.get("email", {}), path="email"),
         notify=from_dict(NotifySettings, raw.get("notify", {}), path="notify"),
         handoff=from_dict(HandoffSettings, raw.get("handoff", {}), path="handoff"),
+        accounts=from_dict(AccountsSettings, raw.get("accounts", {}), path="accounts"),
         resume=from_dict(ResumeSettings, raw.get("resume", {}), path="resume"),
         guidance=from_dict(GuidanceSettings, raw.get("guidance", {}), path="guidance"),
         auto=from_dict(AutoSettings, raw.get("auto", {}), path="auto"),
         boards=from_dict(BoardsSettings, raw.get("boards", {}), path="boards"),
+        scoring=from_dict(ScoringSettings, raw.get("scoring", {}), path="scoring"),
+        pace=from_dict(PaceSettings, raw.get("pace", {}), path="pace"),
     )
 
 

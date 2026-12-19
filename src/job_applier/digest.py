@@ -54,6 +54,7 @@ def build_digest(
     since: str,
     today: str,
     extra_sections: list[tuple[str, list[str]]] | None = None,
+    pace: dict | None = None,
 ) -> str:
     names: dict[str, str] = {}
 
@@ -65,8 +66,12 @@ def build_digest(
 
     out: list[str] = [f"# Job digest {today}", ""]
 
+    if pace:  # the score does not gate: say what is passing the rules and what is waiting
+        from .pipeline.tailor_queue import summary_text
+
+        out += ["## Tailoring", "", f"- {summary_text(pace)}", ""]
     scored = db.list_jobs(stages=[Stage.SCORED], since=since)
-    out += ["## Top matches", ""]
+    out += ["## Scored matches (optional ranking)" if pace else "## Top matches", ""]
     any_match = False
     for tier, label in ((Tier.FIT, "Fit"), (Tier.STRETCH, "Stretch")):
         group = [s for s in scored if s.tier == tier]
@@ -83,7 +88,7 @@ def build_digest(
     filtered = len(db.list_jobs(stages=[Stage.FILTERED_OUT], since=since))
     out += [
         "## Pipeline", "",
-        f"- Waiting for scoring: {waiting}",
+        (f"- Passed rules, not scored: {waiting}" if pace else f"- Waiting for scoring: {waiting}"),
         f"- Newly filtered out: {filtered}",
         "",
     ]
@@ -168,7 +173,12 @@ def notify_local(settings: Settings, text: str, today: str, digest_path: Path) -
     fit = sum(1 for _ in _section_lines(text, "Fit"))
     stretch = sum(1 for _ in _section_lines(text, "Stretch"))
     problems = len([l for l in _section_lines(text, "Fetch problems")])
-    summary = f"{fit} Fit, {stretch} Stretch new; {problems} fetch problem(s)"
+    tailoring = [l[2:] for l in _section_lines(text, "Tailoring")]
+    if tailoring:
+        tiers = f"; {fit} Fit, {stretch} Stretch scored" if fit or stretch else ""
+        summary = f"{tailoring[0]}{tiers}; {problems} fetch problem(s)"
+    else:
+        summary = f"{fit} Fit, {stretch} Stretch new; {problems} fetch problem(s)"
     status = settings.path(cfg.status_file)
     status.parent.mkdir(parents=True, exist_ok=True)
     status.write_text(f"# Job applier status {today}\n\n{summary}\n\nFull digest: {digest_path}\n\n{text}", encoding="utf-8")

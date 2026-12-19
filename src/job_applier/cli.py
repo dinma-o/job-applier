@@ -412,6 +412,9 @@ def cmd_list(ctx: Context) -> int:
     if ctx.args.tier:
         jobs = [j for j in jobs if j.tier and j.tier.value in ctx.args.tier]
     names = {c.company_id: c.name for c in ctx.db.list_companies(active_only=False)}
+    scoring = getattr(getattr(ctx, "settings", None), "scoring", None)
+    if scoring is not None and not scoring.gate and not every and not ctx.args.stage:
+        return _list_eligible(ctx, jobs, names)
     rows = [
         [job_ref(j.job.job_id), j.tier.value if j.tier else "",
          f"{j.match_pct:.0%}" if j.match_pct is not None else "",
@@ -420,6 +423,26 @@ def cmd_list(ctx: Context) -> int:
     ]
     _print_table(["ref", "tier", "match", "company", "title", "location", "stage"], rows)
     print(f"\n{len(rows)} of {len(jobs)} shown")
+    return 0
+
+
+def _list_eligible(ctx: Context, jobs, names: dict) -> int:
+    """Score gate off: the jobs that will be tailored, in tailoring order, with 'ready to tailor / tailored / queued'."""
+    from .pipeline import tailor_queue as tq
+
+    if not ctx.args.stage and not ctx.args.all:  # default view: only what passed the rules (and has a description)
+        jobs = tq.eligible(ctx.db, ctx.criteria(), log_skips=False)
+    else:
+        prio = {c.company_id: c.priority for c in ctx.db.list_companies(active_only=False)}
+        jobs = sorted(jobs, key=lambda s: tq.order_key(s, prio.get(s.job.company_id, "") or ""))
+    if ctx.args.tier:
+        jobs = [j for j in jobs if j.tier and j.tier.value in ctx.args.tier]
+    rows = [[job_ref(j.job.job_id), tq.label_of(ctx.db, j), j.tier.value if j.tier else "",
+             f"{j.match_pct:.0%}" if j.match_pct is not None else "",
+             names.get(j.job.company_id, j.job.company_id), j.job.title, j.job.location]
+            for j in jobs[: ctx.args.limit]]
+    _print_table(["ref", "status", "tier", "match", "company", "title", "location"], rows)
+    print(f"\n{len(rows)} of {len(jobs)} shown; {tq.pace(ctx.db, ctx.settings).line()}")
     return 0
 
 
@@ -524,7 +547,15 @@ def _run_digest(ctx: Context, *, since: str | None, extra, email: bool) -> None:
 
     today = _today()
     since = since or (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0).isoformat()
-    text = build_digest(ctx.db, since=since, today=today, extra_sections=extra)
+    pace = None
+    if not ctx.settings.scoring.gate:
+        try:
+            from .pipeline import tailor_queue
+
+            pace = tailor_queue.counts(ctx.db, ctx.settings, ctx.criteria())
+        except Exception as e:  # noqa: BLE001 - the digest must not fail on a count
+            print(f"Tailoring counts skipped: {type(e).__name__}")
+    text = build_digest(ctx.db, since=since, today=today, extra_sections=extra, pace=pace)
     path = write_digest(text, ctx.settings, today)
     print(f"Digest written: {path}")
     if notify_local(ctx.settings, text, today, path):
@@ -554,6 +585,27 @@ def cmd_daily(ctx: Context) -> int:
     if empties:
         extra.append(("Companies with consecutive empty fetches (count only, no network)",
                       [f"{c}: {n} in a row" for c, n in empties]))
+    _run_daily_score(ctx, extra)
+    _run_sync(ctx)
+    _run_digest(ctx, since=started, extra=extra, email=False)
+    _run_dashboard(ctx, notify=True)
+    _notify_iphone(ctx)
+    return 0
+
+
+def _run_daily_score(ctx: Context, extra: list[tuple[str, list[str]]]) -> None:
+    """The daily scoring step. With [scoring] enabled = false it makes no model call (it only reads descriptions)."""
+    if not ctx.settings.scoring.enabled:
+        print("Scoring is off ([scoring] enabled = false); `./run score` ranks jobs when you want it.")
+        try:
+            from .pipeline.ingest import enrich_missing
+
+            got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run)
+            extra.append(("Job descriptions", [f"fetched {got} that were missing",
+                                               f"{still} still unavailable: these are not tailored until they load"]))
+        except Exception as e:  # noqa: BLE001 - never stop the digest
+            print(f"Description fetch skipped: {type(e).__name__}")
+        return
     try:
         score_report = _run_score(ctx, limit=ctx.args.score_limit)
         _print_score_report(score_report)
@@ -566,11 +618,6 @@ def cmd_daily(ctx: Context) -> int:
     except LLMError as e:  # e.g. cloud provider blocked or Ollama not running: still sync + digest
         print(f"Scoring skipped: {e}")
         extra.append(("Scoring skipped", [str(e)]))
-    _run_sync(ctx)
-    _run_digest(ctx, since=started, extra=extra, email=False)
-    _run_dashboard(ctx, notify=True)
-    _notify_iphone(ctx)
-    return 0
 
 
 def _run_board_repair(ctx, extra: list[tuple[str, list[str]]] | None = None):
@@ -804,6 +851,8 @@ def _select_for_apply(ctx: Context):
             states.append(st)
     else:
         min_match = ctx.args.min_match if ctx.args.min_match is not None else s.auto.min_match_pct
+        if not s.scoring.gate:
+            _enrich_and_report_pace(ctx)
         states = aa.select_jobs(ctx.db, s, min_match=min_match, limit=ctx.args.limit or s.auto.max_per_run,
                                 max_years=getattr(ctx.criteria(), "max_required_years", 0), criteria=ctx.criteria())
         if getattr(ctx.args, "unattended", False):
@@ -822,6 +871,21 @@ def _select_for_apply(ctx: Context):
                 print(f"  {capped} failed job(s) skipped: already tried {cap} times "
                       "(`./run review --requeue <ref>` to reset one).")
     return states
+
+
+def _enrich_and_report_pace(ctx: Context) -> None:
+    """Score gate off: read the descriptions that are missing (existing enrichment) before choosing, then say
+    how the daily pace stands. A job still without a description is skipped (logged), never tailored."""
+    from .pipeline import tailor_queue
+    from .pipeline.ingest import enrich_missing
+
+    try:
+        got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run)
+        if got or still:
+            print(f"Descriptions: fetched {got} missing, {still} still unavailable (those are skipped)")
+    except Exception as e:  # noqa: BLE001 - a failed fetch must not stop the jobs that already have text
+        print(f"Description fetch skipped: {type(e).__name__}")
+    print(tailor_queue.pace(ctx.db, ctx.settings).line())
 
 
 def _drop_closed(ctx: Context, states):
@@ -855,7 +919,8 @@ def _prepare_for(ctx: Context, state, llm, *, reuse: bool):
     """Reuse the packet and resume already on disk when asked; otherwise build them."""
     from . import autoapply as aa
 
-    if reuse:
+    if reuse or (not ctx.settings.scoring.gate and not getattr(ctx.args, "regenerate", False)):
+        # score gate off: a job already tailored is never redone
         found = aa.load_prepared(ctx.db, state, ctx.settings, ctx.profile())
         if found is not None:
             print("  reusing prepared packet and resume (use `review --regenerate` to rebuild)")
@@ -1154,6 +1219,12 @@ def cmd_autoapply(ctx: Context) -> int:
     """Packet + critique + named resume + browser fill; you approve each submission."""
     states = _select_for_apply(ctx)
     if not states:
+        if not ctx.settings.scoring.gate:
+            from .pipeline import tailor_queue
+
+            pc = tailor_queue.pace(ctx.db, ctx.settings)
+            print(f"No jobs to tailor now ({pc.line()}). Jobs that passed the rules are tailored newest first.")
+            return 0
         print("No eligible jobs (FIT, not applied). Run `./run score` first, or pass refs.")
         return 0
     return _apply_all(ctx, states, unattended=bool(ctx.args.unattended))
@@ -1210,7 +1281,11 @@ def _login_config(ctx: Context):
     from .apply.vault import Vault
     try:
         prof = ctx.profile()
-        return LoginConfig(vault=Vault(ctx.settings.data_dir), email=prof.email or "", name=prof.name or "")
+        acct = getattr(ctx.settings, "accounts", None)  # [accounts] auto_create supersedes per-host consent (D44 reversed)
+        return LoginConfig(vault=Vault(ctx.settings.data_dir), email=prof.email or "", name=prof.name or "",
+                           phone=getattr(prof, "phone", "") or "",
+                           auto_create=bool(acct and acct.auto_create), allowed=bool(acct.allowed) if acct else True,
+                           max_new_per_day=int(acct.max_new_per_day) if acct else 30)
     except Exception:  # noqa: BLE001 - no profile: no saved-login help, the plain hand-off still works
         return None
 
@@ -1239,7 +1314,7 @@ def cmd_accounts(ctx: Context) -> int:
     creds = {c["domain"]: c for c in st["credentials"]}
     hosts = sorted(set(st["consent"]) | set(creds) | set(st["sessions"]))
     if not hosts:
-        print("no employer accounts yet; allow one with ./run account-consent <host>")
+        print("no employer accounts yet; they are created automatically when a site asks (settings [accounts] auto_create)")
         return 0
     print(f"  {'host':44} {'consent':8} {'login':10} session")
     for h in hosts:
@@ -1250,6 +1325,8 @@ def cmd_accounts(ctx: Context) -> int:
 
 
 def cmd_account_consent(ctx: Context) -> int:
+    # Compatibility only: [accounts] auto_create = true (the default) supersedes per-host consent (D44 reversed).
+    # This still records consent, which matters only when auto_create is switched off.
     from .apply.vault import Vault
     try:
         host, was_url = _account_host(ctx.args.host)

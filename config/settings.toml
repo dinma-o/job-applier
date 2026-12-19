@@ -151,6 +151,17 @@ browser_profile = "data/browser-profile"   # dedicated profile; never your real 
 max_per_run = 10               # applications opened per run
 max_attempts = 3               # unattended runs stop retrying a failed job after this many tries
 
+[scoring]
+# The AI score no longer decides what gets tailored (owner decision 2026-12-17). Every job that passes the rule
+# filter (Canada, title include list, seniority, years, date floor) and has a description is tailored and queued.
+gate = false      # true = old behaviour: only FIT / STRETCH jobs (see [auto] thresholds) are tailored and queued
+enabled = false   # false = the daily run makes no scoring calls; `./run score` still ranks on request
+
+[pace]
+# Assumption A17: the owner has not picked a number; 40 a day is a placeholder to change.
+max_tailored_per_day = 40      # new tailored packets per day, newest jobs first (0 = no cap)
+max_queued_unreviewed = 120    # pause new tailoring while this many ready_to_review/needs_human items wait for you (0 = never)
+
 [boards]
 # Daily self-healing of job-board sources. EVERY company gets a board status each run (confirmed / repaired / no_openings /
 # unresolved). Companies whose fetch failed, stays empty or has no ATS are repaired every day: find the real board,
@@ -172,3 +183,12 @@ max_retry_seconds = 60        # cap on back-off per search call
 # alerts your iPhone and waits instead of closing the page. Jobs run one at a time. Nothing is ever submitted.
 enabled = false
 wait_minutes = 30              # after this the job is parked as needs_human and the browser closes
+
+[accounts]
+# D44 reversed (2026-12-17): the tool creates employer accounts itself. It saves a generated password to the macOS
+# Keychain FIRST, fills the form, ticks only required terms/privacy boxes (never marketing or data-sharing), presses
+# Create, and signs in on later visits. auto_create supersedes the per-host `account-consent` prompt (those commands
+# still work for compatibility). It never solves CAPTCHAs; email verification is handed to you by phone alert.
+allowed = true
+auto_create = true
+max_new_per_day = 30           # safety brake: stop creating accounts after this many attempts in 24 h
