@@ -99,13 +99,15 @@ class CheckListingTests(unittest.TestCase):
             mkjob(location="New York City"),
             mkjob(location="Remote - US"),
             mkjob(location="Anywhere", remote=Remote.REMOTE),  # remote job, "remote" allowed
-            mkjob(location=""),  # cannot tell: do not drop
-            mkjob(location="2 Locations"),  # Workday placeholder: cannot tell
             mkjob(location="San Francisco; Toronto, Canada"),
         ]
         for job in ok:
             with self.subTest(location=job.location):
                 self.assertEqual(self.check(job, crit), (True, ""))
+        for loc in ("", "2 Locations"):  # cannot tell: provisional, never a pass
+            ok_, reason = self.check(mkjob(location=loc), crit)
+            self.assertFalse(ok_)
+            self.assertTrue(reason.startswith("location unconfirmed"), reason)
         ok_, reason = self.check(mkjob(location="Berlin, Germany"), crit)
         self.assertFalse(ok_)
         self.assertEqual(reason, "location 'Berlin, Germany' not in allowed list")
@@ -131,13 +133,16 @@ class CheckListingTests(unittest.TestCase):
             ("Remote - Canada", Remote.REMOTE), ("Canada (Remote)", Remote.REMOTE), ("Remote, ON", Remote.REMOTE),
             ("Montréal, QC", Remote.UNKNOWN), ("Calgary, Alberta", Remote.ONSITE),
             ("Remote (US or Canada)", Remote.REMOTE), ("Waterloo", Remote.ONSITE),
-            ("San Francisco; Toronto, Canada", Remote.HYBRID), ("", Remote.UNKNOWN), ("2 Locations", Remote.UNKNOWN),
+            ("San Francisco; Toronto, Canada", Remote.HYBRID), ("London, ON", Remote.HYBRID),
+            ("Victoria, BC", Remote.ONSITE), ("Kingston", Remote.ONSITE), ("Red Deer, Alberta", Remote.ONSITE),
         ]
         drops = [
             ("Remote", Remote.REMOTE), ("Remote - US", Remote.REMOTE), ("Remote, United States", Remote.REMOTE),
             ("Anywhere", Remote.REMOTE), ("New York, NY", Remote.HYBRID), ("San Francisco, CA", Remote.ONSITE),
             ("London, United Kingdom", Remote.ONSITE), ("Amsterdam, NL", Remote.ONSITE),
             ("Bratislava, SK", Remote.ONSITE), ("Seattle, WA - on-site", Remote.ONSITE),
+            ("London", Remote.ONSITE), ("Victoria, Australia", Remote.ONSITE), ("Cambridge, MA", Remote.ONSITE),
+            ("Richmond, VA", Remote.ONSITE),
         ]
         for loc, remote in passes:
             with self.subTest(passes=loc):

@@ -28,7 +28,7 @@ from ..fetchers.browser import BrowserFallbackFetcher, start_shared_renderer, st
 from ..fetchers.registry import get_fetcher
 from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, QueueStatus, Stage
 from ..net import HttpClient
-from .filter import check_description, check_listing, location_ok, rule_block
+from .filter import check_description, evaluate, listing_stage, location_status, reason_code, rule_block
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +42,8 @@ class IngestReport:
     closed_jobs: int = 0
     passed_filter: int = 0
     filtered_out: int = 0
+    provisional: int = 0  # location missing or a placeholder: stored, not counted
+    refiltered: int = 0  # re-seen jobs whose title/location/description changed and were re-judged
     enriched: int = 0
     enrich_rate_limited: int = 0  # descriptions skipped on HTTP 429; retried on the next run
     dropped_location: int = 0
@@ -56,9 +58,11 @@ class IngestReport:
         lines = [
             f"Companies fetched OK: {self.companies_ok}",
             f"New jobs: {self.new_jobs}, closed jobs: {self.closed_jobs}",
-            f"Filter: {self.passed_filter} passed, {self.filtered_out} filtered out"
-            f" ({self.enriched} descriptions fetched)",
+            f"Filter: {self.passed_filter} passed, {self.filtered_out} filtered out, "
+            f"{self.provisional} location unconfirmed ({self.enriched} descriptions fetched)",
         ]
+        if self.refiltered:
+            lines.append(f"Re-judged after a content change: {self.refiltered}")
         if self.enrich_rate_limited:
             lines.append(f"Descriptions rate limited (HTTP 429), left for the next run: {self.enrich_rate_limited}")
         if self.dropped_location:
@@ -321,7 +325,7 @@ def _apply_fetched(
 
     # Jobs outside the allowed locations are never stored. ``jobs`` stays whole for the
     # canary checks and for mark_missing, so nothing is closed by mistake.
-    storable = [j for j in jobs if location_ok(j, criteria)]
+    storable = [j for j in jobs if location_status(j, criteria) != "out"]  # provisional ones are stored
     report.dropped_location += len(jobs) - len(storable)
     new_ids, _ = db.upsert_seen_jobs(storable, now=_iso(now))
     closed: list[str] = []
@@ -345,49 +349,95 @@ def _apply_fetched(
 
 
 def _triage_company(db, http, criteria, fetcher, company, now, report, enrich_pool) -> None:
-    """NEW -> FILTERED_OUT or PASSED_FILTER. Descriptions are downloaded (in parallel) only for jobs that
-    already pass the cheap title/location rules."""
-    pending: list[JobState] = []
+    """NEW -> FILTERED_OUT, PROVISIONAL or PASSED_FILTER. Descriptions are downloaded (in parallel) only for jobs
+    that already pass the cheap title/location rules (a missing location may be filled in by the detail page).
+    Then jobs re-seen with changed content are re-judged (``_refilter_changed``)."""
+    pending: list[tuple[JobState, Stage, str]] = []
     for state in db.list_jobs(stages=[Stage.NEW], company_id=company.company_id):
         job = state.job
-        ok, reason = check_listing(job, criteria, now=now)
-        if ok and not job.description_text and hasattr(fetcher, "enrich"):
-            pending.append(state)
+        stage, reason = listing_stage(job, criteria, now=now)
+        if stage != Stage.FILTERED_OUT and not job.description_text and hasattr(fetcher, "enrich"):
+            pending.append((state, stage, reason))
         else:
-            _settle(db, criteria, job, ok, reason, report)
-    if not pending:
-        return
+            _settle(db, criteria, job, stage, reason, report)
+    if pending:
+        def work(item):
+            try:
+                return fetcher.enrich(item[0].job, company, http), None
+            except Exception as e:
+                return None, e
 
-    def work(state: JobState):
-        try:
-            return fetcher.enrich(state.job, company, http), None
-        except Exception as e:
-            return None, e
-
-    results = list(enrich_pool.map(work, pending)) if enrich_pool is not None else [work(s) for s in pending]
-    for state, (enriched, err) in zip(pending, results):
-        job = state.job
-        if err is not None:
-            if isinstance(err, RateLimitedError):
-                report.enrich_rate_limited += 1  # not a permanent failure: enrich_missing/next run retries it
-            log.warning("enrich failed for %s: %s", job.job_id, err)
-            _settle(db, criteria, job, True, "", report)  # keep the job; it still passes on list data
-            continue
-        db.upsert_seen_jobs([enriched], now=_iso(now))  # preserves stage
-        report.enriched += 1
-        ok, reason = check_listing(enriched, criteria, now=now)  # detail data can carry a better location
-        _settle(db, criteria, enriched, ok, reason, report)
+        results = list(enrich_pool.map(work, pending)) if enrich_pool is not None else [work(p) for p in pending]
+        for (state, stage0, reason0), (enriched, err) in zip(pending, results):
+            job = state.job
+            if err is not None:
+                if isinstance(err, RateLimitedError):
+                    report.enrich_rate_limited += 1  # not a permanent failure: enrich_missing/next run retries it
+                log.warning("enrich failed for %s: %s", job.job_id, err)
+                _settle(db, criteria, job, stage0, reason0, report)  # keep the job; judged on list data
+                continue
+            db.upsert_seen_jobs([enriched], now=_iso(now))  # preserves stage
+            report.enriched += 1
+            stage, reason = listing_stage(enriched, criteria, now=now)  # detail data can carry a better location
+            _settle(db, criteria, enriched, stage, reason, report)
+    _refilter_changed(db, criteria, now, report, company_id=company.company_id)
 
 
-def _settle(db, criteria, job: Job, ok: bool, reason: str, report: IngestReport) -> None:
-    if ok:
-        ok, reason = check_description(job, criteria)
-    if ok:
-        db.set_stage(job.job_id, Stage.PASSED_FILTER)
+def _settle(db, criteria, job: Job, stage: Stage, reason: str, report: IngestReport) -> None:
+    if stage != Stage.FILTERED_OUT:
+        ok, dreason = check_description(job, criteria)
+        if not ok:
+            stage, reason = Stage.FILTERED_OUT, dreason
+    db.set_stage(job.job_id, stage, filter_reason=reason)
+    if stage == Stage.PASSED_FILTER:
         report.passed_filter += 1
+    elif stage == Stage.PROVISIONAL:
+        report.provisional += 1
     else:
-        db.set_stage(job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
         report.filtered_out += 1
+
+
+def _late_block(job: Job, criteria: Criteria) -> str:
+    """Reason a SCORED / SHORTLISTED job must leave the counted list: the seniority rule, or a location that has
+    moved out of Canada ('' when it stays). A missing location does not demote a job already scored."""
+    if reason := rule_block(job, criteria):
+        return reason
+    if location_status(job, criteria) == "out":
+        return f"location '{job.location}' not in allowed list"
+    return ""
+
+
+def _refilter_changed(db, criteria, now, report: IngestReport | None = None, *, company_id: str | None = None) -> int:
+    """Re-judge open jobs whose title, location or description changed since the rules last saw them (not only
+    Stage.NEW). A job that now fails leaves the counted list; one scored/shortlisted job keeps its score and
+    queue row is skipped. Applied / skipped jobs and forced shortlists are only unflagged."""
+    n = 0
+    for state in db.jobs_needing_refilter():
+        job = state.job
+        if company_id and job.company_id != company_id:
+            continue
+        if state.stage in (Stage.FILTERED_OUT, Stage.PASSED_FILTER, Stage.PROVISIONAL):
+            stage, reason = evaluate(job, criteria, now=now)
+            if stage != state.stage or reason != state.filter_reason:
+                db.set_stage(job.job_id, stage, filter_reason=reason)
+                n += 1
+        elif state.stage in _LATE_STAGES and not state.filter_reason.startswith(FORCED_PREFIX):
+            if reason := _late_block(job, criteria):
+                db.set_stage(job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
+                _skip_queue(db, job.job_id)
+                n += 1
+        db.clear_needs_refilter(job.job_id)
+    if report is not None:
+        report.refiltered += n
+    return n
+
+
+def _skip_queue(db, job_id: str) -> int:
+    q = db.get_queue(job_id)
+    if q is not None and q["status"] not in (QueueStatus.SUBMITTED, QueueStatus.SKIPPED):
+        db.set_queue(job_id, QueueStatus.SKIPPED, reason=q["reason"], detail=RULE_NOTE)
+        return 1
+    return 0
 
 
 RULE_NOTE = "excluded by title rule"
@@ -402,6 +452,9 @@ class RefilterResult:
     # old stage -> job ids the seniority rule newly excludes (scored / shortlisted, plus passed_filter)
     newly_excluded: dict[str, list[str]] = field(default_factory=dict)
     queue_skipped: int = 0
+    provisional: int = 0  # location unconfirmed (stored, not counted)
+    codes: dict[str, int] = field(default_factory=dict)  # reject code -> filtered-out jobs now
+    newly_by_code: dict[str, int] = field(default_factory=dict)  # reject code -> jobs newly excluded by this run
 
 
 def refilter_detail(
@@ -409,39 +462,44 @@ def refilter_detail(
 ) -> RefilterResult:
     """Re-run the rules on every open job that has not been applied to. ``dry_run`` writes nothing.
 
-    FILTERED_OUT / PASSED_FILTER jobs get the full listing + description check. SCORED / SHORTLISTED jobs
+    FILTERED_OUT / PASSED_FILTER / PROVISIONAL jobs get the full listing + description check. SCORED / SHORTLISTED jobs
     (including their FIT/STRETCH tier and queue row) get the seniority rule (title and required years): a
     newly excluded one moves to FILTERED_OUT with the reason; its row and score are kept and an apply_queue
     row (unless already submitted) is marked skipped. A job the owner shortlisted with --force is left alone.
     """
     now = now or datetime.now(timezone.utc)
     res = RefilterResult()
-    for state in db.list_jobs(stages=[Stage.FILTERED_OUT, Stage.PASSED_FILTER]):
-        ok, reason = check_listing(state.job, criteria, now=now)
-        if ok:
-            ok, reason = check_description(state.job, criteria)
-        stage = Stage.PASSED_FILTER if ok else Stage.FILTERED_OUT
+    for state in db.list_jobs(stages=[Stage.FILTERED_OUT, Stage.PASSED_FILTER, Stage.PROVISIONAL]):
+        stage, reason = evaluate(state.job, criteria, now=now)
         if not dry_run and (stage != state.stage or reason != state.filter_reason):
             db.set_stage(state.job.job_id, stage, filter_reason=reason)
-        if not ok and state.stage == Stage.PASSED_FILTER:
+        if stage == Stage.FILTERED_OUT and state.stage in (Stage.PASSED_FILTER, Stage.PROVISIONAL):
             res.newly_excluded.setdefault(state.stage.value, []).append(state.job.job_id)
-        res.passed += ok
-        res.filtered += not ok
+        res.passed += stage == Stage.PASSED_FILTER
+        res.provisional += stage == Stage.PROVISIONAL
+        res.filtered += stage == Stage.FILTERED_OUT
+        if stage == Stage.FILTERED_OUT:
+            code = reason_code(reason)
+            res.codes[code] = res.codes.get(code, 0) + 1
+            if state.stage != Stage.FILTERED_OUT or reason_code(state.filter_reason) != code:
+                res.newly_by_code[code] = res.newly_by_code.get(code, 0) + 1
     for state in db.list_jobs(stages=_LATE_STAGES):
         if state.filter_reason.startswith(FORCED_PREFIX):
             continue
-        reason = rule_block(state.job, criteria)
+        reason = _late_block(state.job, criteria)
         if not reason:
             continue
         res.newly_excluded.setdefault(state.stage.value, []).append(state.job.job_id)
         res.filtered += 1
+        code = reason_code(reason)
+        res.newly_by_code[code] = res.newly_by_code.get(code, 0) + 1
         if dry_run:
             continue
         db.set_stage(state.job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
-        q = db.get_queue(state.job.job_id)
-        if q is not None and q["status"] not in (QueueStatus.SUBMITTED, QueueStatus.SKIPPED):
-            db.set_queue(state.job.job_id, QueueStatus.SKIPPED, reason=q["reason"], detail=RULE_NOTE)
-            res.queue_skipped += 1
+        res.queue_skipped += _skip_queue(db, state.job.job_id)
+    if not dry_run:
+        for state in db.jobs_needing_refilter():
+            db.clear_needs_refilter(state.job.job_id)
     return res
 
 
@@ -512,7 +570,7 @@ def enrich_missing(
     cap = BROWSER_ENRICH_PER_RUN if browser_limit is None else max(0, browser_limit)
     terms = priority_terms or []
     fetchers: dict[str, Fetcher | None] = {}
-    pending = [s for s in db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED])
+    pending = [s for s in db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.PROVISIONAL, Stage.SCORED, Stage.SHORTLISTED])
                if not s.job.description_text.strip()]
     pending.sort(key=lambda s: (-_title_priority(s.job.title, terms), s.job.company_id, _neg(s.last_seen)))
     shared_urls: dict[str, int] = {}

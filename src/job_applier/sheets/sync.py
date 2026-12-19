@@ -283,7 +283,7 @@ def _jobs_sheet(db: Database, include_filtered: bool) -> list[list[Any]]:
     names = {c.company_id: c.name for c in db.list_companies(active_only=False)}
     states = [
         s for s in db.list_jobs(open_only=True)
-        if include_filtered or s.stage != Stage.FILTERED_OUT
+        if include_filtered or s.stage not in (Stage.FILTERED_OUT, Stage.PROVISIONAL)
     ]
     states.sort(key=lambda s: (
         _TIER_ORDER.get(s.tier, 3) if s.tier else 3,

@@ -35,16 +35,16 @@ def mkjob(title, *, sid=None, desc="", posted="", cid="acme") -> Job:
 
 class TitleTests(unittest.TestCase):
     def setUp(self):
-        self.c = real_criteria(max_age_days=0, min_posted_date="")
+        self.c = real_criteria(max_age_days=0, min_posted_date="", posted_on_or_after="")
 
     def ok(self, title, desc=""):
         return check_listing(mkjob(title, desc=desc), self.c, now=NOW)[0]
 
     def test_senior_words_excluded(self):
         for t in ["Senior Software Engineer", "Sr. Software Engineer", "Sr Software Engineer",
-                  "Staff Software Engineer", "Principal Engineer", "Lead Software Engineer", "Engineering Manager",
-                  "Director of Engineering", "Software Architect", "Head of Engineering Platform", "VP Engineering",
-                  "Software Engineer III", "Software Engineer IV", "Software Engineer Level 3",
+                  "Staff Software Engineer", "Principal Engineer", "Engineering Manager",
+                  "Director of Engineering", "Head of Engineering Platform", "VP Engineering",
+                  "Software Engineer II", "Software Engineer III", "Software Engineer IV", "Software Engineer Level 3",
                   "Staff/Senior Staff Software Engineer"]:
             self.assertFalse(self.ok(t), t)
 
@@ -56,14 +56,15 @@ class TitleTests(unittest.TestCase):
     def test_word_boundaries_keep_existing_behaviour(self):
         self.assertTrue(self.ok("Software Engineer, Leadership Program"))
         self.assertTrue(self.ok("Software Engineer, Leading Edge Team"))
-        self.assertFalse(self.ok("Software Engineer, Lead Generation"))  # 'lead' stays a seniority word
+        self.assertTrue(self.ok("Software Engineer, Lead Generation"))  # 'lead' is no longer a blanket exclude
 
-    def test_level_ii_needs_a_stated_requirement_of_3_years_or_less(self):
-        self.assertTrue(self.ok("Software Engineer II"))  # no description yet: cannot judge
-        self.assertTrue(self.ok("Software Engineer II", "You have 2 years of experience."))
-        self.assertTrue(self.ok("Software Engineer II", "At least 3 years of experience."))
-        self.assertFalse(self.ok("Software Engineer II", "5+ years of experience."))
-        self.assertFalse(self.ok("Software Engineer II", "Build things with our team."))  # nothing stated
+    def test_level_ii_is_excluded_outright(self):
+        for desc in ("", "You have 2 years of experience.", "At least 3 years of experience."):
+            self.assertFalse(self.ok("Software Engineer II", desc))
+
+    def test_case_by_case_titles_are_no_longer_blanket_excluded(self):
+        for t in ["Lead Software Engineer", "Software Architect", "Hardware Engineer", "Field Engineer"]:
+            self.assertTrue(self.ok(t), t)
 
 
 class YearsTests(unittest.TestCase):
@@ -113,19 +114,20 @@ class YearsTests(unittest.TestCase):
 
 class DateFloorTests(unittest.TestCase):
     def test_floor_and_rolling_age_both_apply(self):
-        c = real_criteria(max_age_days=400, min_posted_date="2026-09-01")
+        c = real_criteria(max_age_days=400, posted_on_or_after="2026-09-01")
         self.assertFalse(check_listing(mkjob("Software Engineer", posted="2026-08-31"), c, now=NOW)[0])
         self.assertTrue(check_listing(mkjob("Software Engineer", posted="2026-09-01"), c, now=NOW)[0])
-        c = real_criteria(max_age_days=30, min_posted_date="2026-09-01")
+        c = real_criteria(max_age_days=30, posted_on_or_after="2026-09-01")
         self.assertFalse(check_listing(mkjob("Software Engineer", posted="2026-10-15"), c, now=NOW)[0])
 
     def test_missing_or_bad_dates_are_kept(self):
-        c = real_criteria(min_posted_date="2026-09-01")
+        c = real_criteria(posted_on_or_after="2026-09-01")
         self.assertTrue(check_listing(mkjob("Software Engineer", posted=""), c, now=NOW)[0])
         self.assertTrue(check_listing(mkjob("Software Engineer", posted="soon"), c, now=NOW)[0])
 
     def test_shipped_config_has_the_floor(self):
-        self.assertEqual(real_criteria().min_posted_date, "2026-09-01")
+        self.assertEqual(real_criteria().posted_on_or_after, "2026-09-01")
+        self.assertEqual(real_criteria().max_age_days, 0)
 
 
 class StageGateTests(unittest.TestCase):

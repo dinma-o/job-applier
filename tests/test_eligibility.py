@@ -25,10 +25,10 @@ class RequiredYearsTests(unittest.TestCase):
             ("", 0),
         ):
             with self.subTest(text=text):
-                self.assertEqual(required_years(text), years)
+                self.assertEqual(required_years(text).effective, years)
 
     def test_largest_requirement_wins(self):
-        self.assertEqual(required_years("2+ years of experience with Python. 6+ years of experience leading teams."), 6)
+        self.assertEqual(required_years("2+ years of experience with Python. 6+ years of experience leading teams.").effective, 6)
 
     def test_optional_and_company_years_are_ignored(self):
         for text in (
@@ -39,10 +39,10 @@ class RequiredYearsTests(unittest.TestCase):
             "Our company brings 30 years of experience to logistics",
         ):
             with self.subTest(text=text):
-                self.assertEqual(required_years(text), 0)
+                self.assertEqual(required_years(text).effective, 0)
 
     def test_required_beside_preferred(self):
-        self.assertEqual(required_years("2 years of experience required; 5+ years of experience preferred"), 2)
+        self.assertEqual(required_years("2 years of experience required; 5+ years of experience preferred").effective, 2)
 
 
 class CheckDescriptionTests(unittest.TestCase):

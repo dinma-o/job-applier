@@ -28,6 +28,7 @@ from .models import (
     Stage,
     Tier,
 )
+from .pipeline.filter import is_placeholder_location, reason_code
 from .validation import to_jsonable
 
 EMPTY_FETCH = "empty"  # fetch_runs.error note on an ok run that returned zero jobs
@@ -76,6 +77,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     closed_at        TEXT,                          -- set when a job is closed; NULL while open
     stage            TEXT NOT NULL DEFAULT 'new',
     filter_reason    TEXT NOT NULL DEFAULT '',
+    filter_code      TEXT NOT NULL DEFAULT '',      -- stable code for filter_reason (YEARS_OVER_3, NON_CANADA ...)
+    needs_refilter   INTEGER NOT NULL DEFAULT 0,    -- set when a re-seen job's title/location/description changed
     tier             TEXT,
     match_pct        REAL,
     score_json       TEXT NOT NULL DEFAULT '',
@@ -149,7 +152,14 @@ class Database:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
         if "closed_at" not in cols:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN closed_at TEXT")
-            self.conn.commit()
+        if "filter_code" not in cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN filter_code TEXT NOT NULL DEFAULT ''")
+            for r in self.conn.execute("SELECT job_id, filter_reason FROM jobs WHERE filter_reason != ''").fetchall():
+                self.conn.execute("UPDATE jobs SET filter_code = ? WHERE job_id = ?",
+                                  (reason_code(r["filter_reason"]), r["job_id"]))
+        if "needs_refilter" not in cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN needs_refilter INTEGER NOT NULL DEFAULT 0")
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -205,18 +215,24 @@ class Database:
             for job in jobs:
                 row = asdict(job)
                 row["remote"] = job.remote.value
-                exists = tx.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job.job_id,)).fetchone()
-                if exists:
-                    # A listing-only fetch (Workday and browser lists carry no posting text) must not erase a
-                    # description fetched earlier: keep the stored text when the new one is empty.
-                    sets = ", ".join(
-                        "description_text=CASE WHEN :description_text != '' THEN :description_text "
-                        "ELSE description_text END" if k == "description_text" else f"{k}=:{k}"
-                        for k in _JOB_FIELDS if k != "job_id")
+                old = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job.job_id,)).fetchone()
+                if old:
+                    # Merge rules: an empty incoming value never overwrites a stored one (a listing-only fetch
+                    # carries no text); a placeholder location never replaces a real one; posted_at keeps the
+                    # EARLIEST known date, so "30+ days ago" approximations and updated_at fallbacks cannot
+                    # make an old posting look new forever.
+                    for k in ("description_text", "location", "apply_url", "url", "department", "employment_type"):
+                        if not (row[k] or "").strip():
+                            row[k] = old[k]
+                    if (old["location"] or "").strip() and _is_placeholder(row["location"]):
+                        row["location"] = old["location"]
+                    row["posted_at"] = _earliest(old["posted_at"], row["posted_at"])
+                    changed = any((old[k] or "") != (row[k] or "") for k in ("title", "location", "description_text"))
+                    sets = ", ".join(f"{k}=:{k}" for k in _JOB_FIELDS if k != "job_id")
                     tx.execute(
-                        f"UPDATE jobs SET {sets}, last_seen=:now, is_open=1, missed_runs=0, closed_at=NULL "
-                        "WHERE job_id=:job_id",
-                        {**row, "now": now},
+                        f"UPDATE jobs SET {sets}, last_seen=:now, is_open=1, missed_runs=0, closed_at=NULL, "
+                        "needs_refilter = needs_refilter OR :changed WHERE job_id=:job_id",
+                        {**row, "now": now, "changed": int(changed)},
                     )
                     existing_ids.append(job.job_id)
                 else:
@@ -283,11 +299,22 @@ class Database:
         return [_row_to_state(r) for r in self.conn.execute(sql, args)]
 
     def set_stage(self, job_id: str, stage: Stage, *, filter_reason: str = "") -> None:
+        """Move a job to ``stage``. Also stores the stable code of ``filter_reason`` and clears needs_refilter
+        (whoever sets a stage has just looked at the job's current content)."""
         with self.transaction() as tx:
             tx.execute(
-                "UPDATE jobs SET stage = ?, filter_reason = ? WHERE job_id = ?",
-                (stage.value, filter_reason, job_id),
+                "UPDATE jobs SET stage = ?, filter_reason = ?, filter_code = ?, needs_refilter = 0 WHERE job_id = ?",
+                (stage.value, filter_reason, reason_code(filter_reason), job_id),
             )
+
+    def jobs_needing_refilter(self) -> list[JobState]:
+        """Open jobs whose title, location or description changed since the rules last looked at them."""
+        rows = self.conn.execute("SELECT * FROM jobs WHERE needs_refilter = 1 AND is_open = 1").fetchall()
+        return [_row_to_state(r) for r in rows]
+
+    def clear_needs_refilter(self, job_id: str) -> None:
+        with self.transaction() as tx:
+            tx.execute("UPDATE jobs SET needs_refilter = 0 WHERE job_id = ?", (job_id,))
 
     def save_score(self, result: ScoreResult) -> None:
         """Store a score. Moves PASSED_FILTER -> SCORED; never overrides a user decision."""
@@ -453,6 +480,32 @@ def _row_to_company(r: sqlite3.Row) -> Company:
     return Company(**d)
 
 
+def _is_placeholder(location: str) -> bool:
+    return is_placeholder_location(location)
+
+
+def _parse_when(text: str) -> datetime | None:
+    try:
+        d = datetime.fromisoformat((text or "").strip())
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _earliest(old: str, new: str) -> str:
+    """The earlier of two posted dates. Empty or unreadable values never win over a readable one."""
+    if not (new or "").strip():
+        return old or ""
+    if not (old or "").strip():
+        return new
+    a, b = _parse_when(old), _parse_when(new)
+    if a is None:
+        return new if b is not None else old
+    if b is None:
+        return old
+    return old if a <= b else new
+
+
 def _row_to_state(r: sqlite3.Row) -> JobState:
     d = dict(r)
     job = Job(**{k: d[k] for k in _JOB_FIELDS})
@@ -465,6 +518,7 @@ def _row_to_state(r: sqlite3.Row) -> JobState:
         missed_runs=d["missed_runs"],
         stage=Stage(d["stage"]),
         filter_reason=d["filter_reason"],
+        filter_code=d["filter_code"],
         tier=Tier(d["tier"]) if d["tier"] else None,
         match_pct=d["match_pct"],
         score_json=d["score_json"],

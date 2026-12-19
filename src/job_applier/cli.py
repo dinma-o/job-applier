@@ -296,7 +296,10 @@ def cmd_refilter(ctx: Context) -> int:
 
     dry = getattr(ctx.args, "dry_run", False)
     res = refilter_detail(ctx.db, ctx.criteria(), dry_run=dry)
-    print(f"{'Would re-filter' if dry else 'Re-filtered'}: {res.passed} pass, {res.filtered} filtered out")
+    print(f"{'Would re-filter' if dry else 'Re-filtered'}: {res.passed} pass, {res.provisional} location unconfirmed, "
+          f"{res.filtered} filtered out")
+    for code, n in sorted(res.newly_by_code.items()):
+        print(f"  newly excluded {code}: {n}")
     for stage, ids in sorted(res.newly_excluded.items()):
         print(f"  newly excluded from {stage}: {len(ids)}")
     if res.queue_skipped:
@@ -407,7 +410,7 @@ def _run_sync(ctx: Context) -> None:
 def cmd_list(ctx: Context) -> int:
     # Default view hides filtered-out jobs; ask for them with --stage filtered_out.
     every = getattr(ctx.args, "include_filtered", False)
-    stages = [Stage(s) for s in ctx.args.stage] if ctx.args.stage else [s for s in Stage if every or s != Stage.FILTERED_OUT]
+    stages = [Stage(s) for s in ctx.args.stage] if ctx.args.stage else [s for s in Stage if every or s not in (Stage.FILTERED_OUT, Stage.PROVISIONAL)]
     jobs = ctx.db.list_jobs(stages=stages, open_only=not ctx.args.all)
     if ctx.args.tier:
         jobs = [j for j in jobs if j.tier and j.tier.value in ctx.args.tier]

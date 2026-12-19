@@ -58,6 +58,7 @@ class Stage(StrEnum):
     NEW = "new"  # fetched, not yet filtered
     FILTERED_OUT = "filtered_out"  # failed the rule filter (reason stored)
     PASSED_FILTER = "passed_filter"  # waiting for LLM scoring
+    PROVISIONAL = "provisional"  # location missing or a placeholder: stored, never counted, never auto-applied
     SCORED = "scored"  # has a tier; waiting for the user
     SHORTLISTED = "shortlisted"  # user wants a packet
     SKIPPED = "skipped"  # user said no
@@ -166,6 +167,7 @@ class JobState:
     missed_runs: int = 0  # consecutive successful fetches where it was absent
     stage: Stage = Stage.NEW
     filter_reason: str = ""
+    filter_code: str = ""  # stable code for filter_reason, e.g. YEARS_OVER_3, NON_CANADA
     tier: Tier | None = None
     match_pct: float | None = None
     score_json: str = ""  # serialized ScoreResult
@@ -241,7 +243,9 @@ class Criteria:
     )
     description_exclude: list[str] = field(default_factory=list)  # e.g. "clearance"
     max_age_days: int = 0  # 0 = no age limit
-    min_posted_date: str = ""  # YYYY-MM-DD floor: older postings are dropped too; "" = none
+    posted_on_or_after: str = ""  # YYYY-MM-DD fixed window start: older postings are dropped; "" = none
+    min_posted_date: str = ""  # old name of posted_on_or_after, still read
+    locations_ambiguous: list[str] = field(default_factory=list)  # city names that also exist outside Canada
     max_required_years: int = 0  # reject postings that require more years of experience than this; 0 = off
     fit_threshold: float = 0.8  # share of required items met for FIT
     stretch_threshold: float = 0.5  # share for STRETCH

@@ -20,26 +20,31 @@ title_include = [
   # quality, security, mobile, embedded
   "qa", "sdet", "test automation", "security", "cybersecurity",
   "mobile", "ios", "android", "embedded", "firmware",
+  # families counted case by case (most also contain "engineer", listed so they survive an edit of that word)
+  "support engineer", "systems analyst", "test engineer", "verification", "automation",
+  "reliability", "solutions engineer", "technical analyst",
 ]
 
 # Title must contain none of these. The first group is seniority (this is a
 # new grad search; delete it to see senior roles). The rest blocks clearly
-# non-software work that the broad include words above would otherwise let in.
+# non-technical work that the broad include words above would otherwise let in.
+# Roles judged case by case (lead, architect, field, hardware, electrical, designer, product/program manager,
+# customer support, technical writer) are NOT blanket excludes: the years rule and the owner decide.
 title_exclude = [
-  "senior", "sr", "staff", "principal", "lead", "manager", "director",
-  "head of", "architect", "vp", "vice president", "chief", "distinguished",
-  # Levels: III, IV and "Level 3/4" are senior. II is NOT listed: filter.py keeps "Engineer II" only when the
-  # description states 3 years or less. Intern, new grad, graduate, junior and entry never exclude a title.
-  "iii", "iv", "level 3", "level 4", "level iii", "level iv",
+  "senior", "sr", "staff", "principal", "manager", "director",
+  "head of", "vp", "vice president", "chief", "distinguished",
+  # Levels: II, III, IV and "Level 3/4" are excluded outright. Intern, new grad, graduate, junior and entry
+  # never exclude a title.
+  "ii", "iii", "iv", "level 3", "level 4", "level iii", "level iv",
   # business and non-technical families
   "mba", "marketing", "sales", "account executive", "finance", "accounting",
   "legal", "counsel", "recruiter", "recruiting", "business development",
   "corporate development", "strategy", "hr", "people partner", "phd",
-  "data entry", "clerk", "administrative", "coordinator", "customer success", "customer support", "technical writer", "developer advocate",
-  "developer relations", "devrel", "designer", "program manager", "product manager",
+  "data entry", "clerk", "administrative", "coordinator", "customer success", "developer advocate",
+  "developer relations", "devrel",
   # engineering that is not software
-  "mechanical", "electrical", "civil", "chemical", "manufacturing", "industrial",
-  "hardware", "facilities", "field", "process engineer", "quality assurance specialist",
+  "mechanical", "civil", "chemical", "manufacturing", "industrial",
+  "facilities", "process engineer", "quality assurance specialist",
 ]
 
 # Location must contain at least one of these (empty list = any location).
@@ -49,8 +54,10 @@ title_exclude = [
 # Short ALL-CAPS entries are province codes and match case-sensitively, so "ON"
 # matches "Toronto, ON" but not "on-site". Codes that are also other countries
 # (SK Slovakia, NL Netherlands, PE Peru) are left out; their cities are listed.
-# Postings with no location, or a placeholder such as "2 Locations", are kept
-# because the location cannot be judged. The workbook shows the location column.
+# Postings with no location, or a placeholder such as "2 Locations", cannot be judged: they are stored as
+# PROVISIONAL (location unconfirmed), never counted as matches and never auto-applied.
+# locations_ambiguous: names that are also big non-Canadian cities; they count only with a Canadian token beside
+# them ("London, ON" yes, "London, UK" no).
 locations_include = [
   "canada", "canadian",
   # provinces and territories
@@ -62,7 +69,14 @@ locations_include = [
   "waterloo", "kitchener", "mississauga", "brampton", "markham", "oakville",
   "vaughan", "burnaby", "halifax", "winnipeg", "saskatoon", "regina", "kelowna",
   "gatineau", "laval", "guelph", "fredericton", "moncton", "st. john's",
+  "london", "kingston", "victoria", "quebec city", "sherbrooke", "windsor", "barrie", "red deer",
+  "lethbridge", "saint john", "charlottetown", "yellowknife", "whitehorse", "iqaluit", "kanata",
+  "richmond hill", "richmond", "cambridge", "nanaimo", "abbotsford", "surrey", "longueuil", "sudbury",
+  "thunder bay", "st. catharines", "north vancouver", "coquitlam", "trois-rivières",
+  # territories and Atlantic names
+  "yukon", "nunavut", "northwest territories", "labrador",
 ]
+locations_ambiguous = ["london", "cambridge", "richmond", "victoria"]
 
 # Which work arrangements are acceptable: remote | hybrid | onsite | unknown
 allowed_remote = ["remote", "hybrid", "onsite", "unknown"]
@@ -71,15 +85,16 @@ allowed_remote = ["remote", "hybrid", "onsite", "unknown"]
 # Reject postings that REQUIRE more years of experience than this (a new grad can stretch to 3, not 8).
 # 0 turns it off. Run `./run refilter` after changing it.
 max_required_years = 3
-description_exclude = ["security clearance", "ts/sci", "must be a us citizen"]
+# "security clearance" / Controlled Goods are NOT rejects: the dashboard shows them as a stretch note.
+description_exclude = ["ts/sci", "must be a us citizen"]
 
-# Ignore postings older than this many days (0 = no limit). Only applies when
+# Rolling age limit in days (0 = off; the shipped config uses the fixed window start below). Only applies when
 # the source gives a posting date.
-max_age_days = 60
+max_age_days = 0
 
-# Hard floor, as in the older checker: nothing posted before this date. Both this and
-# max_age_days must pass. Postings with no (or an unreadable) date are kept.
-min_posted_date = "2026-09-01"
+# Fixed window start: nothing posted before this date. Postings with no (or an unreadable) date are kept and
+# shown as "date: n/a". (The old key min_posted_date is still read.)
+posted_on_or_after = "2026-09-01"
 
 # Tier thresholds: share of REQUIRED items met (a partial match counts as half).
 fit_threshold = 0.8
