@@ -307,6 +307,16 @@ def cmd_refilter(ctx: Context) -> int:
     return 0
 
 
+def cmd_relocate(ctx: Context) -> int:
+    from .pipeline.relocate import format_report, relocate
+
+    a = ctx.args
+    dry = bool(a.dry_run)
+    rep = relocate(ctx.db, ctx.criteria(), None if dry else ctx.http(), limit=a.limit, source=a.source, dry_run=dry)
+    print("\n".join(format_report(rep)))
+    return 0
+
+
 def _cmd_rescore(ctx: Context) -> int:
     from .scoring.scorer import rescore_stale
 
@@ -571,6 +581,7 @@ def _run_digest(ctx: Context, *, since: str | None, extra, email: bool) -> None:
 def cmd_daily(ctx: Context) -> int:
     """fetch -> score -> sync -> digest. Designed for a daily launchd/cron run."""
     started = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    ctx.args.force = True  # the daily run attempts every active company, whatever [ingest] scheduled says
     report = _run_fetch(ctx)
     for line in report.summary_lines():
         print(line)
@@ -1484,6 +1495,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("refilter", cmd_refilter, "re-run the rule filter after editing config/criteria.toml")
     sp.add_argument("--dry-run", action="store_true", help="count what would change, write nothing")
+
+    sp = add("relocate", cmd_relocate, "re-read the location of open jobs whose location is empty or '2 Locations'")
+    sp.add_argument("--limit", type=int, default=300, help="most jobs to try this run (default 300)")
+    sp.add_argument("--source", choices=["workday", "browser", "jsonld"], help="only this source")
+    sp.add_argument("--dry-run", action="store_true", help="count per source; no requests, no writes")
 
     sp = add("score", cmd_score, "LLM-score jobs that passed the filter (fit / stretch / skip)")
     sp.add_argument("--limit", type=int)

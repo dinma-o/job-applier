@@ -15,7 +15,7 @@ from ..models import AtsType, Company, Job, Remote
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
 from ._common import as_str, config_value, get_json
-from .base import FetchError, FetchResult
+from .base import FetchError, FetchResult, malformed_partial
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class WorkableFetcher:
         token = config_value(company, "token")
         jobs: dict[str, Job] = {}
         partial = False
+        skipped = 0
         cursor = None
         for _ in range(MAX_PAGES):
             payload: dict = {"query": "", "location": [{"country": "Canada"}], "department": [], "worktype": [], "remote": []}
@@ -51,7 +52,9 @@ class WorkableFetcher:
                 raise FetchError(f"workable {token}: unexpected response shape (no 'results' list)")
             for item in items:
                 job = _to_job(company, token, item) if isinstance(item, dict) else None
-                if job:
+                if not job:
+                    skipped += 1
+                else:
                     jobs.setdefault(job.source_job_id, job)
             cursor = as_str(data.get("nextPage"))
             if not cursor or not items:
@@ -59,7 +62,7 @@ class WorkableFetcher:
         else:
             partial = True
         log.info("workable %s: %d jobs%s", token, len(jobs), " (partial)" if partial else "")
-        return FetchResult(jobs.values(), partial=partial)
+        return FetchResult(jobs.values(), partial=partial or malformed_partial(skipped))
 
     def enrich(self, job: Job, company: Company, http: HttpClient) -> Job:
         token = config_value(company, "token")

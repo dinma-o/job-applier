@@ -13,7 +13,7 @@ from ..models import AtsType, Company, Job, Remote
 from ..net import HttpClient
 from ..textutil import html_to_text, infer_remote
 from ._common import as_str, config_value, get_json
-from .base import FetchError
+from .base import FetchError, FetchResult, malformed_partial
 
 log = logging.getLogger(__name__)
 
@@ -30,13 +30,11 @@ class AshbyFetcher:
         raw = data.get("jobs") if isinstance(data, dict) else None
         if not isinstance(raw, list):
             raise FetchError(f"ashby {token}: unexpected response shape (no 'jobs' list)")
-        jobs = [
-            j
-            for r in raw
-            if isinstance(r, dict) and r.get("isListed") is not False and (j := _to_job(company, r))
-        ]
+        listed = [r for r in raw if not (isinstance(r, dict) and r.get("isListed") is False)]
+        jobs = [j for r in listed if isinstance(r, dict) and (j := _to_job(company, r))]
+        skipped = len(listed) - len(jobs)
         log.info("ashby %s: %d listed jobs", token, len(jobs))
-        return jobs
+        return FetchResult(jobs, partial=malformed_partial(skipped), note=f"{skipped} malformed records skipped" if skipped else "")
 
 
 def _to_job(company: Company, r: dict) -> Job | None:

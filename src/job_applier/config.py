@@ -89,6 +89,9 @@ class IngestSettings:
     enrich_workers: int = 3  # description downloads at once
     # most posting pages read per run for jobs on browser-only sites (JSON-LD/HTML/headless Chromium); keeps a daily run fast, the rest wait for the next run (0 = none)
     browser_enrich_per_run: int = 60
+    # --- completeness: every run attempts every active company; these bound how long it may take
+    company_timeout_seconds: int = 300  # one company's fetch (waiting for a Workday/browser slot not counted); 0 = no limit
+    max_run_seconds: int = 10800  # wall-clock cap for the whole fetch; companies it cuts off are listed as deferred (0 = none)
     # --- schedule: skip companies that cannot have changed much (off = every company, every run)
     scheduled: bool = False
     browser_days_p1: int = 2  # re-render a priority-1 careers site at most this often

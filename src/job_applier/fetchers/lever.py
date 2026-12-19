@@ -13,7 +13,7 @@ from ..models import AtsType, Company, Job, Remote
 from ..net import HttpClient
 from ..textutil import html_to_text, infer_remote, normalize_whitespace
 from ._common import as_str, config_value, get_json
-from .base import FetchError
+from .base import FetchError, FetchResult, malformed_partial
 
 log = logging.getLogger(__name__)
 
@@ -34,8 +34,9 @@ class LeverFetcher:
         if not isinstance(data, list):
             raise FetchError(f"lever {token}: unexpected response shape (expected a list)")
         jobs = [j for r in data if isinstance(r, dict) and (j := _to_job(company, r))]
+        skipped = len(data) - len(jobs)
         log.info("lever %s: %d jobs", token, len(jobs))
-        return jobs
+        return FetchResult(jobs, partial=malformed_partial(skipped), note=f"{skipped} malformed records skipped" if skipped else "")
 
 
 def _to_job(company: Company, r: dict) -> Job | None:

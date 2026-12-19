@@ -362,7 +362,7 @@ class IngestLifecycleTests(IngestTestBase):
         report = self.run_ingest(FakeFetcher({"acme": [[]]}))
         self.assertEqual((report.companies_ok, report.canary_warnings), (1, []))
 
-    def test_drop_ratio_warns_but_proceeds(self):
+    def test_drop_ratio_warns_and_suppresses_closure(self):
         jobs = [mkjob(f"Engineer {i}") for i in range(10)]
         self.settings.canary_drop_ratio = 0.5
         fetcher = FakeFetcher({"acme": [jobs, jobs[:2]]})
@@ -370,7 +370,8 @@ class IngestLifecycleTests(IngestTestBase):
         report = self.run_ingest(fetcher)
         self.assertEqual(len(report.canary_warnings), 1)
         self.assertIn("2 jobs (last run: 10)", report.canary_warnings[0])
-        self.assertEqual(self.state(jobs[5]).missed_runs, 1)  # proceeded: misses counted
+        self.assertEqual(self.state(jobs[5]).missed_runs, 0)  # a suspect drop closes nothing this run
+        self.assertEqual(report.suppressed_closures, ["acme"])
 
     def test_drop_ratio_off_by_default(self):
         jobs = [mkjob(f"Engineer {i}") for i in range(10)]
@@ -457,7 +458,7 @@ class IngestEnrichTests(IngestTestBase):
         report = self.run_ingest(fetcher)
         self.assertEqual(report.enriched, 1)
         self.assertEqual(report.companies_failed, [])
-        self.assertEqual(self.stage(a), Stage.PASSED_FILTER)  # kept as is
+        self.assertEqual(self.stage(a), Stage.NEW)  # unverified: its years rule never ran; retried next run
         self.assertEqual(self.state(a).job.description_text, "")
         self.assertEqual(self.state(b).job.description_text, "Ok detail.")
 

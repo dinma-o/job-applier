@@ -12,8 +12,8 @@ import logging
 from ..models import AtsType, Company, Job, Remote
 from ..net import HttpClient
 from ..textutil import html_to_text, infer_remote
-from ._common import as_str, config_value, get_json
-from .base import FetchError, FetchResult
+from ._common import as_str, config_value, get_json, iso_date
+from .base import FetchError, FetchResult, malformed_partial
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ class SmartRecruitersFetcher:
         token = config_value(company, "token")
         jobs: dict[str, Job] = {}
         partial = False
+        skipped = 0
         for page in range(MAX_PAGES):
             try:
                 data = get_json(http, f"{_API.format(token=token)}?limit={PAGE_SIZE}&offset={page * PAGE_SIZE}&country=ca",
@@ -43,14 +44,16 @@ class SmartRecruitersFetcher:
                 raise FetchError(f"smartrecruiters {token}: unexpected response shape (no 'content' list)")
             for item in items:
                 job = _to_job(company, token, item) if isinstance(item, dict) else None
-                if job:
+                if not job:
+                    skipped += 1
+                else:
                     jobs.setdefault(job.source_job_id, job)
             if len(items) < PAGE_SIZE:
                 break
         else:
             partial = True
         log.info("smartrecruiters %s: %d jobs%s", token, len(jobs), " (partial)" if partial else "")
-        return FetchResult(jobs.values(), partial=partial)
+        return FetchResult(jobs.values(), partial=partial or malformed_partial(skipped))
 
     def enrich(self, job: Job, company: Company, http: HttpClient) -> Job:
         token = config_value(company, "token")
@@ -60,7 +63,10 @@ class SmartRecruitersFetcher:
                  ("jobDescription", "qualifications", "additionalInformation") if isinstance(sections.get(k), dict)]
         text = html_to_text("\n".join(p for p in parts if p))
         url = as_str(data.get("postingUrl")) if isinstance(data, dict) else ""
+        deadline = iso_date(data.get("applicationDeadline") or data.get("postingExpirationDate")
+                            or data.get("expirationDate")) if isinstance(data, dict) else ""
         return dataclasses.replace(job, description_text=text or job.description_text,
+                                   closes_at=deadline or job.closes_at,
                                    url=url if url.startswith("https://") else job.url,
                                    apply_url=as_str(data.get("applyUrl")) or job.apply_url if isinstance(data, dict) else job.apply_url)
 

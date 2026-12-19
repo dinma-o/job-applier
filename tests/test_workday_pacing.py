@@ -272,7 +272,7 @@ class IngestIntegrationTests(unittest.TestCase):
             report = ingest_all(db, object(), criteria(), settings, now=NOW)
         self.assertEqual((report.enriched, report.enrich_rate_limited, report.companies_failed), (0, 1, []))
         self.assertTrue(any("rate limited" in line for line in report.summary_lines()))
-        self.assertEqual(db.get_job(mkjob("Backend Engineer").job_id).stage, Stage.PASSED_FILTER)
+        self.assertEqual(db.get_job(mkjob("Backend Engineer").job_id).stage, Stage.NEW)  # unverified, retried next run
 
     def test_workday_company_uses_the_longer_retry_cooldown(self):
         from tests.test_pipeline import FakeFetcher, criteria

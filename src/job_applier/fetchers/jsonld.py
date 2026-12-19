@@ -20,7 +20,7 @@ from ..models import AtsType, Company, Job, Remote
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
 from ._common import as_str
-from .base import FetchError
+from .base import FetchError, FetchResult, malformed_partial
 
 log = logging.getLogger(__name__)
 
@@ -67,11 +67,14 @@ class JsonLdFetcher:
         page_url, html_text = _get_page(http, start)
         scan = _scan(html_text)
         jobs: dict[str, Job] = {}
-        _collect(company, scan, page_url, jobs)
+        skips: list[int] = []
+        _collect(company, scan, page_url, jobs, skips)
+        incomplete = False
         if not jobs:
-            _follow_links(company, http, scan, page_url, jobs)
-        log.info("jsonld %s: %d jobs", company.company_id, len(jobs))
-        return list(jobs.values())
+            incomplete = _follow_links(company, http, scan, page_url, jobs, skips)
+        partial = incomplete or malformed_partial(len(skips))
+        log.info("jsonld %s: %d jobs%s", company.company_id, len(jobs), " (partial)" if partial else "")
+        return FetchResult(jobs.values(), partial=partial)
 
 
 def _get_page(http: HttpClient, url: str) -> tuple[str, str]:
@@ -90,16 +93,22 @@ def _scan(html_text: str) -> _PageScan:
     return scan
 
 
-def _collect(company: Company, scan: _PageScan, page_url: str, jobs: dict[str, Job]) -> None:
+def _collect(company: Company, scan: _PageScan, page_url: str, jobs: dict[str, Job],
+             skips: list[int] | None = None) -> None:
+    """``skips`` (optional) gets one entry per malformed block or posting dropped, so the caller can flag a partial list."""
     for raw in scan.blocks:
         try:
             doc = json.loads(raw)
         except ValueError:
+            if skips is not None:
+                skips.append(1)
             continue  # invalid JSON-LD is common; skip the block
         for posting in _find_postings(doc, 0):
             job = _to_job(company, posting, page_url)
             if job:
                 jobs.setdefault(job.job_id, job)
+            elif skips is not None:
+                skips.append(1)
 
 
 def _find_postings(node: Any, depth: int) -> list[dict]:
@@ -122,8 +131,12 @@ def _find_postings(node: Any, depth: int) -> list[dict]:
 
 
 def _follow_links(
-    company: Company, http: HttpClient, scan: _PageScan, page_url: str, jobs: dict[str, Job]
-) -> None:
+    company: Company, http: HttpClient, scan: _PageScan, page_url: str, jobs: dict[str, Job],
+    skips: list[int] | None = None,
+) -> bool:
+    """Read the job pages linked from the listing. Returns True when the list is incomplete (the link cap was hit
+    with more links left, or some followed page failed)."""
+    capped = False
     here = urldefrag(page_url)[0]
     host = (urlsplit(page_url).hostname or "").lower()
     seen = {here}
@@ -135,10 +148,11 @@ def _follow_links(
             continue
         if url in seen or not any(h in parts.path.lower() for h in _LINK_HINTS):
             continue
+        if len(targets) >= MAX_FOLLOWED_LINKS:
+            capped = True  # one more usable link than we are willing to follow
+            break
         seen.add(url)
         targets.append(url)
-        if len(targets) >= MAX_FOLLOWED_LINKS:
-            break
     failures = 0
     for url in targets:
         try:
@@ -147,10 +161,11 @@ def _follow_links(
             failures += 1
             log.warning("jsonld %s: skipping %s (%s)", company.company_id, url, e)
             continue
-        _collect(company, _scan(text), final_url, jobs)
+        _collect(company, _scan(text), final_url, jobs, skips)
     # All followed pages failing looks like an outage, not "no jobs": don't report empty.
     if targets and failures == len(targets):
         raise FetchError(f"jsonld {company.company_id}: all {failures} followed job links failed")
+    return capped or failures > 0
 
 
 def _to_job(company: Company, p: dict, page_url: str) -> Job | None:
@@ -158,7 +173,7 @@ def _to_job(company: Company, p: dict, page_url: str) -> Job | None:
     if not title:
         return None
     url = _absolute(as_str(p.get("url")), page_url) or page_url
-    location = _location(p.get("jobLocation"))
+    location = posting_location(p)
     if as_str(p.get("jobLocationType")).upper() == "TELECOMMUTE":
         remote = Remote.REMOTE
     else:
@@ -198,6 +213,37 @@ def _employment_type(value: Any) -> str:
     return as_str(value)
 
 
+_COUNTRY_CODES = {"CA": "Canada", "CAN": "Canada"}  # ISO codes in an addressCountry / requirement name
+
+
+def _country_names(value: Any) -> list[str]:
+    """Names in an applicantLocationRequirements value (Country / AdministrativeArea, one or a list)."""
+    items = value if isinstance(value, list) else [value]
+    out: list[str] = []
+    for it in items:
+        name = as_str(it.get("name")) if isinstance(it, dict) else as_str(it)
+        name = name.strip()
+        if name:
+            out.append(_COUNTRY_CODES.get(name.upper(), name))
+    return out
+
+
+def posting_location(p: dict) -> str:
+    """The location text of one JobPosting: jobLocation (one or many places) when it names anything, else
+    what applicantLocationRequirements says. Canada-only applicants give 'Canada', or 'Remote - Canada' for a
+    TELECOMMUTE posting. Nothing is guessed: no usable field gives ''."""
+    location = _location(p.get("jobLocation"))
+    if location:
+        return location
+    countries = _country_names(p.get("applicantLocationRequirements"))
+    if not countries:
+        return ""
+    remote = as_str(p.get("jobLocationType")).upper() == "TELECOMMUTE"
+    if any(c.lower() == "canada" for c in countries):
+        return "Remote - Canada" if remote else "Canada"
+    return ("Remote - " if remote else "") + "; ".join(dict.fromkeys(countries))
+
+
 def _location(value: Any) -> str:
     places = value if isinstance(value, list) else [value]
     out: list[str] = []
@@ -213,7 +259,9 @@ def _location(value: Any) -> str:
             country = addr.get("addressCountry")
             if isinstance(country, dict):
                 country = country.get("name")
-            parts = [as_str(addr.get("addressLocality")), as_str(addr.get("addressRegion")), as_str(country)]
+            country = as_str(country)
+            country = _COUNTRY_CODES.get(country.strip().upper(), country)
+            parts = [as_str(addr.get("addressLocality")), as_str(addr.get("addressRegion")), country]
             text = ", ".join(p for p in parts if p)
         else:
             text = as_str(place.get("name"))

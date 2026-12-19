@@ -34,7 +34,7 @@ from ..models import AtsType, Company, Job, LinkStatus, Remote
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote, normalize_whitespace
 from ._common import TOKEN_RE, as_str
-from .base import FetchError, FetchResult
+from .base import FetchError, FetchResult, malformed_partial
 from .jsonld import JsonLdFetcher, _collect, _scan, jsonld_description
 
 log = logging.getLogger(__name__)
@@ -178,7 +178,7 @@ def jobs_from_links(company: Company, anchors: list[dict[str, str]], page_url: s
             continue
         seen.add(url)
         context = [ln.strip() for ln in a.get("context", "").splitlines() if ln.strip() and ln.strip() != title]
-        location = next((ln for ln in context if len(ln) <= 70 and _PLACE_HINT.search(ln)), "")
+        location = _card_location(context)
         job = _make_job(company, title, url, "", location, "")
         if job:
             out.append(job)
@@ -245,18 +245,31 @@ def listing_link(page: Rendered) -> str:
     return ""
 
 
+def _capped(jobs: list[Job]) -> FetchResult:
+    """Keep at most MAX_JOBS; hitting the cap makes the result partial (nothing is closed from it)."""
+    return FetchResult(jobs[:MAX_JOBS], partial=len(jobs) > MAX_JOBS,
+                       note=f"capped at {MAX_JOBS}" if len(jobs) > MAX_JOBS else "")
+
+
 def extract_jobs(company: Company, page: Rendered) -> list[Job]:
-    """Best source first; stops at the first one that yields jobs."""
+    """Best source first; stops at the first one that yields jobs. A FetchResult: partial when the cap was hit."""
     jobs: dict[str, Job] = {}
-    _collect(company, _scan(page.html), page.url, jobs)  # JSON-LD in the rendered DOM
+    skips: list[int] = []
+    _collect(company, _scan(page.html), page.url, jobs, skips)  # JSON-LD in the rendered DOM
     if jobs:
-        return list(jobs.values())[:MAX_JOBS]
+        return _flag_skips(_capped(list(jobs.values())), skips)
     for payload in page.json_payloads:
         for job in jobs_from_json(company, payload, page.url):
             jobs.setdefault(job.job_id, job)
     if jobs:
-        return list(jobs.values())[:MAX_JOBS]
-    return jobs_from_links(company, page.anchors, page.url)[:MAX_JOBS]
+        return _capped(list(jobs.values()))
+    return _capped(list(jobs_from_links(company, page.anchors, page.url)))
+
+
+def _flag_skips(result: FetchResult, skips: list[int]) -> FetchResult:
+    if malformed_partial(len(skips)):
+        result.partial = True
+    return result
 
 
 # ------------------------------------------------------------------------------ rendering
@@ -805,6 +818,111 @@ def posting_url(job: Job, company: Company) -> str:
     return url
 
 
+# ------------------------------------------------------------------ posting location (detail page / cards)
+
+_LOC_ATTR = re.compile(
+    r"(^|[\s_-])(job[-_ ]?)?locations?($|[\s_-])|jobgeolocation|job[-_ ]?location|requisition[-_ ]?location|"
+    r"posting[-_ ]?location|location[-_ ]?name|iCIMS_JobHeaderField", re.I)
+_LOC_NOISE_ATTR = re.compile(r"filter|facet|search|dropdown|select|picker|menu|nav|footer|map|button|input", re.I)
+_LOC_LABEL = re.compile(r"^(?:job\s+)?locations?\s*(?:[:\-\u2013\u2014]|\bis\b)?\s*", re.I)
+_LABELLED_LINE = re.compile(r"^\s*(?:job\s+)?locations?\s*[:\-\u2013\u2014]\s*(\S.{1,150}?)\s*$", re.I)
+_LABEL_ONLY = re.compile(r"^\s*(?:job\s+)?locations?\s*:?\s*$", re.I)
+_LOC_JUNK = re.compile(r"https?:|@|\b(apply|search|select|filter|sign in|log in|cookie|view (all|more)|"
+                       r"all locations|any location|choose|loading)\b", re.I)
+_RAW_SKIP = frozenset({"script", "style", "noscript", "template", "svg", "select", "option", "button"})
+
+
+def _clean_location(text: str) -> str:
+    """A candidate location string, or '' when it does not look like one (never a guess)."""
+    t = " ".join(htmllib.unescape(text or "").split())
+    t = _LOC_LABEL.sub("", t, count=1).strip(" :;|-\u2013\u2014,")
+    if not (2 <= len(t) <= 150) or _LOC_JUNK.search(t) or t.count("\n"):
+        return ""
+    from ..pipeline.filter import is_placeholder_location  # lazy: the pipeline imports the fetchers
+
+    return "" if is_placeholder_location(t) else t
+
+
+def _raw_text(node: _Node, depth: int = 0) -> str:
+    if node.tag in _RAW_SKIP or depth > 12:
+        return ""
+    parts = []
+    for kid in node.kids:
+        if isinstance(kid, str):
+            parts.append(kid)
+        else:
+            parts.append(_raw_text(kid, depth + 1))
+            if kid.tag in _BLOCK_TAGS:
+                parts.append(" ")
+    return "".join(parts)
+
+
+def _marked_location(root: _Node) -> str:
+    """First element that names itself a location (itemprop, id/class, data-automation-id ...)."""
+    for node in _walk(root):
+        if node.tag in _RAW_SKIP:
+            continue
+        a = node.attrs
+        if "hidden" in a or a.get("aria-hidden") == "true" or node.tag in ("label", "input", "form", "nav", "footer"):
+            continue
+        marks = " ".join(a.get(k, "") for k in ("itemprop", "id", "class", "data-automation-id",
+                                                 "data-careersite-propertyid", "data-testid", "data-field"))
+        if not marks.strip():
+            continue
+        if re.search(r"joblocation|addresslocality", marks, re.I) or _LOC_ATTR.search(marks):
+            if _LOC_NOISE_ATTR.search(marks) and not re.search(r"joblocation", marks, re.I):
+                continue
+            loc = _clean_location(_raw_text(node))
+            if loc:
+                return loc
+    return ""
+
+
+def _labelled_location(html: str) -> str:
+    """'Location: Toronto, ON' on one line, or a 'Location' line followed by its value."""
+    lines = [ln.strip() for ln in html_to_text(_main_html(html)).splitlines() if ln.strip()]
+    for i, ln in enumerate(lines):
+        m = _LABELLED_LINE.match(ln)
+        if m and (loc := _clean_location(m.group(1))):
+            return loc
+        if _LABEL_ONLY.match(ln) and i + 1 < len(lines) and not lines[i + 1].endswith(":"):
+            if loc := _clean_location(lines[i + 1]):
+                return loc
+    return ""
+
+
+def location_from_page(html: str, title: str = "") -> str:
+    """The location a posting page states, or '' (nothing is guessed). In order of trust: JobPosting JSON-LD
+    (jobLocation / applicantLocationRequirements), location-marked markup (schema.org microdata, Workday
+    ``data-automation-id=locations``, iCIMS, SuccessFactors, Taleo/Oracle class names), a 'Location:' line."""
+    if not html:
+        return ""
+    from .jsonld import _find_postings, posting_location
+
+    postings: list[dict] = []
+    for raw in _scan(html).blocks:
+        try:
+            postings += _find_postings(json.loads(raw), 0)
+        except ValueError:
+            continue
+    if len(postings) > 1:
+        want = " ".join(title.lower().split())
+        postings = [p for p in postings if want and " ".join(as_str(p.get("title") or p.get("name")).lower().split()) == want]
+    if len(postings) == 1 and (loc := posting_location(postings[0])):
+        return loc[:200]
+    root = _parse_tree(html[:MAX_PAGE_BYTES])
+    return (_marked_location(root) or _labelled_location(html))[:200]
+
+
+def _card_location(context: list[str]) -> str:
+    """Location from the text around a listing link: a 'Location: X' line, else a short place-looking line."""
+    for ln in context:
+        m = _LABELLED_LINE.match(ln)
+        if m and (loc := _clean_location(m.group(1))):
+            return loc
+    return next((ln for ln in context if len(ln) <= 70 and _PLACE_HINT.search(ln)), "")
+
+
 class BrowserFallbackFetcher:
     """JSON-LD over HTTP first; a rendered page when that finds nothing."""
 
@@ -842,7 +960,7 @@ class BrowserFallbackFetcher:
         if page:
             found = page_text(page, url, job.title)
             if found.text:
-                return self._with_text(job, found.text)
+                return self._with_text(job, found.text, page)
             if found.reason in ("wall", "listing"):
                 raise EnrichRejected(found.reason, url)
             via = self._via_ats(page, url, job, http)
@@ -851,7 +969,7 @@ class BrowserFallbackFetcher:
         rendered = self._render_detail(url)  # the body is drawn by JavaScript
         found = page_text(rendered.html, rendered.url or url, job.title)
         if found.text:
-            return self._with_text(job, found.text)
+            return self._with_text(job, found.text, rendered.html)
         via = self._via_ats(rendered.html, rendered.url or url, job, http)
         if via:
             return self._with_text(job, via)
@@ -867,8 +985,34 @@ class BrowserFallbackFetcher:
         return text if prose_ok(text) else ""
 
     @staticmethod
-    def _with_text(job: Job, text: str) -> Job:
-        return dataclasses.replace(job, description_text=text[:MAX_DESCRIPTION_CHARS])
+    def _with_text(job: Job, text: str, html: str = "") -> Job:
+        new = dataclasses.replace(job, description_text=text[:MAX_DESCRIPTION_CHARS])
+        if html and not job.location.strip():  # a missing location may be on the page; a stored one is never replaced
+            loc = location_from_page(html, job.title)
+            if loc:
+                new = dataclasses.replace(new, location=loc, remote=infer_remote(loc, job.title))
+        return new
+
+    def detail_location(self, job: Job, company: Company, http: HttpClient) -> str:
+        """The location stated on the posting page ('' when none): plain HTTP first, then one rendered load.
+        Raises EnrichRejected for bot walls / rate limits / list pages (never worked around)."""
+        url = posting_url(job, company)
+        try:
+            resp = http.get(url, max_bytes=MAX_PAGE_BYTES)
+            resp.raise_for_status()
+            page = resp.text()
+        except HttpError as e:
+            rej = _http_rejection(e)
+            if rej.reason in ("rate_limited", "wall"):
+                raise rej from e
+            page = ""
+        if page:
+            if _WALL_TEXT.search(page[:5000]) and not location_from_page(page, job.title):
+                raise EnrichRejected("wall", url)
+            if loc := location_from_page(page, job.title):
+                return loc
+        rendered = self._render_detail(url)
+        return location_from_page(rendered.html, job.title)
 
     def fetch(self, company: Company, http: HttpClient, *, search_terms: list[str]) -> list[Job]:
         start = company.resolved_url or company.careers_url

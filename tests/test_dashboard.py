@@ -59,7 +59,8 @@ class RenderTests(Base):
     def test_empty_database(self):
         h = self.html()
         self.assertIn("0 new matches", h)
-        self.assertIn("Health", h)
+        self.assertIn("Coverage", h)
+        self.assertNotIn("Health", h)
         self.assertNotIn("Needs you now", h)
         self.assertNotIn("New matches", h)
         self.assertIn('class="red"', h)  # never ran: stale
@@ -68,7 +69,7 @@ class RenderTests(Base):
         self.run_fetch()
         self.add_job(title='<script>alert("x")</script> \'q\'', url="javascript:alert(1)")
         h = self.html()
-        self.assertNotIn("<script>", h)
+        self.assertNotIn("<script>alert", h)
         self.assertIn("&lt;script&gt;", h)
         self.assertNotIn("javascript:", h.split("<body>")[1])
         self.assertNotIn("<a href", h.split('id="matches"')[1].split("</section>")[0])
@@ -139,16 +140,15 @@ class RenderTests(Base):
         self.assertEqual(d["fetch_problems"], 1)
         self.assertEqual(d["fetch_ok"], 1)
 
-    def test_closed_since_last_run(self):
+    def test_closed_roles_have_no_count_line(self):
         self.run_fetch()
         old, new = self.add_job(), self.add_job()
-        self.db.conn.execute("UPDATE jobs SET is_open=0, closed_at=? WHERE job_id=?",
-                             (iso(NOW - timedelta(days=3)), old.job_id))
         self.db.conn.execute("UPDATE jobs SET is_open=0, closed_at=? WHERE job_id=?",
                              (iso(NOW - timedelta(minutes=5)), new.job_id))
         self.db.conn.commit()
         h = self.html()
-        self.assertIn("Closed since the last run</dt><dd>1<", h)
+        self.assertNotIn("Closed since", h)
+        self.assertIn("1 counted live role,", h)
 
     def test_mark_missing_sets_and_clears_closed_at(self):
         j = self.add_job()
@@ -199,19 +199,23 @@ class RenderTests(Base):
         self.run_fetch(ok=False, error="HTTP 429 (rate limited; left for the next run)")
         self.assertIn("Rate limited", self.html())
 
-    def test_parses_and_no_script_tag(self):
+    def test_parses_and_only_one_inline_script(self):
         self.run_fetch()
         self.add_job()
 
         class P(HTMLParser):
             tags: list[str] = []
+            attrs_seen: list[tuple] = []
 
             def handle_starttag(self, tag, attrs):
                 self.tags.append(tag)
+                self.attrs_seen += [(tag, k) for k, _ in attrs]
 
         p = P()
         p.feed(self.html())
-        self.assertNotIn("script", p.tags)
+        self.assertLessEqual(p.tags.count("script"), 1)  # the inline filter/sort script
+        self.assertNotIn(("script", "src"), p.attrs_seen)  # nothing external
+        self.assertNotIn("link", p.tags)
         self.assertIn("section", p.tags)
 
 

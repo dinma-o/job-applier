@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from ..boards.overrides import apply_override_for
-from ..db import Database
+from ..db import Database, now_iso
 from ..fetchers._common import TOKEN_RE
 from ..models import AtsType, Company, JobState, Stage
 from ..net import HttpClient, HttpError
@@ -135,6 +135,7 @@ def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None
             continue
         if gone and apply:
             with db.transaction() as tx:
-                tx.executemany("UPDATE jobs SET is_open = 0 WHERE job_id = ?", [(g,) for g in gone])
+                tx.executemany("UPDATE jobs SET is_open = 0, closed_at = COALESCE(closed_at, ?) WHERE job_id = ?",
+                               [(now_iso(), g) for g in gone])
         report.closed += gone
     return report

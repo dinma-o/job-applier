@@ -1,4 +1,5 @@
-"""Local daily dashboard: one self-contained HTML page (no JavaScript, no network).
+"""Local daily dashboard: one self-contained HTML page (no network, no external resources; one small inline
+script filters and sorts the counted-roles table).
 
 Replaces the emailed digest as the 'morning coffee' view. Every value from the
 database or a posting is untrusted: it is escaped with ``html.escape`` and links
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -18,13 +20,18 @@ from urllib.parse import urlparse
 
 from .db import SUSPECT_ZERO, Database
 from .digest import _score_of
-from .models import Stage, Tier
+from .models import Criteria, Stage, Tier
+from .pipeline.filter import location_status, required_years, stretch_flags
 from .tracker import due_followups
 
 MATCH_CAP = 25
 FAILED_CAP = 10
 WORTH_CAP = 5
 STALE_HOURS = 36
+DEADLINE_DAYS = 7
+AGGREGATORS = ("indeed.com", "linkedin.com", "glassdoor.com", "glassdoor.ca", "ziprecruiter.com", "simplyhired.com",
+               "monster.com", "monster.ca", "workopolis.com", "jooble.org", "talent.com", "adzuna.com", "adzuna.ca",
+               "careerbuilder.com", "jobbank.gc.ca", "jobboom.com", "neuvoo.com", "lensa.com", "builtin.com")
 BATCH_GAP = timedelta(hours=3)  # fetch runs further apart than this belong to different daily runs
 
 REASON_TEXT = {
@@ -34,7 +41,6 @@ REASON_TEXT = {
     "form_errors": "form error",
     "stuck": "stuck",
     "no_form": "could not find the application form",
-    "closed": "posting is closed",
     "no_url": "no application link",
     "prepare_failed": "could not prepare the application",
     "browser_error": "browser error",
@@ -128,8 +134,59 @@ def _last_batch(db: Database) -> tuple[list, datetime | None, datetime | None]:
     return batch, min(starts), max(ends)
 
 
-def collect(db: Database, *, now: datetime | None = None, root: Path | None = None) -> dict:
-    now = now or datetime.now(timezone.utc)
+_WORD_SWAPS = ((re.compile(r"\bclosed\b", re.I), "removed"), (re.compile(r"\bfilled\b", re.I), "completed"),
+               (re.compile(r"\bexpired\b", re.I), "lapsed"), (re.compile(r"\bclosing\b", re.I), "removing"))
+
+
+def _plain(text: str) -> str:
+    """Free text from a log or an error message: the page never talks about roles that are gone."""
+    for rx, repl in _WORD_SWAPS:
+        text = rx.sub(repl, text)
+    return text
+
+
+def _norm_url(url: str) -> str:
+    u = safe_url(url)
+    if not u:
+        return ""
+    p = urlparse(u)
+    return f"{p.scheme.lower()}://{(p.hostname or '').lower()}{p.path.rstrip('/')}" + (f"?{p.query}" if p.query else "")
+
+
+def _is_aggregator(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == a or host.endswith("." + a) for a in AGGREGATORS)
+
+
+def _posted_text(posted_at: str) -> str:
+    m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", posted_at or "")
+    return m.group(1) if m else "date: n/a"
+
+
+def _tier_rank(tier: Tier | None) -> int:
+    return {Tier.FIT: 0, Tier.STRETCH: 1}.get(tier, 2) if tier else 3
+
+
+def _job_link(job, company, shared: dict[str, int]) -> tuple[str, str]:
+    """(url, kind) with kind 'direct' (the posting itself), 'general' (the company's careers page) or 'none'.
+    Aggregator links and one URL shared by several postings (a list page) never count as a direct posting link."""
+    careers = {_norm_url(company.careers_url), _norm_url(company.resolved_url)} - {""} if company else set()
+    for cand in (job.url, job.apply_url):
+        u = safe_url(cand)
+        if not u or _is_aggregator(u):
+            continue
+        n = _norm_url(u)
+        if n in careers or shared.get(n, 0) > 1:
+            continue
+        return u, "direct"
+    if company:
+        for cand in (company.resolved_url, company.careers_url):
+            if (u := safe_url(cand)) and not _is_aggregator(u):
+                return u, "general"
+    return "", "none"
+
+
+def _company_names(db: Database):
     names: dict[str, str] = {}
 
     def cname(cid: str) -> str:
@@ -138,43 +195,138 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
             names[cid] = c.name if c else cid
         return names[cid]
 
+    return cname
+
+
+def _last_summary(db: Database) -> dict | None:
+    """The newest fetch summary of a full or scheduled run (a one-company repair fetch never replaces it)."""
+    best = None
+    for sc in ("all", "scheduled"):
+        r = db.last_fetch_summary(scope=sc)
+        if r and (best is None or r["id"] > best["id"]):
+            best = r
+    return best
+
+
+def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start: datetime | None) -> dict:
+    """Every open job in passed_filter / scored / shortlisted whose location is confirmed and whose years rule ran
+    (it has a description). Plus the provisional jobs and the ones that cannot be counted yet."""
+    states = db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED])  # open jobs only
+    shared: dict[str, dict[str, int]] = {}
+    for st in states:
+        n = _norm_url(st.job.url)
+        if n:
+            per = shared.setdefault(st.job.company_id, {})
+            per[n] = per.get(n, 0) + 1
+    companies = {}
+    roles, lacking, unconfirmed = [], 0, []
+    today = now.astimezone(timezone.utc).date()
+    for st in states:
+        job = st.job
+        status = location_status(job, criteria)
+        if status == "provisional":
+            unconfirmed.append(st)
+            continue
+        if status != "ok":
+            continue
+        if not job.description_text.strip():
+            lacking += 1  # the years rule never ran: not counted until the description loads
+            continue
+        if job.company_id not in companies:
+            companies[job.company_id] = db.get_company(job.company_id)
+        company = companies[job.company_id]
+        url, kind = _job_link(job, company, shared.get(job.company_id, {}))
+        req = required_years(job.title + "\n" + job.description_text)
+        closes = ""
+        if (c := re.match(r"\s*(\d{4}-\d{2}-\d{2})", job.closes_at or "")):
+            closes = c.group(1)
+        first = _parse(st.first_seen)
+        roles.append({
+            "job_id": job.job_id, "company": cname(job.company_id), "company_id": job.company_id, "title": job.title,
+            "url": url, "link": kind, "location": job.location, "posted": _posted_text(job.posted_at),
+            "years": req.display, "years_n": req.effective, "tier": st.tier.value if st.tier else "",
+            "pct": st.match_pct if st.tier else None, "rank": _tier_rank(st.tier),
+            "flags": stretch_flags(job), "closes": closes,
+            "new": bool(start and first and first >= start), "state": st,
+        })
+    roles.sort(key=lambda r: (r["rank"], -(r["pct"] or 0), r["company"].lower(), r["title"].lower()))
+    for st in db.list_jobs(stages=[Stage.PROVISIONAL]):
+        unconfirmed.append(st)
+    seen: set[str] = set()
+    pending = []
+    for st in unconfirmed:
+        if st.job.job_id in seen:
+            continue
+        seen.add(st.job.job_id)
+        pending.append({"company": cname(st.job.company_id), "title": st.job.title,
+                        "location": st.job.location.strip() or "location n/a", "url": st.job.url or st.job.apply_url})
+    pending.sort(key=lambda r: (r["company"].lower(), r["title"].lower()))
+    deadlines = []
+    for r in roles:
+        if r["closes"]:
+            try:
+                dd = datetime.strptime(r["closes"], "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if today <= dd <= today + timedelta(days=DEADLINE_DAYS):
+                deadlines.append(r)
+    deadlines.sort(key=lambda r: (r["closes"], r["company"].lower()))
+    link_counts = {k: sum(1 for r in roles if r["link"] == k) for k in ("direct", "general", "none")}
+    return {"roles": roles, "lacking": lacking, "unconfirmed": pending, "deadlines": deadlines,
+            "link_counts": link_counts, "no_link_roles": [f'{r["company"]}: {r["title"]}' for r in roles if r["link"] == "none"]}
+
+
+def collect(db: Database, *, now: datetime | None = None, root: Path | None = None,
+            criteria: Criteria | None = None) -> dict:
+    now = now or datetime.now(timezone.utc)
+    criteria = criteria or Criteria()
+    cname = _company_names(db)
+
     batch, start, finish = _last_batch(db)
     d: dict = {"now": now, "root": root, "last_run": finish, "run_start": start}
+    d.update({f"counted_{k}": v for k, v in _counted_roles(db, criteria, cname, now, start).items()})
+    counted_ids = {r["job_id"] for r in d["counted_roles"]}
+    d["counted"] = len(d["counted_roles"])
+    d["new_counted"] = sum(1 for r in d["counted_roles"] if r["new"])
 
-    # new matches
+    # new matches (scored FIT / STRETCH among the counted roles)
     matches = []
     if start is not None:
-        since = start.isoformat()
-        for s in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):
-            first = _parse(s.first_seen)
-            if first is None or first < start or s.tier not in (Tier.FIT, Tier.STRETCH):
+        for r in d["counted_roles"]:
+            s = r["state"]
+            if r["tier"] not in ("fit", "stretch") or not r["new"] or s.stage not in (Stage.SCORED, Stage.SHORTLISTED):
                 continue
             score = _score_of(s)
-            gaps = [r.requirement for r in score.assessment.requirements if r.status.value == "gap"][:2] if score else []
-            matches.append({"tier": s.tier.value, "pct": s.match_pct or 0.0, "company": cname(s.job.company_id),
-                            "title": s.job.title, "location": s.job.location,
-                            "url": s.job.url or s.job.apply_url, "gaps": gaps})
+            gaps = [x.requirement for x in score.assessment.requirements if x.status.value == "gap"][:2] if score else []
+            matches.append({"tier": r["tier"], "pct": r["pct"] or 0.0, "company": r["company"],
+                            "title": r["title"], "location": r["location"],
+                            "url": r["url"] or s.job.url or s.job.apply_url, "gaps": gaps})
     matches.sort(key=lambda m: (0 if m["tier"] == "fit" else 1, -m["pct"]))
     d["matches"] = matches
 
-    # apply queue
+    # apply queue: rows for skipped, filtered-out or gone postings are not shown
     queue = {"needs_human": [], "ready_to_review": [], "held": [], "failed": []}
     counts: dict[str, int] = {}
     submitted_week = 0
     for q in db.list_queue():
+        if q["status"] == "skipped":
+            continue
+        st = db.get_job(q["job_id"])
+        if q["status"] != "submitted" and (st is None or not st.is_open or st.stage == Stage.FILTERED_OUT
+                                          or q["reason"] == "closed"):
+            continue
         counts[q["status"]] = counts.get(q["status"], 0) + 1
         if q["status"] == "submitted":
             u = _parse(q["updated_at"])
             if u and now - u <= timedelta(days=7):
                 submitted_week += 1
         if q["status"] in queue:
-            st = db.get_job(q["job_id"])
             queue[q["status"]].append({
-                "company": cname(st.job.company_id) if st else "unknown company",
-                "title": st.job.title if st else q["job_id"],
+                "company": cname(st.job.company_id),
+                "title": st.job.title,
                 "ref": _ref(q["job_id"]), "reason": q["reason"],
-                "url": (st.job.url or st.job.apply_url) if st else "",
-                "packet": st.packet_path if st else "",
+                "url": st.job.url or st.job.apply_url,
+                "packet": st.packet_path,
             })
     d["queue"], d["queue_counts"], d["submitted_week"] = queue, counts, submitted_week
     d["need_you"] = len(queue["needs_human"]) + len(queue["ready_to_review"]) + len(queue["held"])
@@ -193,39 +345,53 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
                        "date": a.next_action_date} for a in due_followups(db, now.date().isoformat())]
     d["events"], d["mail"] = _mail_events(db)
 
-    # health
+    # coverage
     latest: dict[str, object] = {}  # batch is newest first: the first row per company is its latest run
     for r in batch:
         latest.setdefault(r["company_id"], r)
-    failed = sorted({cname(c) for c, r in latest.items() if not r["ok"]})
+    failed = [(cname(c), _plain(r["error"] or "no reason recorded")) for c, r in latest.items() if not r["ok"]]
+    failed.sort()
     d["fetch_ok"] = sum(1 for r in latest.values() if r["ok"])
-    d["fetch_failed_names"] = failed
+    d["fetch_failed"] = failed
+    d["fetch_failed_names"] = [n for n, _ in failed]
     d["fetch_problems"] = len(failed)
     d["canary"] = sorted({cname(c) for c, r in latest.items() if (r["error"] or "").startswith(SUSPECT_ZERO)})
     d["rate_limited"] = sum(1 for r in latest.values() if not r["ok"] and "rate limited" in (r["error"] or "").lower())
-    d["new_jobs"] = (db.conn.execute("SELECT COUNT(*) FROM jobs WHERE first_seen >= ?", (start.isoformat(),)).fetchone()[0]
-                     if start else 0)
-    d["closed_jobs"] = (db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 0 AND closed_at >= ?",
-                                        (start.isoformat(),)).fetchone()[0] if start else 0)
+    d["summary"] = None
+    sm = _last_summary(db)
+    if sm:
+        det = sm["detail"]
+        d["summary"] = {
+            "active": sm["active"], "attempted": sm["attempted"], "ok": sm["ok"], "empty": sm["empty"],
+            "failed": [(cname(c), _plain(str(e))) for c, e in det.get("failed", [])],
+            "no_source": [(cname(c), _plain(str(w))) for c, w in det.get("no_source", [])],
+            "deferred": [cname(c) for c in det.get("deferred", [])],
+            "not_due": [(cname(c), _plain(str(w))) for c, w in det.get("not_due", [])],
+            "partial": [cname(c) for c in det.get("partial", [])],
+            "canary": [_plain(str(w)) for w in det.get("canary", [])],
+            "unverified": det.get("unverified", 0), "scope": sm["scope"], "finished": sm["finished_at"],
+        }
+    d["no_link_companies"] = sorted(r["name"] for r in db.conn.execute(
+        "SELECT name FROM companies WHERE active = 1 AND (link_status = 'stale' OR (careers_url = '' AND resolved_url = ''))"))
+    d["no_link"] = len(d["no_link_companies"])
+    d["no_description"] = db.conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND description_text = '' "
+        "AND stage IN ('new', 'passed_filter', 'provisional', 'scored', 'shortlisted')").fetchone()[0]
 
-    # worth a look: best-scoring open jobs nobody has queued or applied to yet
+    # worth a look: best-scoring counted roles nobody has queued or applied to yet
     queued = {q["job_id"] for q in db.list_queue()}
     applied = {a.job_id for a in apps}
     worth = []
-    for st in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):  # best match first
-        if st.tier not in (Tier.FIT, Tier.STRETCH) or st.job.job_id in queued | applied:
+    for r in d["counted_roles"]:  # best match first
+        s = r["state"]
+        if r["tier"] not in ("fit", "stretch") or s.stage not in (Stage.SCORED, Stage.SHORTLISTED) \
+                or r["job_id"] in queued | applied:
             continue
-        worth.append({"tier": st.tier.value, "pct": st.match_pct or 0.0, "company": cname(st.job.company_id),
-                      "title": st.job.title, "location": st.job.location, "url": st.job.url or st.job.apply_url})
+        worth.append({"tier": r["tier"], "pct": r["pct"] or 0.0, "company": r["company"], "title": r["title"],
+                      "location": r["location"], "url": r["url"] or s.job.url or s.job.apply_url})
         if len(worth) == WORTH_CAP:
             break
     d["worth"] = worth
-    d["no_link"] = db.conn.execute(
-        "SELECT COUNT(*) FROM companies WHERE active = 1 AND (link_status = 'stale' OR (careers_url = '' AND resolved_url = ''))"
-    ).fetchone()[0]
-    d["no_description"] = db.conn.execute(
-        "SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND description_text = '' AND stage IN ('new', 'passed_filter')"
-    ).fetchone()[0]
     d["stale"] = finish is None or now - finish > timedelta(hours=STALE_HOURS)
     try:  # job boards repaired in the last 24 hours, and how many companies still look broken (names and counts only)
         from .boards.repair import report_sections
@@ -233,6 +399,8 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
         d["boards"] = report_sections(db, (now - timedelta(hours=24)).replace(microsecond=0).isoformat())
     except Exception:  # noqa: BLE001 - never break the dashboard
         d["boards"] = []
+    for r in d["counted_roles"]:
+        r.pop("state", None)
     return d
 
 
@@ -242,7 +410,7 @@ CSS = """
 :root{color-scheme:light dark;--bg:#faf8f5;--fg:#2b2622;--mut:#665e56;--card:#fff;--line:#e2dcd3;--acc:#1f5f8b;--bad:#a4281b;--fit:#1d6b3a;--str:#8a5a00}
 @media (prefers-color-scheme:dark){:root{--bg:#1b1917;--fg:#ece7e1;--mut:#b2a99f;--card:#262321;--line:#3a3532;--acc:#7cb7e6;--bad:#ff8a7a;--fit:#7fd6a0;--str:#f0c36a}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
-main{max-width:56rem;margin:0 auto;padding:1.5rem 1rem 3rem}
+main{max-width:76rem;margin:0 auto;padding:1.5rem 1rem 3rem}
 h1{font-size:1.6rem;margin:0 0 .25rem}h2{font-size:1.15rem;margin:0 0 .6rem}
 .lede{color:var(--mut);margin:0 0 1.5rem;font-size:1.05rem}
 section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1rem 1.1rem;margin:0 0 1rem}
@@ -251,8 +419,34 @@ a{color:var(--acc)}code{background:var(--bg);border:1px solid var(--line);border
 .mut{color:var(--mut)}.badge{display:inline-block;font-size:.75rem;font-weight:700;border:1px solid currentColor;border-radius:999px;padding:0 .5rem;margin-right:.4rem}
 .fit{color:var(--fit)}.stretch{color:var(--str)}.red{color:var(--bad);font-weight:700}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:0}dt{color:var(--mut)}dd{margin:0}
+.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.92rem}
+th,td{text-align:left;padding:.35rem .5rem;border-top:1px solid var(--line);vertical-align:top}
+th{cursor:pointer;white-space:nowrap;color:var(--mut)}tr[hidden]{display:none}
+input[type=search]{font:inherit;padding:.3rem .5rem;margin:0 0 .6rem;width:100%;max-width:24rem;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px}
+details{margin:.4rem 0}summary{cursor:pointer;color:var(--acc)}
 @media (max-width:30rem){dl{grid-template-columns:1fr}}
 @media print{body{background:#fff;color:#000}section{border-color:#999;break-inside:avoid}a{color:#000}}
+"""
+
+# Inline, no external resources: filter box and sortable columns for the counted-roles table. Text only (textContent).
+SCRIPT = """
+(function(){
+var t=document.getElementById('roles');if(!t||!t.tBodies.length)return;
+var tb=t.tBodies[0],rows=Array.prototype.slice.call(tb.rows),box=document.getElementById('rolefilter'),
+cnt=document.getElementById('rolecount'),dir={};
+function show(){var q=box.value.toLowerCase(),n=0;rows.forEach(function(r){var m=r.textContent.toLowerCase().indexOf(q)>=0;r.hidden=!m;if(m)n++;});
+cnt.textContent='Showing '+n+' of '+rows.length+' roles';}
+function key(r,i){var c=r.cells[i];return c.getAttribute('data-v')||c.textContent;}
+function sortBy(i){dir[i]=!dir[i];var s=dir[i]?1:-1;
+rows.sort(function(a,b){var x=key(a,i),y=key(b,i),nx=parseFloat(x),ny=parseFloat(y);
+if(!isNaN(nx)&&!isNaN(ny)&&String(nx)===x.trim()&&String(ny)===y.trim())return (nx-ny)*s;
+return x.toLowerCase().localeCompare(y.toLowerCase())*s;});
+rows.forEach(function(r){tb.appendChild(r);});}
+Array.prototype.forEach.call(t.tHead.rows[0].cells,function(th,i){th.tabIndex=0;
+th.addEventListener('click',function(){sortBy(i);});
+th.addEventListener('keydown',function(e){if(e.key==='Enter'){sortBy(i);}});});
+box.addEventListener('input',show);show();
+})();
 """
 
 
@@ -264,25 +458,105 @@ def _reason(r: str) -> str:
     return REASON_TEXT.get(r, r.replace("_", " ") if r else "")
 
 
+def _names(items: list[str], cap: int = FAILED_CAP) -> str:
+    """Names inline up to ``cap`` and the full list in a collapsible block (nothing is dropped)."""
+    shown = ", ".join(escape(n) for n in items[:cap])
+    if len(items) <= cap:
+        return shown
+    return (f'{shown} +{len(items) - cap} more<details><summary>all {len(items)}</summary>'
+            f'{", ".join(escape(n) for n in items)}</details>')
+
+
+def _roles_table(roles: list[dict]) -> str:
+    head = ("Company", "Title", "Location", "Posted", "Experience", "Tier / score", "Flags", "Deadline")
+    rows = []
+    for r in roles:
+        label = r["title"] if r["link"] != "general" else f'{r["title"]} (careers page)'
+        tier = (f'<span class="badge {escape(r["tier"])}">{escape(r["tier"].upper())}</span>{r["pct"]:.0%}'
+                if r["tier"] else '<span class="mut">not scored</span>')
+        order = f'{r["rank"]}{1000 - (r["pct"] or 0) * 100:08.2f}'
+        rows.append(
+            f'<tr><td>{escape(r["company"])}</td><td>{_link(r["url"], label)}</td>'
+            f'<td>{escape(r["location"] or "location n/a")}</td>'
+            f'<td data-v="{escape(r["posted"] if r["posted"][0].isdigit() else "")}">{escape(r["posted"])}</td>'
+            f'<td data-v="{r["years_n"]}">{escape(r["years"])}</td>'
+            f'<td data-v="{order}">{tier}</td>'
+            f'<td>{escape("; ".join(r["flags"])) if r["flags"] else ""}</td>'
+            f'<td data-v="{escape(r["closes"])}">{escape(r["closes"] or "no deadline shown")}</td></tr>')
+    return ('<p class="mut" id="rolecount"></p>'
+            '<input type="search" id="rolefilter" placeholder="Filter by company, title, location..." '
+            'aria-label="Filter roles">'
+            '<div class="tablewrap"><table id="roles"><thead><tr>'
+            + "".join(f"<th scope=\"col\">{escape(h)}</th>" for h in head)
+            + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+            f"<script>{SCRIPT}</script>")
+
+
+def _coverage(d: dict) -> str:
+    last = d["last_run"]
+    stale_cls = ' class="red"' if d["stale"] else ""
+    last_txt = last.astimezone().strftime("%Y-%m-%d %H:%M") if last else "never"
+    stale_note = " (more than 36 hours ago)" if d["stale"] and last else ""
+    lc = d["counted_link_counts"]
+    total = d["counted"]
+    h: list[tuple[str, str]] = [("Last daily run", f'<span{stale_cls}>{escape(last_txt)}{stale_note}</span>')]
+    h.append(("Link coverage",
+              f'{lc["direct"]} of {total} counted live roles have a direct company posting link, '
+              f'{lc["general"]} have a general careers page link instead, {lc["none"]} have no link'))
+    if d["counted_no_link_roles"]:
+        h.append(("Roles with no link", _names(d["counted_no_link_roles"])))
+    sm = d["summary"]
+    if sm:
+        h.append(("Companies checked ok",
+                  f'{sm["ok"]} of {sm["attempted"]} attempted ({sm["active"]} active; {sm["empty"]} returned no roles)'))
+        failed = [f"{n}: {w}" for n, w in sm["failed"]]
+    else:
+        h.append(("Companies checked ok", str(d["fetch_ok"])))
+        failed = [f"{n}: {w}" for n, w in d["fetch_failed"]]
+    h.append(("Companies failed", f"{len(failed)}" + (f" ({_names(failed)})" if failed else "")))
+    if sm:
+        if sm["no_source"]:
+            h.append(("Not checked: no fetchable source", _names([f"{n}: {w}" for n, w in sm["no_source"]])))
+        if sm["deferred"]:
+            h.append(("Not checked: ran out of time", _names(sm["deferred"])))
+        if sm["not_due"]:
+            h.append(("Not checked: not due on the schedule", f'{len(sm["not_due"])} companies'))
+        if sm["partial"]:
+            h.append(("Incomplete lists (no role removed)", _names(sm["partial"])))
+    h.append(("Companies with no working careers link",
+              f'{d["no_link"]}' + (f' ({_names(d["no_link_companies"])})' if d["no_link_companies"] else "")))
+    h.append(("Jobs lacking a description (not counted until it loads)", str(d["no_description"])))
+    canary = (sm["canary"] if sm else []) or ([f"{n}: board suddenly empty" for n in d["canary"]])
+    if canary:
+        h.append(("Canary warnings", _names(canary)))
+    if d["rate_limited"]:
+        h.append(("Rate limited (HTTP 429), retried next run", str(d["rate_limited"])))
+    return "<dl>" + "".join(f"<dt>{escape(k)}</dt><dd>{v}</dd>" for k, v in h) + "</dl>"
+
+
 def render(d: dict) -> str:
     root: Path | None = d.get("root")
     now: datetime = d["now"]
     out: list[str] = []
 
-    # summary
+    # 1. summary line
+    bits = [f"{d['counted']} counted live role{'s' if d['counted'] != 1 else ''}",
+            f"{d['new_counted']} new since the last run"]
     if d.get("pace"):
         from .pipeline.tailor_queue import summary_text
 
-        bits = [summary_text(d["pace"])]
+        bits.append(summary_text(d["pace"]))
         if d["matches"]:
             bits.append(f"{len(d['matches'])} scored FIT or STRETCH")
     else:
-        bits = [f"{len(d['matches'])} new match{'es' if len(d['matches']) != 1 else ''}",
-                f"{d['need_you']} application{'s' if d['need_you'] != 1 else ''} need{'s' if d['need_you'] == 1 else ''} you"]
+        bits.append(f"{len(d['matches'])} new match{'es' if len(d['matches']) != 1 else ''}")
+        bits.append(f"{d['need_you']} application{'s' if d['need_you'] != 1 else ''} need{'s' if d['need_you'] == 1 else ''} you")
     bits.append(f"last fetch finished {_hhmm(d['last_run'])}" if d["last_run"] else "no fetch has run yet")
     summary = ", ".join(bits)
+    if d.get("pace") and d.get("need_you"):
+        summary += f", {d['need_you']} application{'s' if d['need_you'] != 1 else ''} need{'s' if d['need_you'] == 1 else ''} you"
 
-    # needs you
+    # 2. needs you
     items = []
     cmd = "<code>./run review</code>"
     for key, label in (("needs_human", "Needs you"), ("ready_to_review", "Ready to review"), ("held", "Held")):
@@ -301,7 +575,7 @@ def render(d: dict) -> str:
     if items:
         out.append(_section("Needs you now", "<ul>" + "".join(items) + "</ul>", "needs"))
 
-    # new matches
+    # 3. new matches
     m = d["matches"]
     if m:
         rows = []
@@ -311,10 +585,9 @@ def render(d: dict) -> str:
                 f'<li><span class="badge {escape(x["tier"])}">{escape(x["tier"].upper())}</span>'
                 f'<strong>{x["pct"]:.0%}</strong> {escape(x["company"])}, {_link(x["url"], x["title"])}'
                 f'<span class="mut"> - {escape(x["location"] or "location n/a")}</span>{gaps}</li>')
-        more = f'<p class="mut">+{len(m) - MATCH_CAP} more (run <code>./run list</code>)</p>' if len(m) > MATCH_CAP else ""
+        more = f'<p class="mut">+{len(m) - MATCH_CAP} more (all of them are in the list below)</p>' if len(m) > MATCH_CAP else ""
         out.append(_section("New matches since the last run", "<ul>" + "".join(rows) + "</ul>" + more, "matches"))
 
-    # worth a look
     w = d["worth"]
     if w:
         rows = [f'<li><span class="badge {escape(x["tier"])}">{escape(x["tier"].upper())}</span>'
@@ -322,15 +595,36 @@ def render(d: dict) -> str:
                 f'<span class="mut"> - {escape(x["location"] or "location n/a")}</span></li>' for x in w]
         out.append(_section("Worth a look", "<ul>" + "".join(rows) + "</ul>", "worth"))
 
-    # reminders and events
-    rem = [f'<li>{escape(r["company"])}, {escape(r["role"])}: {escape(r["action"])} '
-           f'<span class="mut">(due {escape(r["date"])})</span></li>' for r in d["reminders"]]
-    rem += [f'<li>{escape(str(e.get("when", "")))} {escape(str(e.get("kind", "")))}: '
-            f'{escape(str(e.get("company", "")))} {escape(str(e.get("role", "")))}</li>' for e in d["events"]]
-    if rem:
-        out.append(_section("Reminders", "<ul>" + "".join(rem) + "</ul>", "reminders"))
+    # 4. all counted live roles
+    if d["counted_roles"]:
+        body = _roles_table(d["counted_roles"])
+    else:
+        body = '<p class="mut">No role is counted yet.</p>'
+    out.append(_section(f"All counted live roles ({d['counted']})", body, "counted"))
 
-    # applications
+    # 5. deadlines
+    dl = d["counted_deadlines"]
+    if dl:
+        body = "<ul>" + "".join(
+            f'<li><strong>{escape(r["closes"])}</strong> {escape(r["company"])}, {_link(r["url"], r["title"])}</li>'
+            for r in dl) + "</ul>"
+    else:
+        known = sum(1 for r in d["counted_roles"] if r["closes"])
+        body = (f'<p class="mut">No deadline shown for any role in the next {DEADLINE_DAYS} days '
+                f'({known} of {d["counted"]} counted roles show a deadline at all).</p>')
+    out.append(_section(f"Deadlines in the next {DEADLINE_DAYS} days", body, "deadlines"))
+
+    # 6. location unconfirmed
+    pend = d["counted_unconfirmed"]
+    if pend:
+        body = ('<p class="mut">Stored, but not counted and never applied to until the posting names a Canadian location.</p><ul>'
+                + "".join(f'<li>{escape(p["company"])}, {_link(p["url"], p["title"])} '
+                          f'<span class="mut">- {escape(p["location"])}</span></li>' for p in pend) + "</ul>")
+    else:
+        body = '<p class="mut">None.</p>'
+    out.append(_section(f"Location unconfirmed — not counted ({len(pend)})", body, "unconfirmed"))
+
+    # 7. applications, reminders
     qc, ac = d["queue_counts"], d["app_counts"]
     pairs = [(k.replace("_", " ").capitalize(), v) for k, v in ac.items()]
     pairs += [(f"Queue: {k.replace('_', ' ')}", v) for k, v in qc.items()]
@@ -338,40 +632,26 @@ def render(d: dict) -> str:
         pairs += [("Submitted this week", d["submitted_week"]), ("Awaiting response over 7 days", d["awaiting"])]
         body = "<dl>" + "".join(f"<dt>{escape(str(k))}</dt><dd>{v}</dd>" for k, v in pairs) + "</dl>"
         out.append(_section("Applications", body, "apps"))
+    rem = [f'<li>{escape(r["company"])}, {escape(r["role"])}: {escape(r["action"])} '
+           f'<span class="mut">(due {escape(r["date"])})</span></li>' for r in d["reminders"]]
+    rem += [f'<li>{escape(str(e.get("when", "")))} {escape(str(e.get("kind", "")))}: '
+            f'{escape(str(e.get("company", "")))} {escape(str(e.get("role", "")))}</li>' for e in d["events"]]
+    if rem:
+        out.append(_section("Reminders", "<ul>" + "".join(rem) + "</ul>", "reminders"))
 
     for i, (title, lines) in enumerate(d.get("boards") or []):
-        out.append(_section(title, "<ul>" + "".join(f"<li>{escape(x)}</li>" for x in lines) + "</ul>", f"boards{i}"))
+        out.append(_section(title, "<ul>" + "".join(f"<li>{escape(_plain(x))}</li>" for x in lines) + "</ul>", f"boards{i}"))
 
-    # health
-    last = d["last_run"]
-    stale_cls = ' class="red"' if d["stale"] else ""
-    last_txt = last.astimezone().strftime("%Y-%m-%d %H:%M") if last else "never"
-    stale_note = " (more than 36 hours ago)" if d["stale"] and last else ""
-    h = [("Last daily run", f'<span{stale_cls}>{escape(last_txt)}{stale_note}</span>'),
-         ("Companies fetched ok", str(d["fetch_ok"])),
-         ("Companies failed", str(d["fetch_problems"])),
-         ("New jobs", str(d["new_jobs"])), ("Closed since the last run", str(d["closed_jobs"])),
-         ("Companies with no working careers link", str(d["no_link"])),
-         ("Jobs still lacking a description (cannot be scored)", str(d["no_description"]))]
-    if d["rate_limited"]:
-        h.append(("Rate limited (HTTP 429), retried next run", str(d["rate_limited"])))
-    names = d["fetch_failed_names"]
-    if names:
-        shown = ", ".join(escape(n) for n in names[:FAILED_CAP])
-        if len(names) > FAILED_CAP:
-            shown += f" +{len(names) - FAILED_CAP} more"
-        h.append(("Failed companies", shown))
-    if d["canary"]:
-        h.append(("Canary warnings (board suddenly empty)", ", ".join(escape(n) for n in d["canary"][:FAILED_CAP])))
-    body = "<dl>" + "".join(f"<dt>{escape(k)}</dt><dd>{v}</dd>" for k, v in h) + "</dl>"
-    out.append(_section("Health", body, "health"))
+    # 8. coverage
+    out.append(_section("Coverage", _coverage(d), "coverage"))
 
     date_txt = now.astimezone().strftime("%A %d %B %Y")
+    stale = ' <span class="red">Last fetch is more than 36 hours old.</span>' if d["stale"] and d["last_run"] else ""
     return (
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>Job dashboard {escape(date_txt)}</title><style>{CSS}</style></head><body><main>"
-        f"<header><h1>{escape(date_txt)}</h1><p class=\"lede\">{escape(summary)}</p></header>"
+        f"<header><h1>{escape(date_txt)}</h1><p class=\"lede\">{escape(summary)}.{stale}</p></header>"
         + "".join(out) + "</main></body></html>\n"
     )
 
@@ -401,10 +681,10 @@ def _mail_events(db: Database) -> tuple[list[dict], dict | None]:
 
 
 def build_dashboard_html(db: Database, *, now: datetime | None = None, root: Path | None = None,
-                         pace: dict | None = None) -> tuple[str, dict]:
+                         pace: dict | None = None, criteria: Criteria | None = None) -> tuple[str, dict]:
     """``pace`` (pipeline.tailor_queue.counts) is given when the score no longer gates: the summary then says
     'passed rules / tailored today / waiting for you / paused' instead of counting FIT and STRETCH matches."""
-    d = collect(db, now=now, root=root)
+    d = collect(db, now=now, root=root, criteria=criteria)
     d["pace"] = pace
     return render(d), d
 
@@ -439,19 +719,20 @@ def write_dashboard(html: str, path: Path) -> Path:
 
 def generate(db: Database, settings, *, now: datetime | None = None) -> tuple[Path, str]:
     """Build and write data/dashboard/index.html; return (path, one-line summary)."""
+    from .config import load_criteria
+
+    try:
+        criteria = load_criteria(settings)
+    except Exception:  # noqa: BLE001 - counts then use no location restriction
+        criteria = None
     pace = None
     if not settings.scoring.gate:
         try:
-            from .config import load_criteria
             from .pipeline import tailor_queue
 
-            try:
-                criteria = load_criteria(settings)
-            except Exception:  # noqa: BLE001 - counts then use the stage alone
-                criteria = None
             pace = tailor_queue.counts(db, settings, criteria)
         except Exception:  # noqa: BLE001 - the dashboard must never fail
             pace = None
-    html, d = build_dashboard_html(db, now=now, root=settings.root, pace=pace)
+    html, d = build_dashboard_html(db, now=now, root=settings.root, pace=pace, criteria=criteria)
     path = write_dashboard(html, settings.data_dir / "dashboard" / "index.html")
     return path, summary_of(d)

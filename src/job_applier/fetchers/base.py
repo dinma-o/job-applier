@@ -34,6 +34,14 @@ class FetchResult(list):
         self.note = note
 
 
+MALFORMED_SKIP_LIMIT = 3  # more skipped malformed records than this and the list is treated as incomplete
+
+
+def malformed_partial(skipped: int) -> bool:
+    """True when too many records were skipped for a list to count as complete (nothing is closed from it)."""
+    return skipped > MALFORMED_SKIP_LIMIT
+
+
 class Fetcher(Protocol):
     ats_type: AtsType
 

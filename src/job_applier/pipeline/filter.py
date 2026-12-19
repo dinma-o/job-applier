@@ -25,6 +25,9 @@ _PLACEHOLDER_LOCATION = re.compile(
     r"^(?:\d+\s+locations?|(?:multiple|various|several|many)\s+locations?|locations?|n/?a|tbd|tba|unknown|none|-+)$", re.I)
 
 
+CANADA_FACET = "canada_facet"  # Job.location_scope value: the list query was restricted to Canada
+
+
 def is_placeholder_location(location: str) -> bool:
     return bool(_PLACEHOLDER_LOCATION.fullmatch((location or "").strip()))
 
@@ -299,7 +302,8 @@ def location_status(job: Job, criteria: Criteria) -> str:
         return "ok"  # no restriction
     location = job.location.strip()
     if not location or _PLACEHOLDER_LOCATION.fullmatch(location):
-        return "provisional"
+        # Found through a Canada-only list query (Workday country facet): still Canada-scoped, just not named.
+        return "ok" if job.location_scope == CANADA_FACET else "provisional"
     ambiguous = {a.strip().lower() for a in criteria.locations_ambiguous}
     for w in wanted:
         if w.strip().lower() in ambiguous:

@@ -117,3 +117,4 @@ Tests run offline, use fake data, and run browsers in the background.
 - Supported job boards: Greenhouse, Lever, Ashby, Workday, SmartRecruiters and Workable, plus a generic browser fallback. Other systems may need a new fetcher.
 - Complex form widgets and some multi-step flows still stop for you to finish.
 - Scores are a guide, not a guarantee. Read a job before you submit.
+- Known gap: public GitHub lead lists (for example the Canada internship and new-grad 2027 repositories, grind-fyi, Zapply, Simplify) are not read. Roles only reach the dashboard through the companies you track. Building that source is out of scope for now.

@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     description_text TEXT NOT NULL DEFAULT '',
     department       TEXT NOT NULL DEFAULT '',
     employment_type  TEXT NOT NULL DEFAULT '',
+    location_scope   TEXT NOT NULL DEFAULT '',      -- 'canada_facet' when the list query was Canada-only
+    closes_at        TEXT NOT NULL DEFAULT '',      -- application deadline when the ATS gives one
     first_seen       TEXT NOT NULL,
     last_seen        TEXT NOT NULL,
     is_open          INTEGER NOT NULL DEFAULT 1,
@@ -98,6 +100,21 @@ CREATE TABLE IF NOT EXISTS fetch_runs (
     error       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS fetch_runs_company ON fetch_runs(company_id, id);
+
+CREATE TABLE IF NOT EXISTS fetch_run_summaries (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at        TEXT NOT NULL,
+    finished_at       TEXT NOT NULL,
+    scope             TEXT NOT NULL DEFAULT 'all',   -- all | scheduled | subset
+    active            INTEGER NOT NULL DEFAULT 0,    -- active companies at the start
+    attempted         INTEGER NOT NULL DEFAULT 0,
+    ok                INTEGER NOT NULL DEFAULT 0,
+    empty             INTEGER NOT NULL DEFAULT 0,
+    failed            INTEGER NOT NULL DEFAULT 0,
+    skipped_no_source INTEGER NOT NULL DEFAULT 0,
+    deferred          INTEGER NOT NULL DEFAULT 0,
+    detail_json       TEXT NOT NULL DEFAULT '{}'     -- id lists and reasons
+);
 
 CREATE TABLE IF NOT EXISTS applications (
     application_id   TEXT PRIMARY KEY,
@@ -159,6 +176,10 @@ class Database:
                                   (reason_code(r["filter_reason"]), r["job_id"]))
         if "needs_refilter" not in cols:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN needs_refilter INTEGER NOT NULL DEFAULT 0")
+        if "location_scope" not in cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN location_scope TEXT NOT NULL DEFAULT ''")
+        if "closes_at" not in cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN closes_at TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -221,7 +242,8 @@ class Database:
                     # carries no text); a placeholder location never replaces a real one; posted_at keeps the
                     # EARLIEST known date, so "30+ days ago" approximations and updated_at fallbacks cannot
                     # make an old posting look new forever.
-                    for k in ("description_text", "location", "apply_url", "url", "department", "employment_type"):
+                    for k in ("description_text", "location", "apply_url", "url", "department", "employment_type",
+                              "location_scope", "closes_at"):
                         if not (row[k] or "").strip():
                             row[k] = old[k]
                     if (old["location"] or "").strip() and _is_placeholder(row["location"]):
@@ -355,9 +377,33 @@ class Database:
                 (company_id, started_at, now_iso(), int(ok), job_count, error[:500]),
             )
 
+    def record_fetch_summary(self, *, started_at: str, scope: str, active: int, attempted: int, ok: int, empty: int,
+                             failed: int, skipped_no_source: int, deferred: int, detail: dict) -> int:
+        with self.transaction() as tx:
+            cur = tx.execute(
+                "INSERT INTO fetch_run_summaries (started_at, finished_at, scope, active, attempted, ok, empty, failed,"
+                " skipped_no_source, deferred, detail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (started_at, now_iso(), scope, active, attempted, ok, empty, failed, skipped_no_source, deferred,
+                 json.dumps(detail)))
+            return int(cur.lastrowid or 0)
+
+    def last_fetch_summary(self, *, scope: str | None = None) -> dict | None:
+        """The newest run summary as a dict (``detail`` parsed), or None. ``scope`` filters (e.g. 'all')."""
+        sql = "SELECT * FROM fetch_run_summaries" + (" WHERE scope = ?" if scope else "") + " ORDER BY id DESC LIMIT 1"
+        r = self.conn.execute(sql, (scope,) if scope else ()).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        try:
+            d["detail"] = json.loads(d.pop("detail_json") or "{}")
+        except ValueError:
+            d["detail"] = {}
+        return d
+
     def last_successful_job_count(self, company_id: str) -> int | None:
         r = self.conn.execute(
-            "SELECT job_count FROM fetch_runs WHERE company_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1",
+            "SELECT job_count FROM fetch_runs WHERE company_id = ? AND ok = 1 AND error NOT LIKE 'canary-drop%' "
+            "ORDER BY id DESC LIMIT 1",
             (company_id,),
         ).fetchone()
         return r["job_count"] if r else None
@@ -370,6 +416,18 @@ class Database:
         streak = 0
         for r in rows:
             if not r["error"].startswith(SUSPECT_ZERO):
+                break
+            streak += 1
+        return streak
+
+    def error_prefix_streak(self, company_id: str, prefix: str) -> int:
+        """How many of the latest runs in a row have a ``fetch_runs.error`` starting with ``prefix``."""
+        rows = self.conn.execute(
+            "SELECT error FROM fetch_runs WHERE company_id = ? ORDER BY id DESC LIMIT 10", (company_id,)
+        ).fetchall()
+        streak = 0
+        for r in rows:
+            if not r["error"].startswith(prefix):
                 break
             streak += 1
         return streak

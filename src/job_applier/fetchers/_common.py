@@ -42,6 +42,15 @@ def get_json(http: HttpClient, url: str, *, what: str, headers: dict[str, str] |
         raise FetchError(f"{what}: response is not valid JSON ({e})") from e
 
 
+_ISO_DATE_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})")
+
+
+def iso_date(value: Any) -> str:
+    """The YYYY-MM-DD at the start of a date/time string, else '' (an application deadline is never guessed)."""
+    m = _ISO_DATE_RE.match(value) if isinstance(value, str) else None
+    return m.group(1) if m else ""
+
+
 def as_str(value: Any) -> str:
     """Coerce an untrusted JSON scalar to a stripped string ('' for None/containers)."""
     if isinstance(value, str):

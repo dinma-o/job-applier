@@ -13,8 +13,8 @@ import logging
 from ..models import AtsType, Company, Job
 from ..net import HttpClient
 from ..textutil import html_to_text, infer_remote
-from ._common import as_str, config_value, get_json
-from .base import FetchError
+from ._common import as_str, config_value, get_json, iso_date
+from .base import FetchError, FetchResult, malformed_partial
 
 log = logging.getLogger(__name__)
 
@@ -31,8 +31,19 @@ class GreenhouseFetcher:
         if not isinstance(raw, list):
             raise FetchError(f"greenhouse {token}: unexpected response shape (no 'jobs' list)")
         jobs = [j for r in raw if isinstance(r, dict) and (j := _to_job(company, r))]
+        skipped = len(raw) - len(jobs)
         log.info("greenhouse %s: %d jobs", token, len(jobs))
-        return jobs
+        return FetchResult(jobs, partial=malformed_partial(skipped), note=f"{skipped} malformed records skipped" if skipped else "")
+
+
+def _deadline(r: dict) -> str:
+    """A closing date from the posting's custom metadata (a field named like 'deadline' / 'closing date'), else ''."""
+    meta = r.get("metadata")
+    for m in meta if isinstance(meta, list) else []:
+        if isinstance(m, dict) and any(w in as_str(m.get("name")).lower() for w in ("deadline", "closing", "close date")):
+            if d := iso_date(m.get("value")):
+                return d
+    return ""
 
 
 def _to_job(company: Company, r: dict) -> Job | None:
@@ -58,4 +69,5 @@ def _to_job(company: Company, r: dict) -> Job | None:
         posted_at=as_str(r.get("first_published")) or as_str(r.get("updated_at")),
         description_text=html_to_text(as_str(r.get("content"))),
         department=dept,
+        closes_at=_deadline(r),
     )

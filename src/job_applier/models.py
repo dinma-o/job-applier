@@ -150,6 +150,12 @@ class Job:
     description_text: str = ""  # plain text (HTML already stripped)
     department: str = ""
     employment_type: str = ""  # full-time, intern, contract ...
+    # How the list query scoped the job: "canada_facet" = found through a Canada-only country facet, so a
+    # missing/placeholder location is still Canada-scoped (filter.location_status honours it). "" = unknown.
+    location_scope: str = ""
+    # ISO date the posting stops accepting applications, where the ATS says so (Workday endDate, SmartRecruiters,
+    # Greenhouse metadata); "" = no deadline shown. Never guessed.
+    closes_at: str = ""
 
     @staticmethod
     def make_id(company_id: str, source: str, source_job_id: str) -> str:

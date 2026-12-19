@@ -25,8 +25,10 @@ from datetime import date, datetime, timedelta, timezone
 from ..models import AtsType, Company, Job
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
-from ._common import HostPacer, RateLimitedError, as_str, config_value
-from .base import FetchError, FetchResult
+from ._common import HostPacer, RateLimitedError, as_str, config_value, iso_date
+from .base import FetchError, FetchResult, malformed_partial
+
+CANADA_FACET = "canada_facet"  # == pipeline.filter.CANADA_FACET (kept local: fetchers do not import the pipeline)
 
 log = logging.getLogger(__name__)
 
@@ -94,15 +96,19 @@ class WorkdayFetcher:
                       budget=FIRST_REQUEST_BUDGET)  # also tells us which facets exist
         facet = _canada_facet(first)
         partial = False
+        skipped = 0  # malformed postings dropped
         if facet:
             postings, partial = _paged(ctx, url, {facet[0]: [facet[1]]}, "", label=label, first=None)
             mode = "canada facet"
             for posting in postings:
-                job = _to_job(company, host, site, posting, today)
+                job = _to_job(company, host, site, posting, today, scope=CANADA_FACET)
                 if job:
                     by_path.setdefault(job.source_job_id, job)
+                else:
+                    skipped += 1
         else:
             mode = f"{len(terms)} search term(s)"
+            partial = True  # no Canada facet: term searches can miss postings, so a missing job proves nothing
             errors: list[str] = []
             for i, term in enumerate(terms):
                 try:
@@ -114,14 +120,17 @@ class WorkdayFetcher:
                 partial = partial or term_partial
                 for posting in postings:
                     job = _to_job(company, host, site, posting, today)
-                    if job and job.source_job_id not in by_path:
+                    if not job:
+                        skipped += 1
+                    elif job.source_job_id not in by_path:
                         by_path[job.source_job_id] = job
             if errors and not by_path:
                 raise FetchError(errors[0])
         log.info("workday %s: %d jobs via %s%s", tenant, len(by_path), mode, " (partial)" if partial else "")
-        return FetchResult(by_path.values(), partial=partial, note=mode)
+        return FetchResult(by_path.values(), partial=partial or malformed_partial(skipped), note=mode)
 
-    def enrich(self, job: Job, company: Company, http: HttpClient) -> Job:
+    def detail_info(self, job: Job, company: Company, http: HttpClient) -> dict:
+        """The ``jobPostingInfo`` document of one posting (paced, 429-aware). Raises FetchError/RateLimitedError."""
         host, tenant, site = _config(company)
         path = job.source_job_id
         if not _PATH_RE.fullmatch(path) or ".." in path:
@@ -146,6 +155,10 @@ class WorkdayFetcher:
         info = data.get("jobPostingInfo") if isinstance(data, dict) else None
         if not isinstance(info, dict):
             raise FetchError(f"workday {tenant} detail: no jobPostingInfo")
+        return info
+
+    def enrich(self, job: Job, company: Company, http: HttpClient) -> Job:
+        info = self.detail_info(job, company, http)
         ext_url = as_str(info.get("externalUrl"))
         if not ext_url.startswith(("https://", "http://")):
             ext_url = job.url
@@ -159,6 +172,7 @@ class WorkdayFetcher:
             remote=infer_remote(location, job.title),
             employment_type=as_str(info.get("timeType")) or job.employment_type,
             posted_at=as_str(info.get("startDate")) or job.posted_at,
+            closes_at=iso_date(info.get("endDate")) or job.closes_at,
         )
 
 
@@ -254,7 +268,7 @@ def _canada_facet(data: dict) -> tuple[str, str] | None:
     return walk(data.get("facets"))
 
 
-def _to_job(company: Company, host: str, site: str, p: dict, today: date) -> Job | None:
+def _to_job(company: Company, host: str, site: str, p: dict, today: date, scope: str = "") -> Job | None:
     path, title = as_str(p.get("externalPath")), as_str(p.get("title"))
     if not title or not _PATH_RE.fullmatch(path) or ".." in path:
         log.warning("workday %s: skipping posting with bad title/path %r", company.company_id, path)
@@ -270,15 +284,26 @@ def _to_job(company: Company, host: str, site: str, p: dict, today: date) -> Job
         remote=infer_remote(location, title),
         url=f"https://{host}/{site}{path}",
         posted_at=parse_posted_on(as_str(p.get("postedOn")), today),
+        location_scope=scope,
     )
 
 
 def _detail_location(info: dict) -> str:
-    names = [as_str(info.get("location"))]
+    """Primary + additional locations joined with '; '. The posting's country is appended to the primary one
+    when its name does not already say it ('Toronto, ON' -> 'Toronto, ON, Canada')."""
+    primary = as_str(info.get("location"))
+    country = info.get("country")
+    country = as_str(country.get("descriptor")) if isinstance(country, dict) else as_str(country)
+    if primary and country and country.lower() not in primary.lower():
+        primary = f"{primary}, {country}"
+    names = [primary]
     extra = info.get("additionalLocations")
     if isinstance(extra, list):
         names += [as_str(x) for x in extra]
     return "; ".join(dict.fromkeys(n for n in names if n))
+
+
+detail_location = _detail_location  # public name for pipeline.relocate
 
 
 _POSTED_RE = re.compile(r"posted\s+(\d+)(\+)?\s+days?\s+ago", re.I)
