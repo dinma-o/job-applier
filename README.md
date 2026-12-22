@@ -12,6 +12,30 @@ companies sheet ──► validate ──► fetch ──► rule filter ──�
                                               you review and type "submit"
 ```
 
+## Screenshots
+
+The local web app (`./run web`), shown with demo data only: fictional companies and a made-up applicant.
+
+![Board on desktop: new roles, application progress, coverage and a today timeline](assets/screenshots/board-desktop.png)
+
+The board: this week's new roles, where each application stands, and what needs you.
+
+<p>
+  <img src="assets/screenshots/board-phone.png" alt="Board on a phone" width="260">
+  <img src="assets/screenshots/needs-phone.png" alt="Needs you list on a phone" width="260">
+  <img src="assets/screenshots/board-phone-dark.png" alt="Board on a phone in dark mode" width="260">
+</p>
+
+The same app on a phone: the board, the short list of steps only you can do (sign-in, email checks, questions), and dark mode.
+
+![Queue on desktop: each pick with its progress from selected to sent](assets/screenshots/queue-desktop.png)
+
+The queue: every role you picked, and how far it has got.
+
+![Review page: the filled form, the values filled, and what is left for you](assets/screenshots/review-desktop.png)
+
+Review: the filled form, each value and where it came from, and what is left for you. Nothing is sent until you type `submit`. Regenerate these with `python3 scripts/make_demo_screenshots.py`.
+
 ## Requirements
 
 - macOS or Linux, Python 3.11 or newer
