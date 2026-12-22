@@ -1015,6 +1015,7 @@ class DailyHookTests(Base):
         order = []
         with mock.patch.object(cli, "_run_fetch", side_effect=lambda c: order.append("fetch") or SimpleNamespace(
                 summary_lines=lambda: [], canary_warnings=[])), \
+             mock.patch.object(cli, "_network_ok", return_value=True), \
              mock.patch.object(cli, "_run_board_repair", side_effect=lambda c, e=None: order.append("boards")) as hook, \
              mock.patch.object(cli, "_run_liveness", side_effect=lambda c: order.append("live") or SimpleNamespace(summary_lines=lambda: [])), \
              mock.patch.object(cli, "_run_score", return_value=SimpleNamespace(stopped_reason="")), \

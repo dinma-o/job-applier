@@ -43,6 +43,7 @@ class LinkStatus(StrEnum):
     RECOVERED = "recovered"  # original link was dead, fallback found a new one
     STALE = "stale"  # dead and no fallback found
     NEEDS_REVIEW = "needs_review"  # reachable but we could not classify it
+    BOT_BLOCKED = "bot_blocked"  # plain HTTP gets 401/403/429 or a bot wall: learned, fetched with the browser; NOT an error
 
 
 class Remote(StrEnum):
@@ -103,6 +104,14 @@ class ReqStatus(StrEnum):
 
 
 # ------------------------------------------------------------------------ companies
+
+
+FETCH_MODE_KEY = "fetch_mode"  # ats_config key: "browser" = never try plain HTTP first (learned or from the sheet)
+LEARNED_AT_KEY = "learned_at"
+
+
+def browser_mode(company: "Company") -> bool:
+    return str((company.ats_config or {}).get(FETCH_MODE_KEY, "")) == "browser"
 
 
 @dataclass

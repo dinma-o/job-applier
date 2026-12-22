@@ -11,6 +11,8 @@ companies_source = "data/Companies.csv"   # point this at YOUR sheet export (.xl
 workbook = "data/workbook.xlsx"          # generated: Companies / Jobs / Applications tabs
 packets_dir = "data/applications"
 digests_dir = "data/digests"
+manual_only = "data/manual_only.csv"    # companies that hire by email / contact page only (private, git-ignored)
+removed_companies = "data/removed_companies.csv"
 
 [http]
 timeout = 20.0
@@ -33,6 +35,9 @@ browser_days_p1 = 2           # used only when scheduled = true
 browser_days_p2 = 4
 browser_days_p3 = 7
 backoff_max_days = 14         # a site that keeps returning nothing is checked ever less often, up to this
+# --- network-outage guard: an offline Mac must never be recorded as hundreds of broken companies
+wait_for_network_minutes = 20 # offline at the start: retry every 60 s for this long, then skip the run
+outage_ratio = 0.5            # more than this share of the first 40 attempts failing with DNS/connection errors = outage, abort
 
 [search]
 # Fallback when a careers link is dead. "none" = only free probing of ATS slugs

@@ -17,12 +17,14 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
 from ..db import Database
-from ..models import AtsType, Company, LinkStatus
+from ..models import FETCH_MODE_KEY, LEARNED_AT_KEY, AtsType, Company, LinkStatus, browser_mode
 from ..net import BlockedUrlError, HttpClient, HttpError, HttpResponse
+from ..netcheck import is_outage_error, outage_sql
 from ..textutil import slugify
 from .detect import detect_from_html, detect_from_url
 from .search import SearchProvider
@@ -71,6 +73,8 @@ class ValidationReport:
     by_status: dict[str, int] = field(default_factory=dict)
     by_ats: dict[str, int] = field(default_factory=dict)
     problems: list[tuple[str, str]] = field(default_factory=list)  # (company name, status)
+    offline: int = 0  # not checked: the network was down (their link status is left exactly as it was)
+    skipped: int = 0  # manual-only companies
 
 
 # ------------------------------------------------------------------------ helpers
@@ -274,17 +278,54 @@ def _search_fallback(company: Company, http: HttpClient, search: SearchProvider)
 # ---------------------------------------------------------------------------- main
 
 
-def validate_company(company: Company, http: HttpClient, search: SearchProvider) -> Company:
-    """Return an updated copy of ``company`` with link status / ATS filled in."""
+class Offline(Exception):
+    """The network is down (DNS failure and the like): the link says nothing, so its status must not change."""
+
+
+def validate_company(company: Company, http: HttpClient, search: SearchProvider, *,
+                     is_offline: Callable[[], bool] | None = None) -> Company:
+    """Return an updated copy of ``company`` with link status / ATS filled in. A DNS failure on one link normally
+    means a dead domain; but when ``is_offline()`` says the whole network is down, the company is returned UNCHANGED
+    (same link_status, same last_checked): an outage never makes a link look dead."""
     try:
-        result = _validate(company, http, search)
+        result = _validate(company, http, search, is_offline)
+    except Offline:
+        return company
     except Exception as e:  # one bad company must not stop a batch
         log.warning("validation of %s failed: %s: %s", company.company_id, type(e).__name__, e)
         result = replace(company, link_status=LinkStatus.NEEDS_REVIEW)
     return replace(result, last_checked=_today())
 
 
-def _validate(company: Company, http: HttpClient, search: SearchProvider) -> Company:
+_WALL_RE = re.compile(r"cf-chl|just a moment|attention required.{0,40}cloudflare|checking your browser|"
+                      r"_abck|akamai.{0,80}access denied|access denied.{0,80}akamai|pardon our interruption", re.I | re.S)
+
+
+def _bot_wall(resp: HttpResponse) -> bool:
+    """A Cloudflare / Akamai style challenge page answered instead of the careers page."""
+    if resp.status not in (200, 202, 403, 429, 503):
+        return False
+    return bool(_WALL_RE.search((resp.body or b"")[:6000].decode("utf-8", "ignore")))
+
+
+def _bot_blocked(company: Company, url: str) -> Company:
+    """Reachable, but plain HTTP is refused (401/403/429 or a bot wall). That is a learned fact, not an error: remember
+    it (fetch_mode browser + learned_at) so later runs go straight to the browser fetcher, and give it its own status."""
+    ats, cfg = detect_from_url(url)
+    learned = company.ats_config.get(LEARNED_AT_KEY) or _today()
+    updated = replace(company, resolved_url=url, link_status=LinkStatus.BOT_BLOCKED,
+                      ats_config={**company.ats_config, FETCH_MODE_KEY: "browser", LEARNED_AT_KEY: learned})
+    if ats != AtsType.UNKNOWN:
+        updated = replace(updated, ats_type=ats, ats_config={**cfg, **{k: v for k, v in updated.ats_config.items()
+                                                                        if k in (FETCH_MODE_KEY, LEARNED_AT_KEY)}})
+    log.debug("%s: bot blocked, will be fetched with the browser", company.company_id)
+    return updated
+
+
+def _validate(company: Company, http: HttpClient, search: SearchProvider,
+              is_offline: Callable[[], bool] | None = None) -> Company:
+    if browser_mode(company):  # already learned (or told by the sheet): no plain-HTTP attempt, nothing to report
+        return replace(company, link_status=LinkStatus.BOT_BLOCKED)
     url = company.careers_url.strip()
     if not url:
         return _fallback(company, http, search)
@@ -294,10 +335,14 @@ def _validate(company: Company, http: HttpClient, search: SearchProvider) -> Com
     except BlockedUrlError:
         return _fallback(company, http, search)
     except HttpError as e:
+        if is_offline is not None and is_outage_error(str(e)) and is_offline():
+            raise Offline(str(e)) from e
         if "exceeds" in str(e):  # reachable, just a huge page (net.py's size-cap message)
             return _needs_review(company, url)
         return _fallback(company, http, search)
 
+    if resp.ok and _bot_wall(resp):
+        return _bot_blocked(company, url)
     if resp.ok:
         same = normalize_url(resp.url) == normalize_url(url)
         ats, cfg = _classify(url, resp)
@@ -308,8 +353,8 @@ def _validate(company: Company, http: HttpClient, search: SearchProvider) -> Com
             ats_config=cfg,
             link_status=LinkStatus.OK if same else LinkStatus.REDIRECTED,
         )
-    if resp.status in BOT_STATUSES:
-        return _needs_review(company, url)
+    if resp.status in BOT_STATUSES or _bot_wall(resp):
+        return _bot_blocked(company, url)
     return _fallback(company, http, search)
 
 
@@ -329,18 +374,33 @@ def validate_all(
     *,
     only_unchecked: bool = False,
     company_ids: list[str] | None = None,
+    skip_ids: set[str] | frozenset[str] | None = None,
+    is_offline: Callable[[], bool] | None = None,
 ) -> ValidationReport:
     companies = db.list_companies(active_only=True)
+    report = ValidationReport()
+    if skip_ids:  # manual-only companies have no careers link to check
+        kept = [c for c in companies if c.company_id not in skip_ids]
+        report.skipped = len(companies) - len(kept)
+        companies = kept
     if company_ids is not None:
         wanted = set(company_ids)
         companies = [c for c in companies if c.company_id in wanted]
     if only_unchecked:
         companies = [c for c in companies if c.link_status == LinkStatus.UNCHECKED]
 
-    report = ValidationReport()
     total = len(companies)
+    offline_run = 0
     for i, company in enumerate(companies, start=1):
-        updated = validate_company(company, http, search)
+        updated = validate_company(company, http, search, is_offline=is_offline)
+        if updated is company:  # Offline: nothing learned, nothing saved
+            report.offline += 1
+            offline_run += 1
+            if offline_run >= 5:  # five in a row: the network is down, stop instead of grinding through the list
+                log.warning("link check stopped: the network looks down")
+                break
+            continue
+        offline_run = 0
         db.upsert_company(updated)  # save as we go: a crash keeps progress
         report.checked += 1
         status, ats = updated.link_status.value, updated.ats_type.value
@@ -350,3 +410,108 @@ def validate_all(
             report.problems.append((company.name, status))
         log.info("[%d/%d] %s: %s %s", i, total, company.name, status, ats)
     return report
+
+
+# ------------------------------------------------------------------ three-outcome link report (stored data only)
+
+WORKS, LOADS_NO_JOBS, DEAD, BLOCKED, UNKNOWN = "works", "loads_no_jobs", "dead", "blocked", "unknown"
+WORKS_BROWSER = "works (browser)"  # plain HTTP is refused (bot wall); the browser fetch returned jobs
+REPORT_COLUMNS = ["company", "careers_url", "verdict", "last_ok_fetch", "jobs_last_fetch", "link_status", "notes"]
+_BLOCK_RE = re.compile(r"\b(401|403|429)\b|forbidden|access denied|rate.?limit|captcha|cloudflare|bot (wall|protection)", re.I)
+_DEAD_RE = re.compile(r"\b(404|410|5\d\d)\b|could not open|ssl|certificate|not found|timed out|timeout|refused|"
+                      r"unreachable|no careers url|invalid url", re.I)
+
+
+def link_verdict(db: Database, company: Company, *, url: str = "") -> dict[str, str]:
+    """One company's verdict from what is already stored (fetch_runs, jobs, link_status). No network.
+
+    works          the fetcher returned at least one job in its last successful (non-outage) fetch
+    loads_no_jobs  the page loads (2xx) but the fetcher reads no jobs from it
+    dead           the link is stale or the fetch keeps failing (404/5xx, cannot open)
+    blocked        the site answers 401/403/429 or a bot wall: reachable, not readable
+    unknown        never fetched and never checked (nothing stored to judge from)
+
+    Fetch runs that failed on a network outage are ignored: they say nothing about the company."""
+    clause, params = outage_sql()
+    base = f"FROM fetch_runs WHERE company_id = ? AND {clause}"
+    last_ok = db.conn.execute(f"SELECT started_at, job_count {base} AND ok = 1 ORDER BY id DESC LIMIT 1",
+                              (company.company_id, *params)).fetchone()
+    latest = db.conn.execute(f"SELECT ok, error {base} ORDER BY id DESC LIMIT 1",
+                             (company.company_id, *params)).fetchone()
+    n_out = db.conn.execute("SELECT COUNT(*) FROM fetch_runs WHERE company_id = ? AND ok = 0", (company.company_id,)).fetchone()[0]
+    n_out -= db.conn.execute(f"SELECT COUNT(*) {base} AND ok = 0", (company.company_id, *params)).fetchone()[0]
+    notes: list[str] = []
+    if n_out:
+        notes.append(f"{n_out} offline run(s) ignored")
+    status = company.link_status
+    err = (latest["error"] if latest and not latest["ok"] else "") or ""
+    if err.lower().startswith("browser error"):  # the browser itself failed to start: says nothing about the link
+        notes.append("latest run: the browser could not start (ignored)")
+        err = ""
+    suspect = bool(latest and str(latest["error"]).startswith("suspect-zero"))
+    jobs = int(last_ok["job_count"]) if last_ok else 0
+    last_when = str(last_ok["started_at"]) if last_ok else ""
+    via_browser = browser_mode(company) or status == LinkStatus.BOT_BLOCKED
+    if last_ok and jobs >= 1:
+        verdict = WORKS_BROWSER if via_browser else WORKS
+        if err:
+            notes.append(f"latest fetch failed: {err[:80]}")
+    elif err and _BLOCK_RE.search(err):
+        verdict = BLOCKED
+        notes.append(err[:100])
+    elif status == LinkStatus.STALE or not (url or company.careers_url or company.resolved_url).strip() \
+            or (err and not suspect and _DEAD_RE.search(err)) or (err and not suspect and not last_ok):
+        verdict = DEAD
+        notes.append(err[:100] if err else f"link status {status.value}")
+    elif last_ok or suspect or status in (LinkStatus.OK, LinkStatus.REDIRECTED, LinkStatus.RECOVERED):
+        verdict = LOADS_NO_JOBS
+        if suspect:
+            notes.append("latest fetch returned 0 jobs after a non-empty one")
+    elif status == LinkStatus.BOT_BLOCKED:
+        verdict = UNKNOWN
+        notes.append("bot-blocked: read with the browser; not fetched yet")
+    elif status == LinkStatus.NEEDS_REVIEW:
+        verdict = BLOCKED
+        notes.append("reachable but not readable (bot protection or oversized page)")
+    else:
+        verdict = UNKNOWN
+        notes.append("never fetched or checked")
+    return {"verdict": verdict, "last_ok_fetch": last_when, "jobs_last_fetch": str(jobs) if last_ok else "",
+            "notes": re.sub(r"\s+", " ", "; ".join(notes)).strip()}
+
+
+def build_link_report(db: Database, *, skip_ids: set[str] | frozenset[str] | None = None) -> list[dict[str, str]]:
+    """Rows for every ACTIVE company except manual-only ones (they have no careers link). Uses the effective
+    careers URL (a repaired board's override wins)."""
+    from ..boards.overrides import apply_overrides
+
+    rows = []
+    for c in apply_overrides(db, db.list_companies(active_only=True)):
+        if skip_ids and c.company_id in skip_ids:
+            continue
+        url = (c.resolved_url or c.careers_url).strip()
+        v = link_verdict(db, c, url=url)
+        rows.append({"company": c.name, "careers_url": url, "link_status": c.link_status.value, **v})
+    rows.sort(key=lambda r: (r["verdict"], r["company"].lower()))
+    return rows
+
+
+def write_link_report(rows: list[dict[str, str]], path) -> None:
+    """data/link_report.csv: atomic, formula-safe (csvio), mode 0600."""
+    import os
+    from pathlib import Path
+
+    from ..sheets import csvio
+
+    csvio.write_csv(path, REPORT_COLUMNS, [[r[c] for c in REPORT_COLUMNS] for r in rows])
+    try:
+        os.chmod(Path(path), 0o600)
+    except OSError:
+        pass
+
+
+def verdict_counts(rows: list[dict[str, str]]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for r in rows:
+        out[r["verdict"]] = out.get(r["verdict"], 0) + 1
+    return out

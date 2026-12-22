@@ -33,6 +33,7 @@ class LivenessReport:
     closed: list[str] = field(default_factory=list)
     unknown: int = 0
     suspect: list[str] = field(default_factory=list)  # company ids whose 404s were not trusted
+    skipped_inactive: int = 0  # companies switched off (active = 0): their postings are not asked about
 
     def summary_lines(self) -> list[str]:
         lines = [f"Liveness: checked {self.checked}, closed {len(self.closed)}, could not tell {self.unknown}"]
@@ -94,7 +95,7 @@ def _ashby_open_ids(http: HttpClient, token: str) -> set[str] | None:
 
 
 def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None = None,
-                apply: bool = True) -> LivenessReport:
+                apply: bool = True, skip_ids: set[str] | frozenset[str] | None = None) -> LivenessReport:
     report = LivenessReport()
     by_company: dict[str, list[JobState]] = {}
     for s in db.list_jobs(stages=CHECK_STAGES):  # list_jobs returns open jobs only by default
@@ -103,7 +104,12 @@ def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None
         by_company.setdefault(s.job.company_id, []).append(s)
 
     for cid, states in by_company.items():
+        if skip_ids and cid in skip_ids:
+            continue  # manual-only company: no job board to ask
         company = apply_override_for(db, db.get_company(cid))
+        if company is not None and not company.active:
+            report.skipped_inactive += 1
+            continue
         gone: list[str] = []
         checked = 0
         ashby_ids: set[str] | None = None

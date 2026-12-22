@@ -69,6 +69,8 @@ class PathSettings:
     workbook: str = "data/workbook.xlsx"  # generated Companies/Jobs/Applications
     packets_dir: str = "data/applications"
     digests_dir: str = "data/digests"
+    manual_only: str = "data/manual_only.csv"  # companies that hire by email / contact page only (private, git-ignored)
+    removed_companies: str = "data/removed_companies.csv"  # companies taken off the sheet, with the reason (private)
 
 
 @dataclass
@@ -98,6 +100,10 @@ class IngestSettings:
     browser_days_p2: int = 4
     browser_days_p3: int = 7
     backoff_max_days: int = 14  # a site that keeps returning nothing is checked ever less often, up to this
+    # --- network-outage guard (see netcheck.py): offline runs must never look like company failures
+    wait_for_network_minutes: float = 20.0  # offline at the start: retry every 60 s this long, then skip the run
+    outage_ratio: float = 0.5  # more than this share of the first `outage_sample` attempts failing on DNS/connection = outage
+    outage_sample: int = 40
 
 
 @dataclass

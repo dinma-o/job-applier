@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
-from ..models import AtsType, Company, Job, LinkStatus, Remote
+from ..models import AtsType, Company, Job, LinkStatus, Remote, browser_mode
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote, normalize_whitespace
 from ._common import TOKEN_RE, as_str
@@ -1020,19 +1020,28 @@ class BrowserFallbackFetcher:
             raise FetchError(f"{company.company_id}: no http(s) careers URL")
         if company.link_status == LinkStatus.STALE:
             raise FetchError(f"{company.company_id}: the careers link is dead; fix Careers URL in the sheet")
-        try:
-            jobs = self._jsonld.fetch(company, http, search_terms=search_terms)
-        except FetchError as e:
-            log.info("browser %s: plain fetch failed (%s); rendering", company.company_id, e)
-            jobs = []
-        if jobs:
-            return jobs
+        bot = False
+        if browser_mode(company):
+            jobs = []  # learned (or told) that plain HTTP is refused: go straight to the browser
+            log.debug("browser %s: fetch_mode browser, skipping the plain request", company.company_id)
+        else:
+            try:
+                jobs = self._jsonld.fetch(company, http, search_terms=search_terms)
+            except FetchError as e:
+                bot = bool(re.search(r"HTTP (401|403|429)\b", str(e)))
+                log.info("browser %s: plain fetch failed (%s); rendering", company.company_id, e)
+                jobs = []
+            if jobs:
+                return jobs
         page = self._render(start)
         jobs = extract_jobs(company, page)
         if not jobs:  # a landing page: follow its "view all jobs" link once
             hop = listing_link(page)
             if hop:
-                log.info("browser %s: following %s", company.company_id, hop)
+                log.debug("browser %s: following %s", company.company_id, hop)
                 jobs = extract_jobs(company, self._render(hop))
         log.info("browser %s: %d jobs from the rendered page", company.company_id, len(jobs))
+        if bot and jobs:
+            jobs = FetchResult(jobs, partial=bool(getattr(jobs, "partial", False)))
+            jobs.bot_blocked = True
         return jobs

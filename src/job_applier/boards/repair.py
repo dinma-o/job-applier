@@ -24,12 +24,13 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .. import net
 from ..llm.base import LLMError
+from ..netcheck import is_outage_error
 from ..models import AtsType, Company, LinkStatus
 from . import detect as dt
 from .overrides import OverrideStore, apply_override, disagreements, now_iso, store_for_db  # noqa: F401
@@ -86,6 +87,7 @@ class Guard:
         self.requests = 0
         self.capped = False
         self.blocked: list[str] = []  # hosts blocked during this run
+        self.outage_errors = 0  # requests that failed because the network itself is down (DNS, unreachable)
         self._last = None  # when the previous request started
 
     # -- HttpClient look-alike -------------------------------------------------
@@ -114,7 +116,12 @@ class Guard:
                 self._sleep(wait)
         self._last = self._clock()
         self.requests += 1
-        resp = send()
+        try:
+            resp = send()
+        except net.HttpError as e:
+            if is_outage_error(str(e)):
+                self.outage_errors += 1
+            raise
         if dt.is_aggregator(getattr(resp, "url", "") or ""):
             raise net.BlockedUrlError("answered from a job aggregator; discarded")
         if self._refusing(resp):
@@ -170,12 +177,17 @@ class Candidate:
 
 def _last_run(db, company_id: str):
     return db.conn.execute(
-        "SELECT ok, job_count, error FROM fetch_runs WHERE company_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT ok, job_count, error, started_at FROM fetch_runs WHERE company_id = ? ORDER BY id DESC LIMIT 1",
         (company_id,)).fetchone()
 
 
 def _had_jobs(db, company_id: str) -> bool:
     return bool(db.conn.execute("SELECT 1 FROM jobs WHERE company_id = ? LIMIT 1", (company_id,)).fetchone())
+
+
+def _latest_is_outage(last) -> bool:
+    """The latest run failed because the network was down: it says nothing about the board."""
+    return bool(last and not last["ok"] and is_outage_error(str(last["error"])))
 
 
 def _is_priority(c: Company, keys: set[str]) -> bool:
@@ -221,11 +233,18 @@ def refresh_statuses(db, store: OverrideStore, settings, now: datetime) -> list[
     keys = store.priority_keys()
     iso = now.replace(microsecond=0).isoformat()
     out: list[Candidate] = []
+    from ..manual_only import manual_ids
+
+    skip = manual_ids(settings)
     for c in db.list_companies(active_only=True):
         cid = c.company_id
+        if cid in skip:
+            continue  # hires by email only: there is no board to repair
         entry = store.get(cid)
         eff = apply_override(c, entry)
         last = _last_run(db, cid)
+        if _latest_is_outage(last):
+            continue  # an offline run: keep the status it had, never mark it unresolved, never repair it
         rec = dict(store.get_status(cid))
         prev = rec.get("status", "")
         rec.update(ats_type=eff.ats_type.value, source=source_label(eff), last_checked=iso)
@@ -309,6 +328,8 @@ class RepairReport:
     counts: dict = field(default_factory=dict)  # status counts over all active companies after the run
     error: str = ""
     plan: list[str] = field(default_factory=list)  # dry-run output
+    outage_hits: int = 0  # companies whose attempt hit a network outage: nothing recorded for them
+    outage_stopped: bool = False
 
     def summary_lines(self) -> list[str]:
         if self.error:
@@ -324,6 +345,9 @@ class RepairReport:
             lines.append(f"  ... and {len(self.failed) - 15} more (see ./run boards list)")
         if self.blocked_hosts:
             lines.append(f"  hosts left alone for a while: {', '.join(sorted(set(self.blocked_hosts)))}")
+        if self.outage_hits:
+            lines.append(f"  network errors while repairing {self.outage_hits} company(ies): nothing recorded for them"
+                         + ("; run stopped, the network looks down" if self.outage_stopped else ""))
         if self.capped or self.timed_out:
             lines.append("  stopped early: " + ("request cap reached" if self.capped else "time cap reached")
                          + "; the rest resumes next run, oldest-attempted first")
@@ -332,6 +356,9 @@ class RepairReport:
             lines.append(f"Boards: {c['confirmed']} confirmed, {c['repaired_today']} repaired today, "
                          f"{c['no_openings']} no openings, {c['unresolved']} unresolved")
         return lines
+
+
+OUTAGE_STOP_AFTER = 5  # this many companies in a row failing on the network stops the repair run
 
 
 class Repairer:
@@ -347,6 +374,7 @@ class Repairer:
         self.terms = list(search_terms or [])
         self._fetch = fetch or self._real_fetch
         self.browser_verifies = 0
+        self._outage_mark = 0
         self.report = RepairReport()
 
     def stop(self) -> bool:
@@ -542,6 +570,9 @@ class Repairer:
                 return True
             if self.stop():
                 return False  # no attempt recorded: this company is first in line next run
+        if self.guard.outage_errors > self._outage_mark:
+            self.report.outage_hits += 1  # the network failed during this attempt: not evidence about the company
+            return False
         reason = "; ".join(dict.fromkeys(n for n in notes if n))[:200] or "nothing found"
         self.store.record_attempt(c.company_id, ok=False, reason=reason)
         self.store.set_status(c.company_id, {**self.store.get_status(c.company_id), "status": "unresolved"})
@@ -565,6 +596,7 @@ class Repairer:
     def run(self, cands: list[Candidate], *, dry_run: bool = False) -> RepairReport:
         rep = self.report
         rep.candidates = len(cands)
+        streak = 0
         for cand in cands:
             if dry_run:
                 rep.plan += self.plan_lines(cand)
@@ -572,13 +604,22 @@ class Repairer:
             if self.stop():
                 break
             rep.attempted += 1
+            self._outage_mark = self.guard.outage_errors
+            before_hits = rep.outage_hits
             try:
                 self.repair_company(cand)
             except Exception as e:  # noqa: BLE001 - one company must never stop the rest
                 log.warning("boards: %s failed: %s", cand.company.company_id, type(e).__name__)
-                self.store.record_attempt(cand.company.company_id, ok=False, reason=f"{type(e).__name__}")
-                rep.failed.append((cand.company.name, f"internal error {type(e).__name__}"))
+                if self.guard.outage_errors > self._outage_mark:
+                    rep.outage_hits += 1
+                else:
+                    self.store.record_attempt(cand.company.company_id, ok=False, reason=f"{type(e).__name__}")
+                    rep.failed.append((cand.company.name, f"internal error {type(e).__name__}"))
             self.store.save()
+            streak = streak + 1 if rep.outage_hits > before_hits else 0
+            if streak >= OUTAGE_STOP_AFTER:
+                rep.outage_stopped = True  # several companies in a row hit a dead network: stop, do not grind on
+                break
         rep.capped = self.guard.capped
         if not dry_run:
             active = {c.company_id for c in self.db.list_companies(active_only=True)}
@@ -736,6 +777,80 @@ def _import_row(rp: Repairer, rep: ImportReport, by_name: dict, row: dict, trust
     else:
         rep.failed_verify += 1
         rep.notes.append(f"{c.name}: {why}")
+
+
+# ---------------------------------------------------------------------------------- outage revert
+
+
+@dataclass
+class OutageReset:
+    checked: int = 0  # statuses that were 'unresolved'
+    reverted: int = 0
+    to_confirmed: int = 0
+    to_repaired: int = 0
+    to_previous: int = 0  # restored from the last good fetch before the outage
+    cleared: int = 0  # no earlier evidence: status removed, recomputed by the next real fetch
+    attempts_cleared: int = 0
+    left_alone: int = 0  # unresolved for a real reason (latest run was not an outage)
+    names: list[str] = field(default_factory=list)
+
+    def summary_lines(self) -> list[str]:
+        return [f"Outage revert: {self.checked} unresolved status(es) looked at, {self.reverted} reverted "
+                f"({self.to_confirmed} confirmed, {self.to_repaired} repaired, {self.cleared} cleared for recompute), "
+                f"{self.attempts_cleared} outage-time repair attempt(s) forgotten, {self.left_alone} left alone "
+                "(unresolved for a real reason)"]
+
+
+def reset_outage(db, store: OverrideStore, *, now: datetime | None = None, dry_run: bool = False) -> OutageReset:
+    """Undo the damage of runs made while offline: a board whose status is 'unresolved' AND whose latest fetch failed
+    with a network error (DNS lookup failed, browser offline ...) was never really checked.
+
+    It gets its previous state back: 'repaired' if it has an override; 'confirmed' if its last good fetch had jobs or
+    any job was seen within 7 days; otherwise its status is removed so the next real fetch recomputes it. Repair
+    attempts recorded since that offline run are forgotten, so these companies are not pushed to the back of the
+    queue. No network use. Writes ``store`` only when not ``dry_run``."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=7)).replace(microsecond=0).isoformat()
+    res = OutageReset()
+    companies = {c.company_id: c for c in db.list_companies(active_only=False)}
+    for cid, rec in list(store.statuses.items()):
+        if not isinstance(rec, dict) or rec.get("status") != "unresolved":
+            continue
+        res.checked += 1
+        last = _last_run(db, cid)
+        if not _latest_is_outage(last):
+            res.left_alone += 1
+            continue
+        good = db.conn.execute(
+            "SELECT job_count FROM fetch_runs WHERE company_id = ? AND ok = 1 AND job_count > 0 ORDER BY id DESC LIMIT 1",
+            (cid,)).fetchone()
+        recent = db.conn.execute("SELECT 1 FROM jobs WHERE company_id = ? AND last_seen >= ? LIMIT 1",
+                                 (cid, cutoff)).fetchone()
+        new = dict(rec)
+        if store.get(cid):
+            new.update(status="repaired", last_job_count=int(good["job_count"]) if good else rec.get("last_job_count", 0))
+            res.to_repaired += 1
+        elif recent or good:
+            new.update(status="confirmed", last_job_count=int(good["job_count"]) if good else rec.get("last_job_count", 0))
+            res.to_confirmed += 1
+            if not recent:
+                res.to_previous += 1
+        else:
+            new.pop("status", None)
+            res.cleared += 1
+        res.reverted += 1
+        c = companies.get(cid)
+        res.names.append(c.name if c else cid)
+        a = store.data["attempts"].get(cid)
+        stale_attempt = isinstance(a, dict) and not a.get("ok") and str(a.get("at", "")) >= str(last["started_at"])
+        res.attempts_cleared += bool(stale_attempt)
+        if not dry_run:
+            store.statuses[cid] = new
+            if stale_attempt:
+                store.data["attempts"].pop(cid, None)
+    if not dry_run and res.reverted:
+        store.save()
+    return res
 
 
 # ---------------------------------------------------------------------------------- reporting

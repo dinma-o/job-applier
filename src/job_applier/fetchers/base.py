@@ -32,6 +32,7 @@ class FetchResult(list):
         super().__init__(jobs)
         self.partial = partial
         self.note = note
+        self.bot_blocked = False  # plain HTTP was refused (401/403/429 or a wall) but the browser read the jobs
 
 
 MALFORMED_SKIP_LIMIT = 3  # more skipped malformed records than this and the list is treated as incomplete

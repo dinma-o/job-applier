@@ -11,6 +11,7 @@ Safety properties (see ``fetchers.base``):
 from __future__ import annotations
 
 import contextlib
+from collections import deque
 import logging
 import threading
 import time
@@ -28,6 +29,7 @@ from ..fetchers.browser import BrowserFallbackFetcher, start_shared_renderer, st
 from ..fetchers.registry import get_fetcher
 from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, QueueStatus, Stage
 from ..net import HttpClient
+from ..netcheck import DEAD_DOMAIN_NOTE, is_connection_error, is_dns_only_error, is_outage_error
 from .filter import check_description, evaluate, listing_stage, location_status, reason_code, rule_block
 
 log = logging.getLogger(__name__)
@@ -60,6 +62,10 @@ class IngestReport:
     unverified: int = 0  # jobs whose description could not be downloaded (left NEW, retried next run)
     scope: str = "all"  # all | scheduled | subset
     summary_id: int = 0  # row in fetch_run_summaries (0 = not recorded)
+    outage_companies: list[str] = field(default_factory=list)  # failed on DNS/connection errors: NOT recorded, NOT failures
+    outage_aborted: bool = False  # most of the first attempts failed on the network: the run was stopped
+    outage_skipped: list[str] = field(default_factory=list)  # never attempted because the run was aborted
+    excluded: int = 0  # inactive or manual-only companies left alone
 
     def summary_lines(self) -> list[str]:
         lines = [
@@ -95,6 +101,11 @@ class IngestReport:
             lines.append("Slowest: " + ", ".join(f"{c} {sec}s" for c, sec in slow))
         if self.skipped_unsupported:
             lines.append(f"Skipped (no fetcher for their ATS): {', '.join(self.skipped_unsupported)}")
+        if self.outage_aborted:
+            lines.append(f"NETWORK OUTAGE: the run was stopped early; {len(self.outage_companies) + len(self.outage_skipped)} "
+                         "companies were not checked. None of this counts as a company failure.")
+        elif self.outage_companies:
+            lines.append(f"Network errors (not counted as failures, nothing recorded): {len(self.outage_companies)}")
         lines += [f"FAILED {cid}: {err}" for cid, err in self.companies_failed]
         lines += [f"WARNING {w}" for w in self.canary_warnings]
         return lines
@@ -178,6 +189,7 @@ def _gate_for(fetcher: Fetcher | None, gates: dict[str, threading.Semaphore]):
 
 
 _DEFERRED = "__deferred__"
+_OUTAGE_STOP = "__outage_stop__"
 
 
 def _call_with_timeout(fn, timeout: float):
@@ -236,6 +248,7 @@ def ingest_all(
     company_ids: list[str] | None = None,
     now: datetime | None = None,
     force: bool = False,
+    skip_ids: set[str] | frozenset[str] | None = None,
 ) -> IngestReport:
     """Fetch every active company that has a fetchable source (``force`` ignores the schedule; so does a run
     with explicit ``company_ids``, which is a subset by request). Each fetch is bounded by
@@ -246,6 +259,10 @@ def ingest_all(
     run_started = _utc_iso()
     report = IngestReport()
     companies = apply_overrides(db, db.list_companies(active_only=True))  # repaired boards (data/board_overrides.json) win
+    if skip_ids:  # manual-only companies (data/manual_only.csv) are never fetched, whatever the sheet says
+        kept = [c for c in companies if c.company_id not in skip_ids]
+        report.excluded = len(companies) - len(kept)
+        companies = kept
     n_active = len(companies)
     if company_ids is not None:
         report.scope = "subset"
@@ -267,14 +284,52 @@ def ingest_all(
     def over_cap() -> bool:
         return cap > 0 and time.monotonic() - t_start > cap
 
+    outage = threading.Event()  # set once the recent attempts show the network itself is down
+    sample = max(1, int(getattr(ingest_settings, "outage_sample", 40)))
+    ratio = float(getattr(ingest_settings, "outage_ratio", 0.5))
+    window: deque[bool] = deque(maxlen=sample)  # the latest outcomes: True = failed on DNS/connection
+    totals = {"n": 0, "net": 0}
+    pending_dns: list[_Fetched] = []  # lone DNS failures: decided at the end (dead domain vs outage)
+
     def fetch(c: Company) -> _Fetched:
+        if outage.is_set():
+            return _Fetched(c, _safe_fetcher(c), error=_OUTAGE_STOP)
         if over_cap():
             return _Fetched(c, _safe_fetcher(c), error=_DEFERRED)
         return _fetch_one(c, http, criteria, gates, timeout)
 
+    def note_outcome(fetched: _Fetched) -> bool:
+        """Count this attempt towards the outage test. True = nothing is recorded for it (yet)."""
+        if fetched.error == _OUTAGE_STOP:
+            report.outage_skipped.append(fetched.company.company_id)
+            return True
+        if fetched.fetcher is None and not fetched.error:
+            return False
+        failed_net = fetched.jobs is None and is_connection_error(fetched.error)
+        totals["n"] += 1
+        totals["net"] += failed_net
+        window.append(failed_net)
+        if len(window) == sample and sum(window) / sample > ratio and not outage.is_set():
+            outage.set()
+            report.outage_aborted = True
+        if fetched.jobs is not None or not fetched.error:
+            return False
+        if not is_outage_error(fetched.error):
+            if failed_net and outage.is_set():  # e.g. connection refused once the run is known to be an outage
+                report.outage_companies.append(fetched.company.company_id)
+                return True
+            return False
+        if outage.is_set() or not is_dns_only_error(fetched.error):
+            report.outage_companies.append(fetched.company.company_id)  # offline: says nothing about the company
+        else:
+            pending_dns.append(fetched)  # maybe just a dead domain: decided once the whole picture is known
+        return True
+
     def apply(fetched: _Fetched, pool) -> None:
         if fetched.error == _DEFERRED:
             report.deferred.append(fetched.company.company_id)
+            return
+        if note_outcome(fetched):
             return
         if fetched.fetcher is not None or fetched.error:
             report.attempted += 1
@@ -318,6 +373,17 @@ def ingest_all(
             stop_shared_renderer(service)
         if enrich_pool is not None:
             enrich_pool.shutdown(wait=True)
+    if not report.outage_aborted and totals["n"] >= 3 and totals["net"] / totals["n"] > ratio:
+        report.outage_aborted = True  # a short run where nearly everything failed on the network
+    for f in pending_dns:
+        if report.outage_aborted:
+            report.outage_companies.append(f.company.company_id)  # the network was down: not this company's fault
+        else:  # the network was fine for everyone else: this one site really does not resolve
+            f.error = f"{DEAD_DOMAIN_NOTE}"
+            report.attempted += 1
+            _safe_apply(db, http, criteria, ingest_settings, f, now, report, None)
+    if report.outage_aborted and not report.attempted:
+        return report  # nothing real happened: keep the last real summary instead of a row of zeros
     _record_summary(db, report, started_at=run_started, active=n_active)
     return report
 
@@ -336,6 +402,8 @@ def _record_summary(db: Database, report: IngestReport, *, started_at: str, acti
             "canary": list(report.canary_warnings),
             "not_due": [[c, w] for c, w in report.skipped_schedule],
             "unverified": report.unverified,
+            "outage": {"failed": len(report.outage_companies), "not_attempted": len(report.outage_skipped),
+                       "aborted": report.outage_aborted},
         }
         report.summary_id = db.record_fetch_summary(
             started_at=started_at, scope=report.scope, active=active, attempted=report.attempted,
@@ -407,6 +475,9 @@ def _apply_fetched(
     report.timings.append((company.company_id, round(fetched.seconds, 1)))
     if partial:
         report.partial_companies.append(company.company_id)
+
+    if getattr(jobs, "bot_blocked", False) and db.learn_bot_blocked(company.company_id, today=now.date().isoformat()):
+        log.info("learned: %s refuses plain HTTP; it is fetched with the browser from now on", company.company_id)
 
     prev = db.last_successful_job_count(company.company_id)
     if not jobs and prev:

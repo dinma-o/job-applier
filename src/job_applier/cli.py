@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from .db import Database
 from .llm.base import LLMError, LLMUnavailable
 from .models import AppStatus, QueueReason, QueueStatus, Stage, Tier
 from .net import HttpClient
+from . import netcheck
 from .packet import export, guidance, latex
 from .packet.latex import CompileResult, LatexError
 
@@ -237,11 +239,21 @@ def cmd_doctor(ctx: Context) -> int:
 def cmd_import(ctx: Context) -> int:
     from .sheets.sync import import_companies
 
+    from .manual_only import manual_ids
+
     path = Path(ctx.args.file) if ctx.args.file else ctx.settings.path(ctx.settings.paths.companies_source)
-    report = import_companies(ctx.db, path)
+    report = import_companies(ctx.db, path, manual_ids=manual_ids(ctx.settings))
     print(f"Imported from {path}: {report.added} added, {report.updated} updated, {len(report.skipped)} skipped")
     for reason in report.skipped:
         print(f"  skipped: {reason}")
+    if report.manual_only:
+        print(f"Kept inactive (manual-only, apply by email or contact page): {len(report.manual_only)} compan"
+              f"{'y' if len(report.manual_only) == 1 else 'ies'}")
+    if report.browser_hint:
+        print(f"Marked to be fetched with the browser (sheet says 'needs browser fetcher'): {len(report.browser_hint)}")
+    if report.kept_inactive:
+        print(f"Kept inactive (inactive in the database; the sheet's Active column is not an explicit yes with a "
+              f"careers URL): {len(report.kept_inactive)} compan{'y' if len(report.kept_inactive) == 1 else 'ies'}")
     return 0
 
 
@@ -249,10 +261,18 @@ def cmd_validate(ctx: Context) -> int:
     from .discovery.search import build_search
     from .discovery.validate import validate_all
 
+    from .manual_only import skip_ids
+
+    if not _network_ok(ctx, wait=False):
+        return 1
     http = ctx.http()
     report = validate_all(ctx.db, http, build_search(ctx.settings, http),
-                          only_unchecked=ctx.args.only_unchecked, company_ids=ctx.args.company or None)
+                          only_unchecked=ctx.args.only_unchecked, company_ids=ctx.args.company or None,
+                          skip_ids=skip_ids(ctx.db, ctx.settings),
+                          is_offline=lambda: not netcheck.check_connectivity(getattr(ctx, "network_probe", None) or netcheck.probe_host))
     print(f"Checked {report.checked} companies")
+    if report.offline:
+        print(f"  {report.offline} not checked because the network was down; their link status is unchanged")
     print("  by link status: " + ", ".join(f"{k}={v}" for k, v in sorted(report.by_status.items())))
     print("  by ATS:         " + ", ".join(f"{k}={v}" for k, v in sorted(report.by_ats.items())))
     for company_id, problem in report.problems:
@@ -260,8 +280,37 @@ def cmd_validate(ctx: Context) -> int:
     return 0
 
 
+def _network_ok(ctx, *, wait: bool = True) -> bool:
+    """Before any run that needs the internet: DNS + HTTPS to a few well-known hosts. When offline, wait and retry
+    (every 60 s up to [ingest] wait_for_network_minutes) and then give up with a clear line. A context with no
+    settings (some tests) is treated as online. ``ctx.network_probe`` / ``ctx.sleep`` can be injected."""
+    st = getattr(getattr(ctx, "settings", None), "ingest", None)
+    if st is None:
+        return True
+    minutes = float(getattr(st, "wait_for_network_minutes", 0) or 0) if wait else 0.0
+    ok = netcheck.wait_for_network(minutes, probe=getattr(ctx, "network_probe", None) or netcheck.probe_host,
+                                   sleep=getattr(ctx, "sleep", None) or time.sleep)
+    if not ok:
+        print(f"{netcheck.SKIPPED_NOTE}: run skipped (waited {minutes:g} minutes)." if minutes else
+              f"{netcheck.SKIPPED_NOTE}: nothing was fetched or changed.")
+    return ok
+
+
+def _skip_ids(ctx) -> set[str]:
+    from .manual_only import skip_ids
+
+    try:
+        return skip_ids(ctx.db, ctx.settings)
+    except Exception:  # noqa: BLE001 - some test contexts have neither
+        return set()
+
+
 def cmd_fetch(ctx: Context) -> int:
+    if not _network_ok(ctx):
+        netcheck.write_run_status(ctx.settings.data_dir, "skipped", netcheck.SKIPPED_NOTE)
+        return 1
     report = _run_fetch(ctx)
+    _note_outage(ctx, report)
     for line in report.summary_lines():
         print(line)
     for c, n in ctx.db.empty_fetch_streaks():
@@ -274,13 +323,26 @@ def _run_fetch(ctx: Context):
 
     return ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest,
                       company_ids=getattr(ctx.args, "company", None) or None,
-                      force=bool(getattr(ctx.args, "force", False)))
+                      force=bool(getattr(ctx.args, "force", False)), skip_ids=_skip_ids(ctx))
+
+
+def _note_outage(ctx, report) -> bool:
+    """Record (for the dashboard) whether this run was stopped by an outage. True when it was."""
+    try:
+        if getattr(report, "outage_aborted", False):
+            netcheck.write_run_status(ctx.settings.data_dir, "aborted",
+                                      "Last run stopped: no internet connection (nothing was recorded as failed)")
+            return True
+        netcheck.write_run_status(ctx.settings.data_dir, "ok")
+    except Exception:  # noqa: BLE001 - never let a note break a run
+        pass
+    return False
 
 
 def _run_liveness(ctx: Context, company_ids: list[str] | None = None):
     from .pipeline.liveness import verify_live
 
-    report = verify_live(ctx.db, ctx.http(), company_ids=company_ids)
+    report = verify_live(ctx.db, ctx.http(), company_ids=company_ids, skip_ids=_skip_ids(ctx))
     for line in report.summary_lines():
         print(line)
     return report
@@ -582,9 +644,20 @@ def cmd_daily(ctx: Context) -> int:
     """fetch -> score -> sync -> digest. Designed for a daily launchd/cron run."""
     started = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     ctx.args.force = True  # the daily run attempts every active company, whatever [ingest] scheduled says
+    if not _network_ok(ctx):
+        # Offline: do nothing that could look like a company problem, send no notification; the dashboard says why.
+        print(f"{netcheck.SKIPPED_NOTE}: the daily run was skipped; nothing was fetched, marked or closed.")
+        netcheck.write_run_status(ctx.settings.data_dir, "skipped", netcheck.SKIPPED_NOTE)
+        _run_dashboard(ctx, notify=False)
+        return 0
     report = _run_fetch(ctx)
     for line in report.summary_lines():
         print(line)
+    if _note_outage(ctx, report):
+        print("The network went down during the run: board repair, liveness and the rest of the daily steps are "
+              "skipped; no failure, link status or board status was changed for the unreached companies.")
+        _run_dashboard(ctx, notify=False)
+        return 0
     extra: list[tuple[str, list[str]]] = [("Fetch run", report.summary_lines())]
     _run_board_repair(ctx, extra)
     try:
@@ -1409,6 +1482,8 @@ def cmd_boards(ctx: Context) -> int:
             return 0
         print(f"{a.company}: no override")
         return 1
+    if a.boards_cmd == "reset-outage":
+        return _boards_reset_outage(ctx, store, dry_run=a.dry_run)
     if a.boards_cmd == "import":
         rep = repair.import_csv(ctx.db, ctx.settings, Path(a.file), trust=a.trust, store=store,
                                 search_terms=list(ctx.criteria().workday_search_terms))
@@ -1425,6 +1500,38 @@ def cmd_boards(ctx: Context) -> int:
         return 0
     for line in rep.summary_lines():
         print(line)
+    return 0
+
+
+def _boards_reset_outage(ctx, store, *, dry_run: bool) -> int:
+    """Revert board statuses that an offline run set to 'unresolved'. Backs up the file first (once per day)."""
+    from .boards import repair
+
+    if not dry_run and store.path.is_file():
+        bak = store.path.with_name(f"{store.path.name}.bak-outage-{datetime.now().strftime('%Y%m%d')}")
+        if bak.exists():
+            print(f"Backup already exists: {bak.name} (kept as it is)")
+        else:
+            shutil.copy2(store.path, bak)
+            os.chmod(bak, 0o600)
+            print(f"Backed up {store.path.name} to {bak.name}")
+    res = repair.reset_outage(ctx.db, store, dry_run=dry_run)
+    print(("Dry run, nothing written. " if dry_run else "") + res.summary_lines()[0])
+    return 0
+
+
+def cmd_links(ctx: Context) -> int:
+    """`links report`: one verdict per active company from stored data only (no network)."""
+    from .discovery import validate
+    from .manual_only import manual_ids
+
+    rows = validate.build_link_report(ctx.db, skip_ids=manual_ids(ctx.settings))
+    path = Path(ctx.args.csv) if getattr(ctx.args, "csv", None) else ctx.settings.data_dir / "link_report.csv"
+    validate.write_link_report(rows, path)
+    counts = validate.verdict_counts(rows)
+    print(f"Wrote {path} ({len(rows)} companies, from stored data; no network)")
+    for k in (validate.WORKS, validate.WORKS_BROWSER, validate.LOADS_NO_JOBS, validate.DEAD, validate.BLOCKED, validate.UNKNOWN):
+        print(f"  {k}: {counts.get(k, 0)}")
     return 0
 
 
@@ -1464,9 +1571,16 @@ def build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--company", help="one company (name or id), even if it was tried recently")
     bp = bsub.add_parser("forget", help="remove one override; the sheet's value applies again")
     bp.add_argument("company")
+    bp = bsub.add_parser("reset-outage", help="undo 'unresolved' board statuses set by runs made while offline "
+                                              "(backs up board_overrides.json first)")
+    bp.add_argument("--dry-run", action="store_true", help="show the counts; change nothing")
     bp = bsub.add_parser("import", help="import verified=yes, high/med confidence rows from a research boards.csv")
     bp.add_argument("file")
     bp.add_argument("--trust", action="store_true", help="skip the fetcher check (the company-name check still runs)")
+    sp = add("links", cmd_links, "link report: works / loads_no_jobs / dead / blocked per company, from stored data (no network)")
+    lsub = sp.add_subparsers(dest="links_cmd", required=True, metavar="<action>")
+    lp = lsub.add_parser("report", help="write data/link_report.csv")
+    lp.add_argument("--csv", help="write the report here instead of data/link_report.csv")
     add("track-sync", cmd_track_sync, "read job emails from your Gmail tracker feed and update application status")
     add("track-review", cmd_track_review, "list tracker emails that matched no job, and the last sync status")
     sp = add("track-match", cmd_track_match, "link one tracker email to a job")

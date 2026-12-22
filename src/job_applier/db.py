@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -19,6 +19,8 @@ from .models import (
     AppStatus,
     Application,
     AtsType,
+    FETCH_MODE_KEY,
+    LEARNED_AT_KEY,
     Company,
     Job,
     JobState,
@@ -28,6 +30,7 @@ from .models import (
     Stage,
     Tier,
 )
+from .netcheck import is_outage_error, outage_sql
 from .pipeline.filter import is_placeholder_location, reason_code
 from .validation import to_jsonable
 
@@ -216,6 +219,16 @@ class Database:
     def get_company(self, company_id: str) -> Company | None:
         r = self.conn.execute("SELECT * FROM companies WHERE company_id = ?", (company_id,)).fetchone()
         return _row_to_company(r) if r else None
+
+    def learn_bot_blocked(self, company_id: str, *, today: str | None = None) -> bool:
+        """Remember that this company's site refuses plain HTTP: fetch it with the browser from now on, and give it the
+        'bot_blocked' link status (a learned fact, not an error). True when something was learned (False = already known)."""
+        c = self.get_company(company_id)
+        if c is None or c.ats_config.get(FETCH_MODE_KEY) == "browser" and c.link_status == LinkStatus.BOT_BLOCKED:
+            return False
+        cfg = {**c.ats_config, FETCH_MODE_KEY: "browser", LEARNED_AT_KEY: today or now_iso()[:10]}
+        self.upsert_company(replace(c, ats_config=cfg, link_status=LinkStatus.BOT_BLOCKED))
+        return True
 
     def list_companies(self, *, active_only: bool = True) -> list[Company]:
         sql = "SELECT * FROM companies" + (" WHERE active = 1" if active_only else "")
@@ -415,6 +428,8 @@ class Database:
         ).fetchall()
         streak = 0
         for r in rows:
+            if is_outage_error(r["error"]):
+                continue  # an offline run says nothing about the board
             if not r["error"].startswith(SUSPECT_ZERO):
                 break
             streak += 1
@@ -427,6 +442,8 @@ class Database:
         ).fetchall()
         streak = 0
         for r in rows:
+            if is_outage_error(r["error"]):
+                continue
             if not r["error"].startswith(prefix):
                 break
             streak += 1
@@ -440,6 +457,8 @@ class Database:
         ).fetchall()
         streak = 0
         for r in rows:
+            if not r["ok"] and is_outage_error(r["error"]):
+                continue  # offline run: neither extends nor breaks the streak
             if r["error"].startswith(SUSPECT_ZERO) or (r["ok"] and r["job_count"] == 0):
                 streak += 1
             else:
@@ -454,23 +473,31 @@ class Database:
 
     def recent_fetch_outcomes(self, company_id: str, n: int = 3) -> list[tuple[bool, int]]:
         """(ok, job_count) of the latest ``n`` runs, newest first."""
+        clause, params = outage_sql()
         rows = self.conn.execute(
-            "SELECT ok, job_count FROM fetch_runs WHERE company_id = ? ORDER BY id DESC LIMIT ?", (company_id, n)
-        ).fetchall()
+            f"SELECT ok, job_count FROM fetch_runs WHERE company_id = ? AND {clause} ORDER BY id DESC LIMIT ?",
+            (company_id, *params, n)).fetchall()
         return [(bool(r["ok"]), r["job_count"]) for r in rows]
 
     def last_fetch_started(self, company_id: str) -> str:
+        clause, params = outage_sql()
         r = self.conn.execute(
-            "SELECT started_at FROM fetch_runs WHERE company_id = ? ORDER BY id DESC LIMIT 1", (company_id,)
-        ).fetchone()
+            f"SELECT started_at FROM fetch_runs WHERE company_id = ? AND {clause} ORDER BY id DESC LIMIT 1",
+            (company_id, *params)).fetchone()
         return r["started_at"] if r else ""
 
     def recent_fetch_failures(self, since: str) -> list[sqlite3.Row]:
+        clause, params = outage_sql()
         return self.conn.execute(
-            "SELECT company_id, started_at, error FROM fetch_runs WHERE ok = 0 AND started_at >= ? "
+            f"SELECT company_id, started_at, error FROM fetch_runs WHERE ok = 0 AND started_at >= ? AND {clause} "
             "ORDER BY id DESC",
-            (since,),
+            (since, *params),
         ).fetchall()
+
+    def recent_outage_failures(self, since: str) -> int:
+        """How many recorded failures since ``since`` were really network outages (legacy rows; not company failures)."""
+        rows = self.conn.execute("SELECT error FROM fetch_runs WHERE ok = 0 AND started_at >= ?", (since,)).fetchall()
+        return sum(1 for r in rows if is_outage_error(r["error"]))
 
     # ---------------------------------------------------------------- applications
 

@@ -16,11 +16,12 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .db import SUSPECT_ZERO, Database
 from .digest import _score_of
 from .models import Criteria, Stage, Tier
+from .netcheck import SKIPPED_NOTE, is_outage_error, read_run_status
 from .pipeline.filter import location_status, required_years, stretch_flags
 from .tracker import due_followups
 
@@ -113,13 +114,16 @@ def _hhmm(d: datetime | None) -> str:
 # ------------------------------------------------------------------------- data
 
 
-def _last_batch(db: Database) -> tuple[list, datetime | None, datetime | None]:
-    """Fetch runs of the latest daily run: (rows, start, finish)."""
+def _last_batch(db: Database, excluded: set[str] | frozenset[str] = frozenset()) -> tuple[list, datetime | None, datetime | None]:
+    """Fetch runs of the latest daily run: (rows, start, finish). Runs that failed on a network outage, and runs of
+    companies that are switched off or manual-only, are not part of the picture."""
     rows = db.conn.execute(
         "SELECT company_id, started_at, finished_at, ok, job_count, error FROM fetch_runs ORDER BY id DESC LIMIT 5000"
     ).fetchall()
     batch, prev = [], None
     for r in rows:
+        if r["company_id"] in excluded or (not r["ok"] and is_outage_error(r["error"])):
+            continue
         s = _parse(r["started_at"])
         if s is None:
             continue
@@ -208,6 +212,21 @@ def _last_summary(db: Database) -> dict | None:
     return best
 
 
+def _run_note(db: Database, start: datetime | None) -> str:
+    """'Last run skipped: no internet connection' when the latest daily run was skipped or stopped by an outage and no
+    later fetch has finished."""
+    raw = str(getattr(db, "path", ""))
+    if not raw or raw == ":memory:":
+        return ""
+    st = read_run_status(Path(raw).parent)
+    if st.get("state") not in ("skipped", "aborted"):
+        return ""
+    at = _parse(str(st.get("at", "")))
+    if at is not None and start is not None and start > at:
+        return ""  # a real fetch has started since
+    return str(st.get("note") or SKIPPED_NOTE)
+
+
 def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start: datetime | None) -> dict:
     """Every open job in passed_filter / scored / shortlisted whose location is confirmed and whose years rule ran
     (it has a description). Plus the provisional jobs and the ones that cannot be counted yet."""
@@ -277,13 +296,18 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
 
 
 def collect(db: Database, *, now: datetime | None = None, root: Path | None = None,
-            criteria: Criteria | None = None) -> dict:
+            criteria: Criteria | None = None, manual_ids: set[str] | frozenset[str] = frozenset(),
+            manual_rows: list[dict] | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     criteria = criteria or Criteria()
     cname = _company_names(db)
+    inactive = {r["company_id"] for r in db.conn.execute("SELECT company_id FROM companies WHERE active = 0")}
+    excluded = set(manual_ids) | inactive  # never counted as failed or as 'no working careers link'
 
-    batch, start, finish = _last_batch(db)
-    d: dict = {"now": now, "root": root, "last_run": finish, "run_start": start}
+    batch, start, finish = _last_batch(db, excluded)
+    d: dict = {"now": now, "root": root, "last_run": finish, "run_start": start,
+               "manual_only_n": len(manual_rows) if manual_rows is not None else 0}
+    d["run_note"] = _run_note(db, start)
     d.update({f"counted_{k}": v for k, v in _counted_roles(db, criteria, cname, now, start).items()})
     counted_ids = {r["job_id"] for r in d["counted_roles"]}
     d["counted"] = len(d["counted_roles"])
@@ -361,18 +385,25 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
     sm = _last_summary(db)
     if sm:
         det = sm["detail"]
+        # failures caused by the network being down (older runs recorded them as failures) are not company failures
+        outage_ids = [c for c, e in det.get("failed", []) if is_outage_error(str(e))]
+        out_info = det.get("outage") or {}
         d["summary"] = {
-            "active": sm["active"], "attempted": sm["attempted"], "ok": sm["ok"], "empty": sm["empty"],
-            "failed": [(cname(c), _plain(str(e))) for c, e in det.get("failed", [])],
-            "no_source": [(cname(c), _plain(str(w))) for c, w in det.get("no_source", [])],
-            "deferred": [cname(c) for c in det.get("deferred", [])],
-            "not_due": [(cname(c), _plain(str(w))) for c, w in det.get("not_due", [])],
-            "partial": [cname(c) for c in det.get("partial", [])],
+            "active": sm["active"], "attempted": max(0, sm["attempted"] - len(outage_ids)), "ok": sm["ok"],
+            "empty": sm["empty"],
+            "outage": len(outage_ids) + int(out_info.get("failed", 0)) + int(out_info.get("not_attempted", 0)),
+            "failed": [(cname(c), _plain(str(e))) for c, e in det.get("failed", [])
+                       if c not in excluded and not is_outage_error(str(e))],
+            "no_source": [(cname(c), _plain(str(w))) for c, w in det.get("no_source", []) if c not in excluded],
+            "deferred": [cname(c) for c in det.get("deferred", []) if c not in excluded],
+            "not_due": [(cname(c), _plain(str(w))) for c, w in det.get("not_due", []) if c not in excluded],
+            "partial": [cname(c) for c in det.get("partial", []) if c not in excluded],
             "canary": [_plain(str(w)) for w in det.get("canary", [])],
             "unverified": det.get("unverified", 0), "scope": sm["scope"], "finished": sm["finished_at"],
         }
     d["no_link_companies"] = sorted(r["name"] for r in db.conn.execute(
-        "SELECT name FROM companies WHERE active = 1 AND (link_status = 'stale' OR (careers_url = '' AND resolved_url = ''))"))
+        "SELECT name, company_id FROM companies WHERE active = 1 AND (link_status = 'stale' OR (careers_url = '' AND resolved_url = ''))")
+        if r["company_id"] not in excluded)
     d["no_link"] = len(d["no_link_companies"])
     d["no_description"] = db.conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND description_text = '' "
@@ -514,6 +545,9 @@ def _coverage(d: dict) -> str:
         h.append(("Companies checked ok", str(d["fetch_ok"])))
         failed = [f"{n}: {w}" for n, w in d["fetch_failed"]]
     h.append(("Companies failed", f"{len(failed)}" + (f" ({_names(failed)})" if failed else "")))
+    if sm and sm.get("outage"):
+        h.append(("Not checked: no internet connection",
+                  f'{sm["outage"]} companies; this is not counted as a failure and nothing was changed for them'))
     if sm:
         if sm["no_source"]:
             h.append(("Not checked: no fetchable source", _names([f"{n}: {w}" for n, w in sm["no_source"]])))
@@ -643,10 +677,16 @@ def render(d: dict) -> str:
         out.append(_section(title, "<ul>" + "".join(f"<li>{escape(_plain(x))}</li>" for x in lines) + "</ul>", f"boards{i}"))
 
     # 8. coverage
-    out.append(_section("Coverage", _coverage(d), "coverage"))
+    manual = ""
+    if d.get("manual_only_n"):
+        manual = (f'<p><a href="manual-only.html">Manual-only companies ({d["manual_only_n"]}): '
+                  'no job board, apply by email or contact page</a></p>')
+    out.append(_section("Coverage", manual + _coverage(d), "coverage"))
 
     date_txt = now.astimezone().strftime("%A %d %B %Y")
     stale = ' <span class="red">Last fetch is more than 36 hours old.</span>' if d["stale"] and d["last_run"] else ""
+    if d.get("run_note"):
+        stale += f' <span class="red">{escape(d["run_note"])}.</span>'
     return (
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -680,11 +720,66 @@ def _mail_events(db: Database) -> tuple[list[dict], dict | None]:
     return events, {"awaiting": len(m["awaiting"]), "unmatched": len(m["unmatched"]), "last_sync": m["last_sync"]}
 
 
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def _emails(text: str) -> str:
+    """Each address in the cell as a mailto link; anything that is not a plain address stays text. No other scheme."""
+    out = []
+    for tok in re.split(r"[\s;,]+", (text or "").strip()):
+        if not tok:
+            continue
+        if _EMAIL_RE.match(tok):
+            out.append(f'<a href="mailto:{escape(quote(tok, safe="@+"), quote=True)}">{escape(tok)}</a>')
+        else:
+            out.append(escape(tok))
+    return ", ".join(out)
+
+
+def _bare(url: str) -> str:
+    """A bare domain such as 'acme.example/contact' becomes https://...; anything with another scheme is left alone."""
+    url = (url or "").strip()
+    return "https://" + url if url and "://" not in url and ":" not in url and re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", url) else url
+
+
+def render_manual_only(rows: list[dict], removed: list[dict] | None = None, *, now: datetime | None = None) -> str:
+    """The static page for companies that hire by email or contact page only (no job board), plus the short list of
+    companies taken off the sheet. Everything is escaped; links are http(s) and mailto only; no external resources."""
+    now = now or datetime.now(timezone.utc)
+    body = []
+    if rows:
+        trs = "".join(
+            f'<tr><td>{escape(r.get("company", ""))}</td><td>{escape(r.get("location_note", ""))}</td>'
+            f'<td>{_link(_bare(r.get("website_or_contact_page", "")), r.get("website_or_contact_page", "") or "")}</td>'
+            f'<td>{_emails(r.get("email", ""))}</td><td>{escape(r.get("note", ""))}</td></tr>' for r in rows)
+        body.append('<div class="tablewrap"><table><thead><tr>'
+                    + "".join(f'<th scope="col">{h}</th>' for h in ("Company", "Location", "Website or contact page", "Email", "Note"))
+                    + f"</tr></thead><tbody>{trs}</tbody></table></div>")
+    else:
+        body.append('<p class="mut">No manual-only companies are listed.</p>')
+    out = [_section(f"Manual-only companies ({len(rows)})",
+                    '<p class="mut">No job board: apply by email or through the contact page. Nothing is fetched for these.</p>'
+                    + "".join(body), "manual")]
+    if removed:
+        trs = "".join(f'<tr><td>{escape(r.get("company", ""))}</td><td>{escape(r.get("reason", ""))}</td></tr>' for r in removed)
+        out.append(_section("Removed from the list",
+                            '<div class="tablewrap"><table><thead><tr><th scope="col">Company</th><th scope="col">Reason</th>'
+                            f"</tr></thead><tbody>{trs}</tbody></table></div>", "removed"))
+    date_txt = now.astimezone().strftime("%A %d %B %Y")
+    return ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f"<title>Manual-only companies {escape(date_txt)}</title><style>{CSS}</style></head><body><main>"
+            '<header><h1>Manual-only companies</h1><p class="lede"><a href="index.html">Back to the dashboard</a></p></header>'
+            + "".join(out) + "</main></body></html>\n")
+
+
 def build_dashboard_html(db: Database, *, now: datetime | None = None, root: Path | None = None,
-                         pace: dict | None = None, criteria: Criteria | None = None) -> tuple[str, dict]:
+                         pace: dict | None = None, criteria: Criteria | None = None,
+                         manual_ids: set[str] | frozenset[str] = frozenset(),
+                         manual_rows: list[dict] | None = None) -> tuple[str, dict]:
     """``pace`` (pipeline.tailor_queue.counts) is given when the score no longer gates: the summary then says
     'passed rules / tailored today / waiting for you / paused' instead of counting FIT and STRETCH matches."""
-    d = collect(db, now=now, root=root, criteria=criteria)
+    d = collect(db, now=now, root=root, criteria=criteria, manual_ids=manual_ids, manual_rows=manual_rows)
     d["pace"] = pace
     return render(d), d
 
@@ -733,6 +828,17 @@ def generate(db: Database, settings, *, now: datetime | None = None) -> tuple[Pa
             pace = tailor_queue.counts(db, settings, criteria)
         except Exception:  # noqa: BLE001 - the dashboard must never fail
             pace = None
-    html, d = build_dashboard_html(db, now=now, root=settings.root, pace=pace, criteria=criteria)
-    path = write_dashboard(html, settings.data_dir / "dashboard" / "index.html")
+    from . import manual_only
+
+    try:
+        manual_rows = manual_only.load_manual_only(settings.path(settings.paths.manual_only))
+        removed_rows = manual_only.load_removed(settings.path(settings.paths.removed_companies))
+    except Exception:  # noqa: BLE001 - the dashboard must never fail
+        manual_rows, removed_rows = [], []
+    html, d = build_dashboard_html(db, now=now, root=settings.root, pace=pace, criteria=criteria,
+                                   manual_ids=manual_only.ids_of(manual_rows), manual_rows=manual_rows)
+    folder = settings.data_dir / "dashboard"
+    path = write_dashboard(html, folder / "index.html")
+    if manual_rows or removed_rows:
+        write_dashboard(render_manual_only(manual_rows, removed_rows, now=now), folder / "manual-only.html")
     return path, summary_of(d)

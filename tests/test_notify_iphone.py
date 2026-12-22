@@ -234,6 +234,7 @@ class TestHooks(Base):
                 cli._apply_all(ctx, [SimpleNamespace(job=SimpleNamespace(job_id="x"))], unattended=unattended)
             hook.assert_called_once_with(ctx)
         with mock.patch.object(cli, "_run_fetch", return_value=SimpleNamespace(summary_lines=lambda: [], canary_warnings=[])), \
+             mock.patch.object(cli, "_network_ok", return_value=True), \
              mock.patch.object(cli, "_run_liveness", return_value=SimpleNamespace(summary_lines=lambda: [])), \
              mock.patch.object(cli, "_run_score", return_value=SimpleNamespace(stopped_reason="")), \
              mock.patch.object(cli, "_print_score_report"), mock.patch.object(cli, "_run_sync"), \

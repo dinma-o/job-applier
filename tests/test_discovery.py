@@ -164,11 +164,11 @@ class ValidateTests(unittest.TestCase):
         out = validate_company(self.co(), http, NoSearch())
         self.assertEqual((out.link_status, out.ats_type, out.ats_config), (L.REDIRECTED, A.ASHBY, {"token": "acme"}))
 
-    def test_403_needs_review(self):
+    def test_403_is_learned_as_bot_blocked(self):
         url = "https://jobs.lever.co/acme"
         http = FakeHttp({url: resp(403)})
         out = validate_company(self.co(url=url), http, NoSearch())
-        self.assertEqual((out.link_status, out.resolved_url, out.ats_type), (L.NEEDS_REVIEW, url, A.LEVER))
+        self.assertEqual((out.link_status, out.resolved_url, out.ats_type), (L.BOT_BLOCKED, url, A.LEVER))
         self.assertEqual(len(http.calls), 1)  # no fallback probing
 
     def test_404_slug_probe_recovers(self):

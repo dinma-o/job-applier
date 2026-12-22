@@ -64,6 +64,8 @@ for _canon, _names in {
     "why_interested": ["why interested", "why", "interest", "notes on fit", "why it may fit"],
     "source": ["source"],
     "notes": ["notes"],
+    "link_notes": ["link notes"],  # read for the 'needs browser fetcher' hint only; not stored
+    "decision": ["decision"],
     "active": ["active"],
     # extra columns of the employer-target sheet; they are folded into `notes` on import
     "role_keywords": ["role keywords", "relevant role keywords"],
@@ -85,6 +87,9 @@ class ImportReport:
     added: int = 0
     updated: int = 0
     skipped: list[str] = field(default_factory=list)
+    kept_inactive: list[str] = field(default_factory=list)  # inactive in the DB; the sheet did not clearly ask to reactivate
+    manual_only: list[str] = field(default_factory=list)  # listed in manual_only.csv: held inactive
+    browser_hint: list[str] = field(default_factory=list)  # sheet says 'needs browser fetcher': fetch_mode browser
 
 
 def read_company_rows(path: str | Path) -> list[dict[str, str]]:
@@ -206,7 +211,10 @@ def _parse_active(value: str) -> bool:
     return True
 
 
-def import_companies(db: Database, path: str | Path) -> ImportReport:
+_EXPLICIT_YES = ("yes", "y", "true", "1")
+
+
+def import_companies(db: Database, path: str | Path, *, manual_ids: set[str] | frozenset[str] = frozenset()) -> ImportReport:
     """Load a company sheet into the DB.
 
     Sheet-owned fields overwrite (only for columns the sheet actually has).
@@ -214,6 +222,10 @@ def import_companies(db: Database, path: str | Path) -> ImportReport:
     last_checked) are kept unless the careers_url changed, which resets them so the
     next validation run starts clean. ``updated`` counts every existing company
     that appeared in the sheet, changed or not.
+
+    Guards: a company in ``manual_ids`` (data/manual_only.csv) is stored or kept INACTIVE whatever the sheet says; a
+    company that is inactive in the DB is reactivated only when the sheet's Active column says yes explicitly (an empty
+    cell does not count) AND it has a careers URL.
     """
     report = ImportReport()
     seen: dict[str, str] = {}
@@ -233,11 +245,24 @@ def import_companies(db: Database, path: str | Path) -> ImportReport:
             values["active"] = _parse_active(row["active"])
         values["name"] = name
 
+        hinted = ("needs browser fetcher" in row.get("link_notes", "").lower()
+                  or row.get("decision", "").strip().lower() == "keep_browser")
+        if hinted:
+            report.browser_hint.append(name)
         existing = db.get_company(company_id)
+        if company_id in manual_ids:
+            values["active"] = False
+            report.manual_only.append(name)
         if existing is None:
-            db.upsert_company(Company(company_id=company_id, **values))
+            fresh = Company(company_id=company_id, **values)
+            db.upsert_company(_with_browser_hint(fresh) if hinted else fresh)
             report.added += 1
             continue
+        if not existing.active and values.get("active"):
+            explicit = row.get("active", "").strip().lower() in _EXPLICIT_YES
+            if not (explicit and (values.get("careers_url") or existing.careers_url).strip()):
+                values["active"] = False  # an old sheet must not bring back a company that was turned off
+                report.kept_inactive.append(name)
         merged = replace(existing, **values)
         if "careers_url" in values and values["careers_url"] != existing.careers_url:
             merged = replace(
@@ -248,9 +273,15 @@ def import_companies(db: Database, path: str | Path) -> ImportReport:
                 link_status=LinkStatus.UNCHECKED,
                 last_checked="",
             )
-        db.upsert_company(merged)
+        db.upsert_company(_with_browser_hint(merged) if hinted else merged)
         report.updated += 1
     return report
+
+
+def _with_browser_hint(c: Company) -> Company:
+    """The sheet says this site needs the browser fetcher: remember it so no plain-HTTP attempt is made first."""
+    cfg = {**c.ats_config, "fetch_mode": "browser", "learned_at": c.ats_config.get("learned_at") or date.today().isoformat()}
+    return replace(c, ats_config=cfg, link_status=LinkStatus.BOT_BLOCKED)
 
 
 # ------------------------------------------------------------------------- export
