@@ -9,19 +9,21 @@ import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
-from . import auth, board, views
+from . import auth, board, plain, review, views
 
 log = logging.getLogger("job_applier.web")
 
 BIND_HOST = "127.0.0.1"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                ".webmanifest": "application/manifest+json", ".png": "image/png"}
 MAX_BODY = 64 * 1024
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
        "frame-ancestors 'none'")
@@ -250,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ static and pairing
 
     def _static(self, name: str) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(css|js)", name) or ".." in name:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(css|js|webmanifest|png)", name) or ".." in name:
             return self._send(404, views.error_page("Not found", "No such file."))
         f = STATIC_DIR / name
         if not f.is_file():
@@ -309,9 +311,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             needs = self._needs(db)
             cn = board.counts(db, len(needs))
+            cn["worker"] = worker
             if path == "/":
-                rows, d = board.board_rows(db, app.criteria())
-                return page(views.board_page(rows, d, csrf=csrf, worker=worker, counts=cn))
+                crit = app.criteria()
+                rows, d = board.board_rows(db, crit)
+                try:
+                    s = app.settings
+                    manual_n = len(manual_only.load_manual_only(s.path(s.paths.manual_only)))
+                except Exception:  # noqa: BLE001
+                    manual_n = None
+                return page(views.board_page(rows, d, csrf=csrf, worker=worker, counts=cn,
+                                             ov=board.overview(db, rows, d, manual_n), needs=needs, tl=board.timeline(db),
+                                             max_years=getattr(crit, "max_required_years", 0),
+                                             name=getattr(app.settings.web, "greeting_name", "")))
             if path == "/unconfirmed":
                 from .. import dashboard
                 return page(views.unconfirmed_page(dashboard.counted_roles(db, app.criteria()), csrf=csrf, counts=cn))
@@ -326,8 +338,31 @@ class Handler(BaseHTTPRequestHandler):
                 st = board.resolve_ref(db, m.group(1))
                 if st is None:
                     return page(views.error_page("Not found", "No such job."), 404)
-                waiting = any(w["id"] == st.job.job_id for w in handoff.list_waiting(app.data_dir))
-                return page(views.live_placeholder(m.group(1), st.job.title, waiting, csrf=csrf, counts=cn))
+                jid = st.job.job_id
+                row = next((w for w in handoff.list_waiting(app.data_dir) if w["id"] == jid), None)
+                live = app.worker is not None and app.worker.can_interact(jid)  # type: ignore[attr-defined]
+                if row is None and not live:
+                    return page(views.live_page(m.group(1), "", st.job.title, "", False, csrf=csrf, counts=cn))
+                company = self._company_name(db, st)
+                words = (plain.plain_reason(row["reason"], company, "", row["page_kind"]) if row
+                         else (plain.fix_pronoun(self._sel_message(db, jid), company) or f"{plain.clean_company(company)} needs you"))
+                return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, words, True, csrf=csrf, counts=cn))
+            m = re.fullmatch(r"/review/([0-9a-f]{8})", path)
+            if m:
+                return self._review_page(db, m.group(1), cn)
+            m = re.fullmatch(r"/review/([0-9a-f]{8})/file/(.+)", path)
+            if m:
+                return self._review_file(db, m.group(1), unquote(m.group(2)))
+            m = re.fullmatch(r"/api/live/([0-9a-f]{8})/frame", path)
+            if m:
+                return self._frame(db, m.group(1))
+            m = re.fullmatch(r"/api/review/([0-9a-f]{8})/state", path)
+            if m:
+                st = board.resolve_ref(db, m.group(1))
+                if st is None:
+                    return self._json(404, {"error": "no such job"}, self.cookie)
+                key, msg = board.status_map(db).get(st.job.job_id, (board.NEW, ""))
+                return self._json(200, {"status": key, "label": board.label(key), "message": plain.scrub(msg, 300)}, self.cookie)
             if path == "/manual":
                 s = app.settings
                 try:
@@ -340,27 +375,97 @@ class Handler(BaseHTTPRequestHandler):
             db.close()
         page(views.error_page("Not found", "No such page."), 404)
 
-    def _needs(self, db: Database) -> list[dict]:
-        """Jobs waiting on a human step: live hand-offs, picks marked needs_you, and parked queue rows."""
-        seen: dict[str, dict] = {}
+    def _company_name(self, db: Database, st) -> str:
+        c = db.get_company(st.job.company_id)
+        return c.name if c else st.job.company_id
 
-        def add(job_id: str, reason: str, message: str) -> None:
+    @staticmethod
+    def _sel_message(db: Database, job_id: str) -> str:
+        row = db.get_selection(job_id)
+        return plain.scrub(row["message"], 200) if row else ""
+
+    @staticmethod
+    def _minutes_since(iso: str) -> float | None:
+        try:
+            t = datetime.fromisoformat(iso)
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=timezone.utc)
+            return max(0.0, (datetime.now(timezone.utc) - t).total_seconds() / 60)
+        except (ValueError, TypeError):
+            return None
+
+    def _needs(self, db: Database) -> list[dict]:
+        """Jobs waiting on a human step: live hand-offs, picks marked needs_you, and parked queue rows. Plain words only."""
+        seen: dict[str, dict] = {}
+        worker = self.app.worker
+
+        def add(job_id: str, text: str, **extra) -> None:
             st = db.get_job(job_id)
             if st is None or job_id in seen:
                 return
-            c = db.get_company(st.job.company_id)
-            seen[job_id] = {"ref": board.job_ref(job_id), "company": c.name if c else st.job.company_id,
-                            "title": st.job.title, "reason": reason, "message": message}
+            seen[job_id] = {"ref": board.job_ref(job_id), "company": plain.clean_company(self._company_name(db, st)),
+                            "title": st.job.title, "text": text, **extra}
 
         for w in handoff.list_waiting(self.app.data_dir):
-            add(w["id"], w["reason"], f"waiting, {w['minutes_left']:.0f} min left")
-            if w["id"] in seen:
-                seen[w["id"]]["waiting"] = True
+            hst = db.get_job(w["id"])
+            hname = (self._company_name(db, hst) if hst else "") or w["company"]
+            add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"]), waiting=True,
+                waited=w["minutes_waiting"], expires=w["minutes_left"])
         for r in db.list_selections(["needs_you"]):
-            add(r["job_id"], "needs you", r["message"])
+            st = db.get_job(r["job_id"])
+            name = self._company_name(db, st) if st else ""
+            add(r["job_id"], plain.fix_pronoun(plain.scrub(r["message"], 160), name) or f"{plain.clean_company(name)} needs you",
+                waited=self._minutes_since(r["updated_at"]))
         for q in db.list_queue(["needs_human"]):
-            add(q["job_id"], q["reason"] or "needs you", q["detail"])
+            st = db.get_job(q["job_id"])
+            name = self._company_name(db, st) if st else ""
+            add(q["job_id"], plain.plain_reason(q["reason"] or "", name, q["detail"] or ""),
+                waited=self._minutes_since(q["updated_at"]))
         return list(seen.values())
+
+    # ------------------------------------------------------------ live view and review
+
+    def _frame(self, db: Database, ref: str) -> None:
+        worker = self.app.worker
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._json(404, {"error": "no such job"}, self.cookie)
+        jid = st.job.job_id
+        if worker is None or not worker.can_interact(jid):  # type: ignore[attr-defined]
+            return self._json(409, {"error": "not waiting"}, self.cookie)
+        res = worker.frame(jid)  # type: ignore[attr-defined]
+        if res.get("ok"):
+            return self._send(200, res["jpeg"], "image/jpeg", cookie=self.cookie)
+        if res.get("gone"):
+            return self._json(409, {"error": "not waiting"}, self.cookie)
+        return self._json(503, {"error": "busy"}, self.cookie)
+
+    def _review_page(self, db: Database, ref: str, counts: dict) -> None:
+        app = self.app
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._send(404, views.error_page("Not found", "No such job."), cookie=self.cookie)
+        jid = st.job.job_id
+        key, msg = board.status_map(db).get(jid, (board.NEW, ""))
+        parked = app.worker is not None and app.worker.has_parked(jid)  # type: ignore[attr-defined]
+        if key not in ("ready_to_review", "submitted", "held", "skipped", "failed") and not (key in ("needs_you", "filling") and parked):
+            return self._send(404, views.error_page("Nothing to review", "This job is not waiting for review."), cookie=self.cookie)
+        company = self._company_name(db, st)
+        view = review.load_view(app.settings, st, company)
+        html = views.review_detail_page(ref, plain.clean_company(company), st.job.title, view, status=key,
+                                        message=plain.scrub(msg, 300), can_act=app.worker is not None and key in ("ready_to_review", "needs_you"),
+                                        csrf=self.dev.csrf, counts=counts)
+        self._send(200, html, cookie=self.cookie)
+
+    def _review_file(self, db: Database, ref: str, name: str) -> None:
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._send(404, views.error_page("Not found", "No such file."), cookie=self.cookie)
+        folder = review.packet_folder(self.app.settings, st, self._company_name(db, st))
+        f = review.safe_file(folder, name)
+        if f is None:
+            return self._send(404, views.error_page("Not found", "No such file."), cookie=self.cookie)
+        self._send(200, f.read_bytes(), review.SERVED[f.suffix.lower()], extra={"Content-Disposition": "inline"}, cookie=self.cookie)
 
     # ------------------------------------------------------------ API
 
@@ -387,12 +492,24 @@ class Handler(BaseHTTPRequestHandler):
                 for r in done:
                     app.audit.write(dev.id, "unselect", r)
                 return self._json(200, {"cancelled": done, "refused": refused}, self.cookie)
+            m = re.fullmatch(r"/api/live/([0-9a-f]{8})/(click|type|key)", path)
+            if m:
+                return self._live_post(db, m.group(1), m.group(2), body)
+            m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip)", path)
+            if m:
+                return self._review_post(db, m.group(1), m.group(2), body)
             if path in ("/api/continue", "/api/skip"):
                 ref = body.get("ref") if isinstance(body.get("ref"), str) else ""
                 st = board.resolve_ref(db, ref)
                 if st is None:
                     return self._json(404, {"ok": False, "message": "no such job"}, self.cookie)
                 if not any(w["id"] == st.job.job_id for w in handoff.list_waiting(app.data_dir)):
+                    worker = app.worker
+                    if worker is not None and worker.has_parked(st.job.job_id):  # type: ignore[attr-defined]
+                        if path == "/api/continue":  # the page is already parked: the next step is the review
+                            app.audit.write(dev.id, "continue", ref)
+                            return self._json(200, {"ok": True, "message": "Opening the review.", "go": f"/review/{ref}"}, self.cookie)
+                        return self._review_post(db, ref, "skip", {})
                     return self._json(409, {"ok": False, "message": "not waiting at a step right now"}, self.cookie)
                 if path == "/api/continue":
                     handoff.signal_resume(st.job.job_id, app.data_dir)
@@ -403,3 +520,65 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             db.close()
         self._json(404, {"error": "no such endpoint"}, self.cookie)
+
+    def _live_post(self, db: Database, ref: str, kind: str, body: dict) -> None:
+        app, dev, worker = self.app, self.dev, self.app.worker
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._json(404, {"ok": False, "message": "no such job"}, self.cookie)
+        jid = st.job.job_id
+        if worker is None or not worker.can_interact(jid):  # type: ignore[attr-defined]
+            return self._json(409, {"ok": False, "message": "not waiting at a step right now"}, self.cookie)
+        args: dict = {}
+        if kind == "click":
+            try:
+                x, y = float(body.get("x")), float(body.get("y"))
+            except (TypeError, ValueError):
+                return self._json(400, {"ok": False, "message": "bad position"}, self.cookie)
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):  # also rejects nan
+                return self._json(400, {"ok": False, "message": "bad position"}, self.cookie)
+            args = {"x": x, "y": y}
+        elif kind == "type":
+            text = body.get("text")
+            if not isinstance(text, str) or not text or len(text) > 500:
+                return self._json(400, {"ok": False, "message": "nothing to type"}, self.cookie)
+            args = {"text": text}
+        else:
+            if body.get("key") not in ("Enter", "Tab", "Backspace", "ScrollUp", "ScrollDown", "Back"):
+                return self._json(400, {"ok": False, "message": "unknown key"}, self.cookie)
+            args = {"key": body["key"]}
+        res = worker.request(kind, jid, **args)  # type: ignore[attr-defined]
+        app.audit.write(dev.id, "live_" + kind, ref)  # never the typed text
+        if res.get("gone"):
+            return self._json(409, {"ok": False, "message": res["message"]}, self.cookie)
+        if res.get("busy"):
+            return self._json(503, {"ok": False, "message": res["message"]}, self.cookie)
+        return self._json(200 if res.get("ok") else 500, {"ok": bool(res.get("ok")), "message": res.get("message", "")}, self.cookie)
+
+    def _review_post(self, db: Database, ref: str, action: str, body: dict) -> None:
+        app, dev, worker = self.app, self.dev, self.app.worker
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._json(404, {"ok": False, "message": "no such job"}, self.cookie)
+        jid = st.job.job_id
+        if worker is None:
+            return self._json(503, {"ok": False, "message": "viewing only: the worker is off"}, self.cookie)
+        key, _ = board.status_map(db).get(jid, (board.NEW, ""))
+        parked = worker.has_parked(jid)  # type: ignore[attr-defined]
+        if not (key == "ready_to_review" or (key == "needs_you" and parked) or (action != "submit" and key == "held")):
+            return self._json(409, {"ok": False, "message": "this job is not waiting for review"}, self.cookie)
+        ack = False
+        if action == "submit":
+            if body.get("confirm") != "submit":  # exactly the word the owner typed; the sheet sends it verbatim
+                return self._json(400, {"ok": False, "message": "Type the word submit to confirm."}, self.cookie)
+            ack = body.get("ack") is True
+            company = self._company_name(db, st)
+            empty = review.read_state(review.packet_folder(app.settings, st, company)).get("required_empty") or []
+            if empty and not ack:
+                return self._json(409, {"ok": False, "message": "Required fields are still empty. Fill them in the live view and tick the box, or hold this job."}, self.cookie)
+        app.audit.write(dev.id, action, ref + (":ack" if ack else ""))
+        res = worker.request(action, jid, wait=4.0, **({"ack": ack} if action == "submit" else {}))  # type: ignore[attr-defined]
+        if res.get("busy"):  # queued behind another step: it will run, and the page shows the outcome
+            return self._json(202, {"ok": True, "queued": True, "message": "Queued. The Mac will do it as soon as it is free."}, self.cookie)
+        return self._json(200 if res.get("ok") else 409, {"ok": bool(res.get("ok")), "message": plain.scrub(res.get("message", ""), 300),
+                                                          "status": res.get("status", "")}, self.cookie)

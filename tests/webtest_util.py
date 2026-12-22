@@ -91,3 +91,84 @@ class WebBase(unittest.TestCase):
     def api(self, path, body, token, csrf):
         st, _, data = self.request("POST", path, json_body=body, cookie=token, csrf=csrf)
         return st, json.loads(data)
+
+
+# ---------------------------------------------------------------- fakes for the live view and review tests
+
+import threading  # noqa: E402
+import time  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+
+class FakePage:
+    """Records every call with the name of the thread that made it (it must be the worker thread)."""
+
+    def __init__(self, size=(400, 300)):
+        self.calls: list[tuple] = []
+        self.threads: set[str] = set()
+        self.size = list(size)
+        self.closed = False
+        self.mouse = SimpleNamespace(click=lambda x, y: self._rec("click", x, y), wheel=lambda dx, dy: self._rec("wheel", dx, dy))
+        self.keyboard = SimpleNamespace(type=lambda t: self._rec("type", t), press=lambda k: self._rec("press", k))
+
+    def _rec(self, *call):
+        self.threads.add(threading.current_thread().name)
+        self.calls.append(call)
+
+    def screenshot(self, **kw):
+        self._rec("screenshot", kw.get("type"), kw.get("quality"))
+        return b"\xff\xd8\xff fake jpeg"
+
+    def evaluate(self, js):
+        self._rec("evaluate")
+        return self.size
+
+    def go_back(self, timeout=0):
+        self._rec("back")
+
+    def close(self):
+        self._rec("close")
+        self.closed = True
+
+    def is_closed(self):
+        return self.closed
+
+
+class FakeParked:
+    def __init__(self, page=None, required_empty=()):
+        self.page = page or FakePage()
+        self.acc = SimpleNamespace(required_empty=list(required_empty), uploaded=[])
+        self.keep = False
+
+
+class FakeBackend:
+    """Stands in for worker.RealBackend: scripted fill, recorded submit, no browser."""
+
+    def __init__(self, script=None):
+        self.script = script
+        self.submitted: list[tuple[str, str]] = []
+        self.empty: list[str] = []
+        self.calls: list[str] = []
+
+    def process(self, job_id, report, hooks):
+        self.calls.append(job_id)
+        return self.script(job_id, report, hooks)
+
+    def required_blockers(self, labels):
+        return list(labels)
+
+    def required_empty(self, parked):
+        return list(self.empty)
+
+    def submit(self, job_id, parked):
+        self.submitted.append((job_id, threading.current_thread().name))
+        return "submitted", "Submitted to Acme"
+
+
+def wait_for(cond, seconds=8.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False

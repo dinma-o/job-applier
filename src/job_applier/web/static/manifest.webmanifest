@@ -1,0 +1,30 @@
+{
+ "name": "Job applier",
+ "short_name": "Jobs",
+ "description": "Private job board and application review",
+ "start_url": "/",
+ "scope": "/",
+ "display": "standalone",
+ "orientation": "portrait",
+ "background_color": "#f7f7f8",
+ "theme_color": "#2f6fed",
+ "icons": [
+  {
+   "src": "/static/icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "/static/icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "/static/icon-180.png",
+   "sizes": "180x180",
+   "type": "image/png"
+  }
+ ]
+}

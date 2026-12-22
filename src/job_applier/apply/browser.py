@@ -125,6 +125,21 @@ class Summary:
     captcha: bool = False
     screenshot: str = ""
     notes: list[str] = field(default_factory=list)
+    held_pages: list = field(default_factory=list, repr=False)  # pages a ``park`` callback asked to keep open
+
+
+@dataclass
+class Parked:
+    """The review page of a filled application, handed to a ``park`` callback (web app). The callback sets
+    ``keep`` to leave the page open for later, or returns "submit" to go through the guarded submit now."""
+
+    page: object
+    frame: object
+    snapshot: FormSnapshot
+    plan: FillPlan
+    acc: Summary
+    learn: Callable | None = None
+    keep: bool = False
 
 
 @dataclass
@@ -1901,6 +1916,8 @@ def run_application(
     login: LoginConfig | None = None,
     profile_location: str = "",
     handoff: Handoff | None = None,
+    browser_ctx=None,
+    park: Callable[[Parked], str | None] | None = None,
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -1916,6 +1933,11 @@ def run_application(
     ``handoff`` (unattended runs only): at a sign-in, CAPTCHA, consent or owner-answer step the page stays open
     and the run waits for the step to clear, a resume signal or the time limit (see ``apply.handoff``); on resume
     the normal loop carries on, on expiry or skip the job is parked as needs_human exactly as without it.
+
+    ``browser_ctx`` (web app): a persistent context owned by the caller. The job works in a new page of it and
+    the context is never closed here; pages opened for the job are closed unless a ``park`` callback keeps one.
+    ``park(parked)`` (unattended runs, at the review page): returns "submit" to submit now (the caller has the
+    owner's typed confirmation) or None; set ``parked.keep`` to leave the filled page open.
     """
     if any(m in str(profile_dir.resolve()) for m in _REAL_CHROME_MARKERS):
         raise ValueError("refusing to use a real browser profile; use data/browser-profile")
@@ -1925,6 +1947,20 @@ def run_application(
     if unattended:
         def ask(message: str) -> None:  # noqa: F811 - replaces the blocking prompt
             raise NeedsHuman(classify_assist(message), message)
+    if browser_ctx is not None:
+        before = list(browser_ctx.pages)
+        try:
+            return _drive(browser_ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login, profile_location, handoff, park=park, own_page=True)
+        except NeedsHuman as nh:
+            acc.notes.append(str(nh))
+            return BrowserResult("needs_human", acc, None, nh.reason)
+        finally:
+            for pg in list(browser_ctx.pages):
+                if pg not in before and pg not in acc.held_pages:
+                    try:
+                        pg.close()
+                    except Exception:  # noqa: BLE001
+                        pass
     with _sync_playwright()() as pw:
         ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
         try:
@@ -1936,11 +1972,24 @@ def run_application(
             ctx.close()
 
 
+def open_context(profile_dir: Path, headless: bool = False):
+    """A long-lived persistent context for the web worker: returns (playwright, context). Caller closes both."""
+    if any(m in str(profile_dir.resolve()) for m in _REAL_CHROME_MARKERS):
+        raise ValueError("refusing to use a real browser profile; use data/browser-profile")
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    pw = _sync_playwright()().start()
+    try:
+        return pw, pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
+    except Exception:
+        pw.stop()
+        raise
+
+
 def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "",
            profile_city: str = "", login: LoginConfig | None = None, profile_location: str = "",
-           handoff: Handoff | None = None) -> BrowserResult:
+           handoff: Handoff | None = None, park=None, own_page: bool = False) -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
-    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    page = ctx.new_page() if own_page else (ctx.pages[0] if ctx.pages else ctx.new_page())
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
     hand = handoff if unattended else None
 
@@ -1951,7 +2000,11 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         park = "login" if reason == "verify" else reason  # the queue has no 'verify' reason
         if hand is None or why not in HANDOFF_REASONS:
             raise NeedsHuman(park, message)
-        got = hand.wait(why, lambda: _handoff_cleared(page, why, acc), page_kind=_wall_kind(page))
+        hand.page, hand.message = page, message  # the web worker serves this page's live view while we wait
+        try:
+            got = hand.wait(why, lambda: _handoff_cleared(page, why, acc), page_kind=_wall_kind(page))
+        finally:
+            hand.page = None
         if got in ("expired", "skipped"):
             acc.notes.append(f"hand-off {got}: {message[:160]}")
             raise NeedsHuman(park, message)
@@ -2094,7 +2147,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                 page.wait_for_timeout(500)
                 sub = _frame_with_submit(page)
             if sub is not None and last is not None:  # a review page: nothing left to fill
-                return _finish(page, sub, last[1], last[2], acc, approve, hold, learn, screenshot_path, unattended)
+                return _finish(page, sub, last[1], last[2], acc, approve, hold, learn, screenshot_path, unattended, park)
             if blocked or assists >= MAX_ASSISTS:
                 frames = _frame_report(page)
                 acc.notes.append("no application form found (login, account creation or unsupported page)"
@@ -2132,7 +2185,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         resume_only = all(f.kind == "file" for f in snapshot.fields)  # a resume-first step (Robert Half)
         nxt = _find_next(page, resume_only)
         if nxt is None:
-            return _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended)
+            return _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended, park)
         if (acc.required_empty or acc.captcha) and not blocked and assists < MAX_ASSISTS:
             assists += 1
             todo = ", ".join(acc.required_empty) or "the CAPTCHA"
@@ -2173,13 +2226,20 @@ def _looks_submitted(url: str, body: str) -> bool:
     return any(_CONFIRM_SEGMENT.match(seg) for seg in segments)
 
 
-def _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended=False) -> BrowserResult:
+def _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended=False, park=None) -> BrowserResult:
     """The last page: screenshot, ask for approval, and only then click submit."""
     screenshot_path.parent.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(screenshot_path), full_page=True)
     acc.screenshot = str(screenshot_path)
     if unattended:  # filled and reviewable; the decision (and any submit) belongs to the attended pass
-        return BrowserResult("ready_to_review", acc, plan)
+        if park is None:
+            return BrowserResult("ready_to_review", acc, plan)
+        parked = Parked(page, frame, snapshot, plan, acc, learn)
+        if park(parked) != "submit":
+            if parked.keep:
+                acc.held_pages.append(page)
+            return BrowserResult("ready_to_review", acc, plan)
+        return submit_parked(parked, hold)
     decision = approve(acc)
     if decision == "skip":
         return BrowserResult("skipped", acc, plan)
@@ -2187,6 +2247,24 @@ def _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_p
         hold()
         _learn(learn, frame, snapshot, plan)  # you may have filled things in while holding
         return BrowserResult("held", acc, plan)
+    return _submit(page, frame, snapshot, plan, acc, hold, learn)
+
+
+def parked_required_empty(parked: Parked) -> list[str]:
+    """Required fields still empty on a parked review page (the check made again just before a submit)."""
+    try:
+        return _required_empty(parked.frame, parked.snapshot, set(parked.acc.uploaded))
+    except Exception:  # noqa: BLE001 - a page that cannot be read counts as not checked
+        return ["the page could not be checked"]
+
+
+def submit_parked(parked: Parked, hold: Callable[[], None] | None = None) -> BrowserResult:
+    """Submit a parked review page. The caller must hold the owner's typed confirmation; the click itself is
+    the same guarded code the attended review uses."""
+    return _submit(parked.page, parked.frame, parked.snapshot, parked.plan, parked.acc, hold or (lambda: None), parked.learn)
+
+
+def _submit(page, frame, snapshot, plan, acc, hold, learn) -> BrowserResult:
     _learn(learn, frame, snapshot, plan)  # your final answers, read just before submitting
     button = _find_submit(frame)
     if button is None:

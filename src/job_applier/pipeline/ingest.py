@@ -11,6 +11,7 @@ Safety properties (see ``fetchers.base``):
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 from collections import deque
 import logging
 import threading
@@ -29,6 +30,7 @@ from ..fetchers.browser import BrowserFallbackFetcher, start_shared_renderer, st
 from ..fetchers.registry import get_fetcher
 from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, QueueStatus, Stage
 from ..net import HttpClient
+from ..textutil import clean_title
 from ..netcheck import DEAD_DOMAIN_NOTE, is_connection_error, is_dns_only_error, is_outage_error
 from .filter import check_description, evaluate, listing_stage, location_status, reason_code, rule_block
 
@@ -511,7 +513,8 @@ def _apply_fetched(
 
     # Jobs outside the allowed locations are never stored. ``jobs`` stays whole for the
     # canary checks and for mark_missing, so nothing is closed by mistake.
-    storable = [j for j in jobs if location_status(j, criteria) != "out"]  # provisional ones are stored
+    storable = [dataclasses.replace(j, title=clean_title(j.title)) if clean_title(j.title) != j.title else j
+                for j in jobs if location_status(j, criteria) != "out"]  # provisional ones are stored
     report.dropped_location += len(jobs) - len(storable)
     new_ids, _ = db.upsert_seen_jobs(storable, now=_iso(now))
     closed: list[str] = []
@@ -747,8 +750,12 @@ def enrich_missing(
     browser_limit: int | None = None,
     priority_terms: list[str] | None = None,
     report: EnrichReport | None = None,
+    criteria=None,
 ) -> tuple[int, int]:
     """Fetch descriptions for live jobs that have none (an earlier enrich failed).
+
+    With ``criteria``, every job whose text just loaded is re-judged at once (a title kept as 'technical
+    evidence pending' passes or fails on its new description instead of staying hidden).
 
     Scores made from an empty description are meaningless, so those scores are
     cleared and the job returns to PASSED_FILTER (only if you had not decided on it).
@@ -826,6 +833,8 @@ def enrich_missing(
         rep.enriched += 1
         if state.score_json:  # scored without a description: discard the score
             db.clear_score(job.job_id)
+    if criteria is not None and rep.enriched:
+        _refilter_changed(db, criteria, now)
     log.info(rep.summary())
     return rep.enriched, rep.missing
 

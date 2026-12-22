@@ -121,7 +121,7 @@ class StructureTests(unittest.TestCase):
     def test_static_files_use_no_external_urls(self):
         files = list((WEB / "static").iterdir())
         self.assertTrue({f.name for f in files} >= {"board.js", "app.css"})
-        for f in files:
+        for f in (f for f in files if f.suffix != ".png"):
             text = f.read_text()
             self.assertFalse(re.search(r"(https?:)?//[A-Za-z0-9.-]+\.[a-z]{2,}", text.replace("/*", "")), f.name)
             self.assertNotIn("@import", text)

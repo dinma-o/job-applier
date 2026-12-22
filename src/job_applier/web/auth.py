@@ -241,7 +241,7 @@ def cookie_header(token: str, *, secure: bool) -> str:
 # ------------------------------------------------------------------ audit log
 
 _ACTIONS = frozenset({"pair", "pair_fail", "pair_locked", "select", "unselect", "start", "continue", "skip", "submit",
-                      "hold", "revoke", "cancel"})
+                      "hold", "revoke", "cancel", "live_click", "live_type", "live_key"})
 _SAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 

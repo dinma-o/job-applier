@@ -115,3 +115,23 @@ def truncate(text: str, max_chars: int) -> tuple[str, bool]:
         return text, False
     cut = text.rfind("\n", 0, max_chars)
     return text[: cut if cut > max_chars // 2 else max_chars], True
+
+
+_TITLE_NOISE = re.compile(
+    r"(?:\s*[-\u2013\u2014|,:(]?\s*\(?\b(?:"
+    r"posted\s+(?:today|yesterday|just\s+now|\d+\+?\s*(?:minutes?|hours?|days?|weeks?|months?)\s+ago)"
+    r"|(?:new|apply\s+now|easy\s+apply|hiring\s+now|urgently\s+hiring)"
+    r"|job\s*id\s*[:#]?\s*[A-Za-z0-9_-]+|req(?:uisition)?\s*(?:id|#)\s*[:#]?\s*[A-Za-z0-9_-]+"
+    r")\b\)?\s*)+$", re.I)
+
+
+def clean_title(title: str) -> str:
+    """A job title without scraped page noise: trailing 'Posted 5 days ago', 'Posted today', 'New', 'Apply now',
+    '- Job ID 123'. Only trailing noise is removed, and a title is never emptied."""
+    t = " ".join((title or "").split())
+    for _ in range(4):
+        n = _TITLE_NOISE.sub("", t).rstrip(" -\u2013\u2014|,:").strip()
+        if n == t or not n:
+            break
+        t = n
+    return t

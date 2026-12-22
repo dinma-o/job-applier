@@ -252,6 +252,12 @@ class Criteria:
 
     title_include: list[str] = field(default_factory=list)  # any must match
     title_exclude: list[str] = field(default_factory=list)  # none may match
+    # Technical-title rule (see config/criteria.toml). All empty = only title_include applies.
+    title_strong: list[str] = field(default_factory=list)  # in the title => technical
+    title_weak: list[str] = field(default_factory=list)  # ambiguous: technical only with description evidence
+    nontech_family: list[str] = field(default_factory=list)  # clearly non-technical families => NOT_TECHNICAL
+    tech_evidence: list[str] = field(default_factory=list)  # words counted as technical evidence in title+description
+    evidence_min: int = 3  # distinct tech_evidence words a weak-title job needs
     locations_include: list[str] = field(default_factory=list)  # empty = any
     allowed_remote: list[Remote] = field(
         default_factory=lambda: [Remote.REMOTE, Remote.HYBRID, Remote.ONSITE, Remote.UNKNOWN]

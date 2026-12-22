@@ -169,8 +169,9 @@ max_queued_unreviewed = 120    # pause new tailoring while this many ready_to_re
 mode = "selected"              # "selected": only jobs you pick in the web app (`./run web`) are tailored and applied; "auto": every eligible job
 
 [web]
+# private overrides (your own tailnet name etc.) can live in config/settings.local.toml, which git ignores
 port = 8765                    # the server listens on 127.0.0.1 only; phone access is `tailscale serve --bg 8765`
-app_url = ""                   # your https://<mac>.<tailnet>.ts.net address (shown by `./run web setup`)
+app_url = ""  # set it in config/settings.local.toml (git-ignored): your https://<mac>.<tailnet>.ts.net address (shown by `./run web setup`)
 max_open_reviews = 3           # filled applications that may keep a browser page open while waiting for review
 worker = true                  # run the tailor-and-fill worker inside `./run web`
 

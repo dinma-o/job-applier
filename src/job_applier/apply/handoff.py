@@ -103,7 +103,8 @@ def list_waiting(data_dir: Path | str | None = None, now: datetime | None = None
             if left <= 0:
                 continue
             out.append({"id": r["job_id"], "company": r["company"], "reason": r["reason"],
-                        "page_kind": r["page_kind"], "minutes_left": round(left, 1)})
+                        "page_kind": r["page_kind"], "minutes_left": round(left, 1),
+                        "minutes_waiting": round(max(0.0, (now - datetime.fromisoformat(r["started_at"])).total_seconds() / 60), 1)})
     finally:
         conn.close()
     return out
@@ -154,6 +155,8 @@ class Handoff:
     sleep: Callable[[float], None] = time.sleep
     runner: Callable[..., object] = subprocess.Popen  # starts caffeinate; tests inject a fake
     poll: float = POLL_SECONDS
+    page: object = None  # set by the browser while a wait is open (web app live view)
+    message: str = ""  # the internal text of the step; for the log and the plain-words mapping only
 
     def wait(self, reason: str, check: Callable[[], bool], *, page_kind: str = "") -> str:
         """Block until ``check()`` is true (cleared), a signal arrives (resumed/skipped) or time runs out (expired).

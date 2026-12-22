@@ -400,7 +400,8 @@ def cmd_refilter(ctx: Context) -> int:
     print(f"{'Would re-filter' if dry else 'Re-filtered'}: {res.passed} pass, {res.provisional} location unconfirmed, "
           f"{res.filtered} filtered out")
     for code, n in sorted(res.newly_by_code.items()):
-        print(f"  newly excluded {code}: {n}")
+        from .pipeline.filter import reject_label
+        print(f"  newly excluded {code} ({reject_label(code)}): {n}")
     for stage, ids in sorted(res.newly_excluded.items()):
         print(f"  newly excluded from {stage}: {len(ids)}")
     if res.queue_skipped:
@@ -472,7 +473,7 @@ def _run_score(ctx: Context, *, limit: int | None):
     from .scoring.scorer import score_pending
 
     enriched, missing = enrich_missing(ctx.db, ctx.http(),
-                                      browser_limit=ctx.settings.ingest.browser_enrich_per_run)
+                                      browser_limit=ctx.settings.ingest.browser_enrich_per_run, criteria=_criteria_or_none(ctx))
     if enriched or missing:
         print(f"Descriptions: fetched {enriched} missing, {missing} still unavailable")
     ctx.description_summary = (enriched, missing)
@@ -719,6 +720,15 @@ def cmd_daily(ctx: Context) -> int:
     return 0
 
 
+def _criteria_or_none(ctx):
+    """The rules, so freshly loaded descriptions are re-judged at once; None when the context has none."""
+    get = getattr(ctx, "criteria", None)
+    try:
+        return get() if callable(get) else None
+    except Exception:  # noqa: BLE001 - a broken criteria file must not stop the description fetch
+        return None
+
+
 def _run_daily_score(ctx: Context, extra: list[tuple[str, list[str]]]) -> None:
     """The daily scoring step. With [scoring] enabled = false it makes no model call (it only reads descriptions)."""
     if not ctx.settings.scoring.enabled:
@@ -726,7 +736,7 @@ def _run_daily_score(ctx: Context, extra: list[tuple[str, list[str]]]) -> None:
         try:
             from .pipeline.ingest import enrich_missing
 
-            got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run)
+            got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run, criteria=_criteria_or_none(ctx))
             extra.append(("Job descriptions", [f"fetched {got} that were missing",
                                                f"{still} still unavailable: these are not tailored until they load"]))
         except Exception as e:  # noqa: BLE001 - never stop the digest
@@ -836,9 +846,15 @@ def cmd_resume(ctx: Context) -> int:
     if ctx.args.engine:
         ctx.settings.resume = dataclasses.replace(ctx.settings.resume, engine=ctx.args.engine)
     if ctx.args.regenerate:
-        print(f"Regenerated {latex.regenerate_tex(ctx.settings, folder, ctx.profile())} "
+        profile = ctx.profile()
+        city = latex.resume_city(state.job.location)  # the location line follows the job's city
+        if city:
+            profile = dataclasses.replace(profile, location=city)
+        print(f"Regenerated {latex.regenerate_tex(ctx.settings, folder, profile)} "
               "from the packet and your current profile (no AI call)")
-    result = latex.compile_resume(ctx.settings, folder)
+        result = latex.fit_to_page(ctx.settings, folder, profile)  # trims to the page limit, like a new packet
+    else:
+        result = latex.compile_resume(ctx.settings, folder)
     _report_compile(result)
     if result.ok:
         print(f"Upload this file: {result.pdf_path}")
@@ -1006,7 +1022,7 @@ def _enrich_and_report_pace(ctx: Context) -> None:
     from .pipeline.ingest import enrich_missing
 
     try:
-        got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run)
+        got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run, criteria=_criteria_or_none(ctx))
         if got or still:
             print(f"Descriptions: fetched {got} missing, {still} still unavailable (those are skipped)")
     except Exception as e:  # noqa: BLE001 - a failed fetch must not stop the jobs that already have text
@@ -1063,11 +1079,15 @@ def required_blockers(required_empty: list[str]) -> list[str]:
     return [r for r in required_empty if not _CONSENT_LABEL.search(r)]
 
 
-def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, apply_llm, reuse: bool = False) -> None:
+def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, apply_llm, reuse: bool = False,
+               hooks=None) -> None:
     """One job, start to finish. Unattended: fill as far as possible without a person, park it, never wait.
 
     Any Exception from prepare or the browser is recorded here and the batch goes on.
-    KeyboardInterrupt is deliberately not caught."""
+    KeyboardInterrupt is deliberately not caught.
+
+    ``hooks`` (the web worker only; duck-typed: handoff, browser_ctx, park): the worker's own hand-off, its
+    long-lived browser context and the review-page callback. With hooks nothing ever prompts on the terminal."""
     from . import autoapply as aa
     from .apply.answer_bank import load_bank
     from .apply.browser import run_application
@@ -1168,7 +1188,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         cover_text = Path(cover_path).read_text(encoding="utf-8") if cover_path else ""
     except OSError:
         cover_text = ""
-    hand = _handoff_for(ctx, jid, name) if unattended else None
+    hand = (getattr(hooks, "handoff", None) if hooks is not None else _handoff_for(ctx, jid, name)) if unattended else None
     try:
         result = run_application(
             url, s.path(s.auto.browser_profile), make_plan, resume_pdf=prepared.pdf,
@@ -1178,6 +1198,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             profile_city=_profile_city(ctx.profile()),
             profile_location=(ctx.profile().location or ""),
             login=_login_config(ctx), handoff=hand,
+            browser_ctx=getattr(hooks, "browser_ctx", None), park=getattr(hooks, "park", None),
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")
@@ -1197,7 +1218,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
                          detail=detail or result.reason or "failed")
         print("  failed; it will be retried on a later run (up to the [auto] max_attempts cap)")
         return
-    if unattended and result.status in ("held", "submit_unconfirmed"):
+    if unattended and hooks is None and result.status in ("held", "submit_unconfirmed"):
         # cannot happen unattended, but never ask a question if it does
         _q(QueueStatus.NEEDS_HUMAN, reason=QueueReason.STUCK, detail=detail or result.status)
         print("  parked: needs you; handle it with `./run review`")
@@ -1219,7 +1240,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
     if result.status in ("submit_unconfirmed", "held"):
         q = "No confirmation page detected. Did the application go through?" if result.status == "submit_unconfirmed" \
             else "Did you submit it?"
-        done = input(f"  {q} [y/N]: ").strip().lower() == "y"
+        done = False if hooks is not None else input(f"  {q} [y/N]: ").strip().lower() == "y"
     if done:
         aa.record_applied(ctx.db, state, prepared, "auto-filled via ./run autoapply")
         _q(QueueStatus.SUBMITTED)
@@ -1232,7 +1253,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         _q(QueueStatus.NEEDS_HUMAN,
                          reason=QueueReason.LOGIN if result.status == "needs_login" else QueueReason.NO_FORM, detail=detail)
     else:
-        _q(QueueStatus.HELD, detail=detail)
+        _q(QueueStatus.HELD, detail=detail or ("No confirmation page detected" if result.status == "submit_unconfirmed" else ""))
 
 
 def _handoff_for(ctx: Context, job_id: str, company: str):

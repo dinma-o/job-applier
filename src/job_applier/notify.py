@@ -296,3 +296,41 @@ def handoff_needed(settings, company: str, reason: str, *, runner: Callable[...,
     except Exception as e:  # noqa: BLE001
         log.warning("iphone hand-off alert failed: %s", type(e).__name__)
         return None
+
+
+# ---------------------------------------------------------------- web app alert (needs you / ready to review)
+
+
+def web_alert(settings, company: str, action: str, path: str, key: str, *, runner: Callable[..., Any] = subprocess.run,
+              now: datetime | None = None) -> Result | None:
+    """One reminder for one job that needs you in the web app. Body: company and a plain-words action, plus the
+    app's own link (``[web] app_url`` + ``path``) when set; never a job URL, email or answer. Respects
+    ``[notify] iphone``, quiet hours and a 24 h dedup per ``key``. Never raises; None = nothing sent."""
+    try:
+        cfg = settings.notify
+        if cfg.iphone != "reminders":
+            return None
+        now = now or datetime.now(timezone.utc)
+        local = now.astimezone() if now.tzinfo else now
+        if in_quiet_hours(cfg.quiet_hours, local):
+            log.info("iphone web alert skipped: quiet hours")
+            return None
+        state = load_state(settings)
+        prev = _parse(state["sent"].get(key, ""))
+        if prev and now - prev < timedelta(hours=DEDUP_HOURS):
+            return None
+        who = clean(company, 60) if cfg.include_company and company else "a job"
+        text = clean(action, 100)
+        body = text if who.lower() in text.lower() or who == "a job" and not text else f"{who}: {text}"
+        base = (getattr(settings.web, "app_url", "") or "").rstrip("/")
+        if base.startswith("https://") and path.startswith("/"):
+            body += "\n" + base + path
+        res = reminders("Job applier: needs you" if "review" not in path else "Job applier: ready to review", body,
+                        list_name=cfg.reminders_list, runner=runner)
+        if res.ok:
+            state["sent"][key] = now.replace(microsecond=0).isoformat()
+            save_state(settings, state)
+        return res
+    except Exception as e:  # noqa: BLE001
+        log.warning("iphone web alert failed: %s", type(e).__name__)
+        return None

@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
 from ..models import AtsType, Company, Job, LinkStatus, Remote, browser_mode
 from ..net import HttpClient, HttpError
-from ..textutil import html_to_text, infer_remote, normalize_whitespace
+from ..textutil import clean_title, html_to_text, infer_remote, normalize_whitespace
 from ._common import TOKEN_RE, as_str
 from .base import FetchError, FetchResult, malformed_partial
 from .jsonld import JsonLdFetcher, _collect, _scan, jsonld_description
@@ -186,7 +186,7 @@ def jobs_from_links(company: Company, anchors: list[dict[str, str]], page_url: s
 
 
 def _make_job(company: Company, title: str, url: str, ident: str, location: str, posted: str) -> Job | None:
-    title = " ".join(title.split())[:200]
+    title = clean_title(title)[:200]
     if not title:
         return None
     source_id = ident or hashlib.sha1(f"{urldefrag(url)[0]}|{title}".encode()).hexdigest()[:16]

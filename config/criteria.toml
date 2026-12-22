@@ -25,6 +25,59 @@ title_include = [
   "reliability", "solutions engineer", "technical analyst",
 ]
 
+# ---- Is the title really a technical role? (decision A19) -------------------------------------------------------
+# Some include words are ambiguous ("front end" in "Front End Checkout Team Associate", "mobile" in "Mobile Mortgage
+# Advisor", "security" in "Asset Protection Associate", "engineer" in "Welding Engineer"). Order, after title_exclude:
+#   1. a title_strong word in the title            => technical
+#   2. a nontech_family word in the title          => NOT_TECHNICAL (rejected)
+#   3. a title_weak word in the title              => technical only if title + description contain at least
+#      evidence_min DISTINCT tech_evidence words; else NOT_TECHNICAL. With no description yet it is kept as
+#      PROVISIONAL ("technical evidence pending") and judged again when the description loads.
+#   4. none of the include words                   => TITLE_NOT_INCLUDED
+# Matching: whole words, any case, hyphen = space ("front-end" = "front end"), plain plurals. A trailing * means any
+# word ending ("pharmac*"). Short ALL-CAPS terms ("IT", "C") are case-sensitive. Engineering disciplines (electrical,
+# photonic, structural, aerospace, mechanical...) and "technician", "project", "supervisor" are deliberately NOT in
+# nontech_family: they go through rule 3 and are judged case by case on the description.
+title_strong = [
+  "software", "developer", "devops", "sre", "site reliability", "full stack", "fullstack", "backend", "back end",
+  "frontend", "front end engineer", "front end developer", "machine learning", "data scientist", "data engineer",
+  "data engineering", "cybersecurity", "cyber security", "sdet", "firmware", "embedded", "ios", "android", "llm",
+  "mlops", "applied scientist", "research scientist", "software development", "swe", "ml engineer", "ai engineer",
+  "security engineer", "network engineer", "cloud engineer", "systems administrator", "sysadmin", "qa engineer",
+  "test automation", "programmer analyst", "programmer-analyst", "web developer", "data science",
+  "information security", "security analyst", "security specialist", "forward deployed engineer",
+  "research engineer", "incident response", "applied ai", "information technology", "it support", "help desk",
+  "helpdesk", "desktop support", "network administrator", "network technician", "computer technician",
+  "desktop technician", "it technician", "computer vision", "computer science", "computer engineer",
+  "computer engineering", "computer architecture", "robotics software", "database", "growth engineer", "IT",
+]
+title_weak = [
+  "engineer", "engineering", "front end", "web", "platform", "sdk", "api", "infrastructure", "cloud", "systems",
+  "data", "analytics", "ml", "ai", "qa", "security", "mobile", "verification", "automation", "reliability",
+  "support engineer", "systems analyst", "test engineer", "solutions engineer", "technical analyst", "programmer",
+  "computer", "robotics", "hardware", "electrical", "technician", "product engineer",
+]
+nontech_family = [
+  "cashier", "checkout", "store", "retail", "teller", "representative", "mortgage", "claims", "guard",
+  "asset protection", "warehouse", "driver", "customer service", "sales", "nurse", "mechanic", "clerk", "welding",
+  "welder", "cnc", "coating", "actuarial", "investment", "annotation", "banker", "underwriter", "merchandis*",
+  "stocker", "cook", "barista", "janitor", "custodian", "pharmac*", "bookkeep*", "accountant", "recruiter",
+  "marketing", "translator", "housekeeper", "receptionist", "dishwasher", "bartender",
+]
+tech_evidence = [
+  "python", "java", "javascript", "typescript", "c++", "c#", "C", "golang", "rust", "kotlin", "swift", "sql", "nosql",
+  "api", "rest", "restful", "linux", "unix", "aws", "azure", "gcp", "kubernetes", "docker", "terraform", "git",
+  "github", "react", "angular", "node.js", "spring", "django", "flask", "ci/cd", "microservices", "algorithms",
+  "data structures", "object-oriented", "software development", "software engineering", "machine learning",
+  "pytorch", "tensorflow", "spark", "hadoop", "airflow", "etl", "pandas", "numpy", "devops", "agile", "scrum",
+  "unit testing", "debugging", "cloud computing", "tcp/ip", "embedded", "firmware", "rtos", "verilog", "vhdl",
+  "fpga", "microcontroller", "bash", "powershell", "selenium", "jira", "siem", "vulnerability", "incident response",
+  "threat detection", "penetration testing", "encryption", "firewall", "tableau", "power bi", "dbt", "snowflake",
+  "databricks", "data pipelines", "llm", "generative ai", "neural networks", "compiler", "operating systems",
+  "concurrency",
+]
+evidence_min = 3
+
 # Title must contain none of these. The first group is seniority (this is a
 # new grad search; delete it to see senior roles). The rest blocks clearly
 # non-technical work that the broad include words above would otherwise let in.

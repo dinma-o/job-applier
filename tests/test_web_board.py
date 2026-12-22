@@ -36,6 +36,23 @@ class BoardTests(WebBase):
         self.assertEqual(self.refs_on_page(), want)
         self.assertNotIn(board.job_ref(self.nodesc.job_id).encode(), self.refs_on_page())
 
+    def test_stale_years_jobs_never_reach_the_board(self):
+        """Stored stage says passed_filter, but the years rule excludes it: not on the board, not in the count."""
+        from dataclasses import replace
+        self.criteria = replace(CRIT, max_required_years=3)
+        five = self.add_job("Platform Engineer", desc="Requirements: 5+ years of experience with Python.")
+        ten = self.add_job("Backend Engineer", desc="You have 10+ years of software engineering experience.")
+        rng = self.add_job("API Engineer", desc="2-4 years of experience.")
+        mini = self.add_job("Tools Engineer", desc="Minimum 3 years of experience.")
+        low = self.add_job("Test Engineer", desc="0-2 years of experience.")
+        rows, d = board.board_rows(self.db, self.criteria)
+        refs = {r["job_id"] for r in rows}
+        for j in (five, ten, rng):
+            self.assertNotIn(j.job_id, refs)
+        for j in (mini, low):
+            self.assertIn(j.job_id, refs)
+        self.assertEqual(len(dashboard.collect(self.db, criteria=self.criteria)["counted_roles"]), len(rows))
+
     def test_job_ref_matches_cli(self):
         from job_applier import cli
         self.assertEqual(board.job_ref(self.ok1.job_id), cli.job_ref(self.ok1.job_id))

@@ -16,13 +16,14 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 from .db import SUSPECT_ZERO, Database
 from .digest import _score_of
 from .models import Criteria, Stage, Tier
 from .netcheck import SKIPPED_NOTE, is_outage_error, read_run_status
-from .pipeline.filter import location_status, required_years, stretch_flags
+from .pipeline.filter import TECH_PENDING_PREFIX, location_status, required_years, rule_block, stretch_flags
+from .textutil import clean_title
 from .tracker import due_followups
 
 MATCH_CAP = 25
@@ -190,6 +191,112 @@ def _job_link(job, company, shared: dict[str, int]) -> tuple[str, str]:
     return "", "none"
 
 
+_TRACKING = re.compile(r"^(utm_.*|source|src|ref|referrer|referral|gh_src|lever-source|lever-origin|fbclid|gclid|"
+                       r"mc_.*|trk|tracking.*|campaign|medium|origin|from|sid|cid)$", re.I)
+
+
+def _dedupe_url(url: str) -> str:
+    """A posting URL for duplicate detection: lower case, no fragment, no trailing slash, no tracking parameters
+    (id-like parameters such as gh_jid stay: they are what tells two postings apart)."""
+    u = safe_url(url)
+    if not u:
+        return ""
+    p = urlparse(u)
+    q = [(k.lower(), v) for k, v in parse_qsl(p.query, keep_blank_values=False) if not _TRACKING.match(k)]
+    q.sort()
+    return (f"{(p.hostname or '').lower()}{p.path.rstrip('/').lower()}" + (f"?{urlencode(q)}" if q else "")).lower()
+
+
+def _loc_key(location: str) -> str:
+    return " ".join((location or "").lower().split())
+
+
+def _group_key(company) -> str:
+    """Companies on one employer board (same ATS tenant) form one group for the title+location rule."""
+    if company is None:
+        return ""
+    cfg = company.ats_config if isinstance(company.ats_config, dict) else {}
+    host, tenant = cfg.get("host", ""), cfg.get("tenant", "") or cfg.get("slug", "")
+    if host and tenant:
+        return f"{host.lower()}|{str(tenant).lower()}"
+    return company.company_id
+
+
+def _hosts_url(company, url: str) -> bool:
+    """True when the company's own board is where this posting URL lives (same host, and its site segment)."""
+    if company is None or not url:
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    path = urlparse(url).path.lower()
+    cfg = company.ats_config if isinstance(company.ats_config, dict) else {}
+    for board in (company.resolved_url, company.careers_url):
+        b = urlparse(board or "")
+        if (b.hostname or "").lower() == host:
+            segs = [x for x in b.path.lower().split("/") if x and not re.fullmatch(r"[a-z]{2}-[a-z]{2}", x)]
+            if all(x in path for x in segs[:1]):
+                return True
+    site = str(cfg.get("site", "")).lower()
+    return bool(site and cfg.get("host", "").lower() == host and f"/{site}/" in path + "/")
+
+
+def _collapse_duplicates(roles: list[dict], companies: dict) -> list[dict]:
+    """One row per posting. Roles are duplicates when they share a posting URL (only when that URL carries a
+    single title: a list page shared by many postings never merges anything), or when they sit on the same
+    employer board with the same title and the same non-empty location. The kept role prefers the company whose
+    board hosts the URL, then the earliest first_seen; it gets ``also`` (other company names) and ``dupes``."""
+    n = len(roles)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        parent[find(i)] = find(j)
+
+    by_url: dict[str, list[int]] = {}
+    for i, r in enumerate(roles):
+        job = r["state"].job
+        for cand in (job.url, job.apply_url):
+            k = _dedupe_url(cand)
+            if k and not _is_aggregator(safe_url(cand)):
+                by_url.setdefault(k, []).append(i)
+    for idxs in by_url.values():
+        titles = {roles[i]["title"].lower() for i in idxs}
+        if len(idxs) > 1 and len(titles) == 1:
+            for i in idxs[1:]:
+                union(idxs[0], i)
+    by_tl: dict[tuple, list[int]] = {}
+    for i, r in enumerate(roles):
+        loc = _loc_key(r["location"])
+        if loc:
+            by_tl.setdefault((_group_key(companies.get(r["company_id"])), r["title"].lower(), loc), []).append(i)
+    for idxs in by_tl.values():
+        for i in idxs[1:]:
+            union(idxs[0], i)
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    kept = []
+    for idxs in groups.values():
+        def pref(i: int):
+            r = roles[i]
+            job = r["state"].job
+            co = companies.get(r["company_id"])
+            hosted = any(_hosts_url(co, safe_url(u)) for u in (job.url, job.apply_url) if u)
+            return (not (co is not None and co.active and hosted), r["state"].first_seen or "~", r["company"].lower(), job.job_id)
+        idxs.sort(key=pref)
+        best = roles[idxs[0]]
+        others = [roles[i] for i in idxs[1:]]
+        best["also"] = sorted({o["company"] for o in others if o["company_id"] != best["company_id"]}, key=str.lower)
+        best["dupes"] = len(others)
+        kept.append(best)
+    kept.sort(key=lambda r: roles.index(r))
+    return kept
+
+
 def _company_names(db: Database):
     names: dict[str, str] = {}
 
@@ -231,13 +338,16 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
     """Every open job in passed_filter / scored / shortlisted whose location is confirmed and whose years rule ran
     (it has a description). Plus the provisional jobs and the ones that cannot be counted yet."""
     states = db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED])  # open jobs only
-    shared: dict[str, dict[str, int]] = {}
+    companies = {}
+    for cid in {st.job.company_id for st in states}:
+        companies[cid] = db.get_company(cid)
+    states = [st for st in states if companies[st.job.company_id] is None or companies[st.job.company_id].active]
+    titles_at: dict[str, dict[str, set]] = {}  # company -> url -> distinct cleaned titles (a list page has many)
     for st in states:
         n = _norm_url(st.job.url)
         if n:
-            per = shared.setdefault(st.job.company_id, {})
-            per[n] = per.get(n, 0) + 1
-    companies = {}
+            titles_at.setdefault(st.job.company_id, {}).setdefault(n, set()).add(clean_title(st.job.title).lower())
+    shared = {cid: {u: len(t) for u, t in per.items()} for cid, per in titles_at.items()}
     roles, lacking, unconfirmed = [], 0, []
     today = now.astimezone(timezone.utc).date()
     for st in states:
@@ -251,8 +361,8 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
         if not job.description_text.strip():
             lacking += 1  # the years rule never ran: not counted until the description loads
             continue
-        if job.company_id not in companies:
-            companies[job.company_id] = db.get_company(job.company_id)
+        if rule_block(job, criteria):
+            continue  # render-time guard: a stale stored stage never shows a job the title/years rule excludes
         company = companies[job.company_id]
         url, kind = _job_link(job, company, shared.get(job.company_id, {}))
         req = required_years(job.title + "\n" + job.description_text)
@@ -261,15 +371,18 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
             closes = c.group(1)
         first = _parse(st.first_seen)
         roles.append({
-            "job_id": job.job_id, "company": cname(job.company_id), "company_id": job.company_id, "title": job.title,
+            "job_id": job.job_id, "company": cname(job.company_id), "company_id": job.company_id, "title": clean_title(job.title),
             "url": url, "link": kind, "location": job.location, "posted": _posted_text(job.posted_at),
             "years": req.display, "years_n": req.effective, "tier": st.tier.value if st.tier else "",
             "pct": st.match_pct if st.tier else None, "rank": _tier_rank(st.tier),
             "flags": stretch_flags(job), "closes": closes,
             "new": bool(start and first and first >= start), "state": st,
         })
+    roles = _collapse_duplicates(roles, companies)
     roles.sort(key=lambda r: (r["rank"], -(r["pct"] or 0), r["company"].lower(), r["title"].lower()))
     for st in db.list_jobs(stages=[Stage.PROVISIONAL]):
+        if st.filter_reason.startswith(TECH_PENDING_PREFIX):
+            continue  # waiting for a description, not for a location: not shown, not counted
         unconfirmed.append(st)
     seen: set[str] = set()
     pending = []
@@ -277,7 +390,10 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
         if st.job.job_id in seen:
             continue
         seen.add(st.job.job_id)
-        pending.append({"company": cname(st.job.company_id), "title": st.job.title,
+        co = db.get_company(st.job.company_id)
+        if co is not None and not co.active:
+            continue
+        pending.append({"company": cname(st.job.company_id), "title": clean_title(st.job.title),
                         "location": st.job.location.strip() or "location n/a", "url": st.job.url or st.job.apply_url})
     pending.sort(key=lambda r: (r["company"].lower(), r["title"].lower()))
     deadlines = []

@@ -216,6 +216,7 @@ class WebSettings:
     app_url: str = ""  # your https://<mac>.<tailnet>.ts.net URL, used in alerts (optional)
     max_open_reviews: int = 3  # filled applications that may keep a browser page open while waiting for review
     worker: bool = True  # run the background worker (tailor + fill) inside ./run web
+    greeting_name: str = ""  # shown as "Good morning, <name>"; set it in config/settings.local.toml (git-ignored)
 
 
 @dataclass
@@ -273,6 +274,9 @@ def load_settings(root: Path | None = None) -> Settings:
     root = root or project_root()
     load_dotenv(root / ".env")
     raw = _read_toml(root / "config" / "settings.toml")
+    local = root / "config" / "settings.local.toml"  # git-ignored overlay for private values (e.g. [web] app_url)
+    if local.is_file():
+        raw = _merge(raw, _read_toml(local))
     llm_raw: dict[str, Any] = dict(raw.get("llm", {}))
     providers = {
         name: from_dict(ProviderSettings, cfg, path=f"llm.{name}")
@@ -346,6 +350,14 @@ def load_dotenv(path: Path) -> None:
         key, value = key.strip(), value.strip().strip("'\"")
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """Tables merge key by key; any other value in ``over`` replaces the one in ``base``."""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
 
 
 def _read_toml(path: Path) -> dict[str, Any]:

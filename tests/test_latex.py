@@ -70,7 +70,7 @@ def which_only(*names: str):
 class EscapeTests(unittest.TestCase):
     def test_specials(self):
         self.assertEqual(latex_escape(r"a\b{c}$&#_%~^<>|"),
-                         r"a\textbackslash{}b\{c\}\$\&\#\_\%\textasciitilde{}\textasciicircum{}"
+                         r"a\textbackslash{}b\{c\}\$\&\#\_\%$\sim$\textasciicircum{}"
                          r"\textless{}\textgreater{}\textbar{}")
 
     def test_injection_attempts_become_literal_text(self):
@@ -185,8 +185,8 @@ class RenderTests(unittest.TestCase):
 
     def test_links(self):
         tex = self.render()
-        self.assertIn(r"\JAlink{https://github.com/example}{\JAicon{github}example}", tex)
-        self.assertIn(r"\JAlink{https://www.linkedin.com/in/example}{\JAicon{linkedin}example}", tex)
+        self.assertIn(r"\JAlink{https://github.com/example}{\JAicon{github}\JAul{example}}", tex)
+        self.assertIn(r"\JAlink{https://www.linkedin.com/in/example}{\JAicon{linkedin}\JAul{example}}", tex)
         self.assertIn(r"\JAlink{mailto:alex.rivera@example.com}", tex)
 
     def test_rich_layout_sections_icons_tech_and_expected_date(self):
@@ -221,8 +221,19 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(latex._latex_span(odd), "Summer")
 
     def test_unsafe_url_shown_as_plain_escaped_text(self):
-        p = dataclasses.replace(example_profile(), links={"me": "https://x.test/a_b?c=1&d=2"})
-        self.assertIn(r"x.test/a\_b?c=1\&d=2", self.render(profile=p))
+        p = dataclasses.replace(example_profile(), links={"github": "https://x.test/a_b?c=1&d=2"})
+        tex = self.render(profile=p)
+        self.assertIn(r"c=1\&d=2", tex)  # escaped, never a raw link target
+        self.assertNotIn(r"\JAlink{https://x.test", tex)
+
+    def test_header_has_only_phone_email_linkedin_github_as_links(self):
+        p = dataclasses.replace(example_profile(), phone="155-010-0100",
+                                links={"portfolio": "https://example.com/me", "github": "https://github.com/example",
+                                       "linkedin": "https://www.linkedin.com/in/example"})
+        body = self.body(self.render(profile=p))
+        self.assertNotIn("example.com/me", body)
+        self.assertIn(r"\JAlink{tel:1550100100}", body)
+        self.assertLess(body.index("linkedin.com"), body.index("github.com"))
 
     def test_empty_fields_do_not_break_structure(self):
         p = dataclasses.replace(example_profile(), summary="", skills={}, links={}, email="", phone="", location="")

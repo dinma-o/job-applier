@@ -1,0 +1,343 @@
+"""Web app W2: the Review page, packet files, Submit/Hold/Skip, parking and reopen, and Home Screen app support.
+No Playwright, no network, no model."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import unittest
+
+from job_applier.apply import session
+from job_applier.apply.fields import FieldFill, FillPlan
+from job_applier.packet import export
+from job_applier.config import WebSettings
+from job_applier.web import board, review, worker
+
+from .webtest_util import FakeBackend, FakePage, FakeParked, WebBase, wait_for
+
+RESUME = b"%PDF-1.4 fake resume"
+
+
+class ReviewBase(WebBase):
+    def setUp(self):
+        super().setUp()
+        self.settings.web = WebSettings(max_open_reviews=3)
+        self.alerts: list[tuple] = []
+        self.pages: dict[str, FakePage] = {}
+        self.reopened: list[str] = []
+        self.backend = FakeBackend(self.script)
+        self.w = worker.Worker(self.settings, backend=self.backend,
+                               alert=lambda settings, company, words, path, key: self.alerts.append((company, words, path)))
+        self.addCleanup(self.w.stop)
+        self.app.worker = self.w
+        self.w.start()
+        self.token, self.csrf = self.pair()
+
+    # the fake fill: park at review like cli._apply_one + browser._finish do
+    def script(self, job_id, report, hooks):
+        parked = FakeParked(self.pages.setdefault(job_id, FakePage()), required_empty=self.required.get(job_id, []))
+        if hooks.reopen:
+            self.reopened.append(job_id)
+            if hooks.park(parked) == "submit":
+                self.backend.submitted.append((job_id, threading.current_thread().name))
+                return "submitted", ""
+            return "ready_to_review", ""
+        hooks.park(parked)
+        self.parkedobjs[job_id] = parked
+        return "ready_to_review", "filled"
+
+    required: dict = {}
+    parkedobjs: dict = {}
+
+    def make_ready(self, title="Software Engineer", fill=True):
+        j = self.add_job(title)
+        self.db.select_job(j.job_id)
+        return j
+
+    def packet(self, job, secret="hunter2-xyz"):
+        folder = export.job_folder(self.settings, job, "Acme")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "filled.png").write_bytes(b"\x89PNG fake")
+        (folder / "Resume Acme (abc).pdf").write_bytes(RESUME)
+        (folder / "cover-note.txt").write_text("Dear Acme")
+        plan = FillPlan(job.job_id, fills=[
+            FieldFill("#n", "text", "Full name", "Pat Example", "profile"),
+            FieldFill("#h", "text", "Hybrid days", "3", "llm", needs_review=True, note="guessed"),
+            FieldFill("#p", "password", "Create password", secret, "profile"),
+            FieldFill("#t", "text", "Account PIN", secret, "profile")],
+            manual=[FieldFill("#g", "text", "GPA", "", "manual", note="Only you know this")])
+        session.save_plan(plan, self.settings)
+        return folder
+
+    def run_jobs(self, *jobs):
+        for j in jobs:
+            self.db.select_job(j.job_id)
+        self.w.start_batch()
+        self.assertTrue(self.w.idle.wait(10))
+
+    def submit(self, job, body=None, csrf=True):
+        return self.api(f"/api/review/{board.job_ref(job.job_id)}/submit", body or {"confirm": "submit"}, self.token,
+                        self.csrf if csrf else None)
+
+
+class ReviewPageTests(ReviewBase):
+    def setUp(self):
+        super().setUp()
+        self.required = {}
+        self.parkedobjs = {}
+
+    def test_page_renders_plan_without_secrets(self):
+        j = self.add_job()
+        self.packet(j, "hunter2-xyz")
+        self.run_jobs(j)
+        ref = board.job_ref(j.job_id)
+        st, _, data = self.request("GET", f"/review/{ref}", cookie=self.token)
+        text = data.decode()
+        self.assertEqual(st, 200)
+        for want in ("Full name", "Pat Example", "Hybrid days", "Check this: guessed", "Left for you", "GPA",
+                     "Only you know this", "Tailored resume", "Cover note", f"/review/{ref}/file/filled.png",
+                     "Submit", "Hold", "Skip", "/static/review.js"):
+            self.assertIn(want, text)
+        self.assertNotIn("hunter2-xyz", text)  # password and PIN values are hidden
+        self.assertIn("(hidden)", text)
+        self.assertNotIn("<script>", text)
+
+    def test_review_tab_lists_ready_jobs(self):
+        j = self.add_job("Platform Engineer")
+        self.run_jobs(j)
+        text = self.request("GET", "/review", cookie=self.token)[2].decode()
+        self.assertIn("Platform Engineer", text)
+        self.assertIn(f"/review/{board.job_ref(j.job_id)}", text)
+
+    def test_unknown_or_not_ready_job_is_not_found(self):
+        j = self.add_job()
+        self.assertEqual(self.request("GET", f"/review/{board.job_ref(j.job_id)}", cookie=self.token)[0], 404)
+        self.assertEqual(self.request("GET", "/review/00000000", cookie=self.token)[0], 404)
+        self.assertEqual(self.request("GET", f"/review/{board.job_ref(j.job_id)}")[0], 303)  # not paired
+
+
+class PacketFileTests(ReviewBase):
+    def test_serves_only_files_in_the_packet_folder(self):
+        j = self.add_job()
+        folder = self.packet(j)
+        self.run_jobs(j)
+        ref = board.job_ref(j.job_id)
+        st, hd, data = self.request("GET", f"/review/{ref}/file/filled.png", cookie=self.token)
+        self.assertEqual((st, hd["content-type"], data), (200, "image/png", b"\x89PNG fake"))
+        st, hd, data = self.request("GET", f"/review/{ref}/file/Resume%20Acme%20%28abc%29.pdf", cookie=self.token)
+        self.assertEqual((st, hd["content-type"], data), (200, "application/pdf", RESUME))
+        self.assertEqual(self.request("GET", f"/review/{ref}/file/cover-note.txt", cookie=self.token)[0], 200)
+        self.assertEqual(self.request("GET", f"/review/{ref}/file/filled.png")[0], 303)  # needs a paired device
+        outside = self.root / "outside.png"
+        outside.write_bytes(b"secret")
+        os.symlink(outside, folder / "link.png")
+        (folder / "notes.json").write_text("{}")
+        for name in ("..%2Foutside.png", "..%2F..%2F..%2Fetc%2Fpasswd", "%2Fetc%2Fpasswd", "link.png", "notes.json",
+                     "web-review.json", "missing.png", "sub%2Ffilled.png", "....//filled.png", "filled.png%00.txt"):
+            st, _, data = self.request("GET", f"/review/{ref}/file/{name}", cookie=self.token)
+            self.assertEqual(st, 404, name)
+            self.assertNotIn(b"secret", data)
+
+    def test_safe_file_unit(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "pk"
+            d.mkdir()
+            (d / "a.png").write_bytes(b"x")
+            self.assertIsNotNone(review.safe_file(d, "a.png"))
+            for bad in ("../a.png", "/a.png", "a.png/", "x.exe", "", ".png", "a\\b.png"):
+                self.assertIsNone(review.safe_file(d, bad), bad)
+
+
+class SubmitTests(ReviewBase):
+    def setUp(self):
+        super().setUp()
+        self.required = {}
+        self.parkedobjs = {}
+
+    def ready(self):
+        j = self.add_job()
+        self.packet(j)
+        self.run_jobs(j)
+        self.assertIn(j.job_id, self.w.parked)
+        return j
+
+    def test_approve_is_submit_only_after_a_recorded_confirmation(self):
+        self.assertEqual(self.w.approve("x"), "hold")
+        self.w.decisions["x"] = ("submit", False)
+        self.assertEqual(self.w.approve("x"), "submit")
+        self.assertEqual(self.w.approve("x"), "hold")  # used once
+
+    def test_submit_needs_exact_word_csrf_and_state(self):
+        j = self.ready()
+        self.assertEqual(self.submit(j, csrf=False)[0], 403)
+        for word in ("", "yes", "SUBMIT", "submit now", "Submit", None):
+            st, out = self.submit(j, {"confirm": word})
+            self.assertEqual(st, 400, word)
+        self.assertEqual(self.backend.submitted, [])
+        self.assertTrue(self.pages[j.job_id].calls == [] or ("close",) not in self.pages[j.job_id].calls)
+        other = self.add_job("Other Engineer")  # never run: not waiting for review
+        self.assertEqual(self.submit(other)[0], 409)
+        self.assertEqual(self.backend.submitted, [])
+
+    def test_submit_runs_on_the_worker_thread_and_is_audited(self):
+        j = self.ready()
+        st, out = self.submit(j)
+        self.assertEqual((st, out["ok"], out["status"]), (200, True, "submitted"))
+        self.assertEqual(self.backend.submitted, [(j.job_id, "job-applier-worker")])
+        self.assertEqual(self.db.get_selection(j.job_id)["status"], "submitted")
+        self.assertTrue(self.pages[j.job_id].closed)
+        self.assertNotIn(j.job_id, self.w.parked)
+        audit = (self.data / "web_audit.log").read_text()
+        self.assertIn(f" submit {board.job_ref(j.job_id)}", audit)
+        self.assertNotIn("hunter2", audit)
+        self.assertEqual(self.submit(j)[0], 409)  # no longer waiting: a second Submit is refused
+
+    def test_required_empty_gate_needs_the_owner_tick(self):
+        j = self.add_job()
+        self.packet(j)
+        self.required = {j.job_id: ["Hybrid days"]}
+        self.run_jobs(j)
+        ref = board.job_ref(j.job_id)
+        self.assertEqual(self.db.get_selection(j.job_id)["status"], "ready_to_review")
+        page = self.request("GET", f"/review/{ref}", cookie=self.token)[2].decode()
+        self.assertIn("Required fields are still empty", page)
+        self.assertIn("Hybrid days", page)
+        self.assertIn('id="ack"', page)
+        st, out = self.submit(j)
+        self.assertEqual(st, 409)
+        self.assertEqual(self.backend.submitted, [])
+        st, out = self.submit(j, {"confirm": "submit", "ack": True})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(self.backend.submitted), 1)
+        self.assertIn(":ack", (self.data / "web_audit.log").read_text())
+
+    def test_live_recheck_blocks_submit_when_fields_are_still_empty(self):
+        j = self.ready()
+        self.backend.empty = ["Phone"]
+        st, out = self.submit(j)
+        self.assertEqual(st, 409)
+        self.assertIn("still empty", out["message"])
+        self.assertEqual(self.backend.submitted, [])
+        self.assertIn(j.job_id, self.w.parked)  # the page stays open
+        self.backend.empty = []
+        self.assertEqual(self.submit(j)[0], 200)
+
+    def test_hold_keeps_the_page_open_and_skip_closes_it(self):
+        a, b = self.add_job("Engineer A"), self.add_job("Engineer B")
+        self.run_jobs(a, b)
+        ra, rb = board.job_ref(a.job_id), board.job_ref(b.job_id)
+        self.assertEqual(self.api(f"/api/review/{ra}/hold", {}, self.token, self.csrf)[0], 200)
+        self.assertEqual(self.api(f"/api/review/{rb}/skip", {}, self.token, self.csrf)[0], 200)
+        self.assertEqual(self.db.get_selection(a.job_id)["status"], "held")
+        self.assertEqual(self.db.get_selection(b.job_id)["status"], "skipped")
+        self.assertEqual(self.db.get_queue(a.job_id)["status"], "held")
+        self.assertEqual(self.db.get_queue(b.job_id)["status"], "skipped")
+        self.assertFalse(self.pages[a.job_id].closed)
+        self.assertTrue(self.pages[b.job_id].closed)
+        self.assertEqual(self.backend.submitted, [])
+        self.assertEqual(self.api(f"/api/review/{ra}/hold", {}, self.token, None)[0], 403)
+
+    def test_alert_for_ready_to_review_links_to_the_review_page_only(self):
+        j = self.ready()
+        self.assertEqual(self.alerts[-1], ("Acme", "ready to review", f"/review/{board.job_ref(j.job_id)}"))
+
+
+class ParkingTests(ReviewBase):
+    def setUp(self):
+        super().setUp()
+        self.required = {}
+        self.parkedobjs = {}
+        self.settings.web = WebSettings(max_open_reviews=1)
+
+    def test_pages_beyond_the_cap_are_closed_and_the_worker_goes_on(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(3)]
+        for j in jobs:
+            self.packet(j)
+        self.run_jobs(*jobs)
+        self.assertEqual([self.parkedobjs[j.job_id].keep for j in jobs], [True, False, False])
+        self.assertEqual(set(self.w.parked), {jobs[0].job_id})
+        msgs = [self.db.get_selection(j.job_id)["message"] for j in jobs]
+        self.assertIn("waiting for your review", msgs[0])
+        self.assertIn("page is closed", msgs[1])
+        self.assertEqual([self.db.get_selection(j.job_id)["status"] for j in jobs], ["ready_to_review"] * 3)
+        self.assertFalse(review.read_state(export.job_folder(self.settings, jobs[1], "Acme"))["open"])
+
+    def test_submit_on_a_closed_one_reopens_through_the_fill_path(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
+        for j in jobs:
+            self.packet(j)
+        self.run_jobs(*jobs)
+        closed = jobs[1]
+        self.assertNotIn(closed.job_id, self.w.parked)
+        self.assertEqual(self.reopened, [])
+        st, out = self.submit(closed)
+        self.assertEqual(st, 200)
+        self.assertTrue(wait_for(lambda: self.db.get_selection(closed.job_id)["status"] == "submitted"))
+        self.assertEqual(self.reopened, [closed.job_id])  # the fill ran again (reuse path) with the reopen flag
+        self.assertEqual(self.backend.submitted, [(closed.job_id, "job-applier-worker")])
+
+    def test_reopen_with_required_empty_does_not_submit(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
+        self.run_jobs(*jobs)
+        closed = jobs[1]
+        self.required = {closed.job_id: ["Hybrid days"]}
+        self.backend.empty = ["Hybrid days"]
+        self.assertEqual(self.submit(closed)[0], 200)
+        self.assertTrue(wait_for(lambda: closed.job_id in self.w.parked))
+        self.assertTrue(wait_for(lambda: self.w.idle.is_set()))
+        self.assertEqual(self.backend.submitted, [])
+        self.assertIn("required fields", self.db.get_selection(closed.job_id)["message"])
+
+
+class HomeScreenTests(WebBase):
+    def test_manifest_and_icons_are_public_and_private_data_free(self):
+        st, hd, data = self.request("GET", "/static/manifest.webmanifest")
+        self.assertEqual((st, hd["content-type"]), (200, "application/manifest+json"))
+        m = json.loads(data)
+        self.assertEqual((m["name"], m["short_name"], m["start_url"], m["scope"], m["display"]),
+                         ("Job applier", "Jobs", "/", "/", "standalone"))
+        self.assertEqual({i["sizes"] for i in m["icons"]}, {"180x180", "192x192", "512x512"})
+        text = data.decode()
+        self.assertNotIn("ts.net", text)
+        self.assertNotIn("http", text)
+        for n in (180, 192, 512):
+            st, hd, png = self.request("GET", f"/static/icon-{n}.png")
+            self.assertEqual((st, hd["content-type"]), (200, "image/png"))
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(int.from_bytes(png[16:20], "big"), n)
+
+    def test_meta_tags_on_every_kind_of_page(self):
+        token, csrf = self.pair()
+        for path, cookie in (("/pair", None), ("/", token), ("/needs", token), ("/review", token)):
+            st, hd, data = self.request("GET", path, cookie=cookie)
+            text = data.decode()
+            self.assertEqual(st, 200, path)
+            for want in ('rel="manifest" href="/static/manifest.webmanifest"', 'rel="apple-touch-icon" href="/static/icon-180.png"',
+                         'name="apple-mobile-web-app-capable" content="yes"', 'name="mobile-web-app-capable" content="yes"',
+                         'name="apple-mobile-web-app-title" content="Job applier"',
+                         'name="apple-mobile-web-app-status-bar-style" content="default"', "viewport-fit=cover"):
+                self.assertIn(want, text, path)
+            self.assertIn("default-src 'self'", hd["content-security-policy"])  # manifest and icons are 'self'
+        css = self.request("GET", "/static/app.css")[2].decode()
+        self.assertIn("env(safe-area-inset-bottom)", css)
+
+    def test_pairing_works_the_same_in_standalone_mode(self):
+        token, csrf = self.pair(headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) AppleWebKit Mobile/15E148"})
+        st, _, data = self.request("GET", "/", cookie=token)
+        self.assertEqual(st, 200)
+
+    def test_external_links_open_outside_the_app(self):
+        from pathlib import Path
+        from job_applier.web import views
+        text = (Path(views.__file__)).read_text()
+        for line in text.splitlines():
+            if 'href="{url}"' in line or "href=\"{escape(url)}\"" in line:
+                self.assertIn('target="_blank"', line)
+                self.assertIn('rel="noopener noreferrer"', line)
+
+
+if __name__ == "__main__":
+    unittest.main()

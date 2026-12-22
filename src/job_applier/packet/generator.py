@@ -8,6 +8,7 @@ validated dataclasses and text in files under the packets dir.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from pathlib import Path
@@ -118,7 +119,9 @@ def generate_packet(
     if settings.resume.latex:
         # After the core files and the DB record, so a template problem never loses a packet.
         try:
-            latex.write_resume_tex(settings, path.parent, profile, bullets.rewrites, faithfulness)
+            city = latex.resume_city(job.location)  # the location line follows the job's city (owner, 2026-12-22)
+            shown = dataclasses.replace(profile, location=city) if city else profile
+            latex.write_resume_tex(settings, path.parent, shown, bullets.rewrites, faithfulness)
         except latex.LatexError as e:
             log.warning("LaTeX resume skipped: %s", e)
     return path

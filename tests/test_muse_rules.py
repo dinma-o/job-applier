@@ -131,7 +131,9 @@ class DateTitleDescTests(unittest.TestCase):
         self.assertFalse(check_listing(mk(posted="2026-09-15"), c, now=NOW)[0])
 
     def test_titles(self):
-        ok = lambda t: check_listing(mk(t), self.c, now=NOW)[0]  # noqa: E731
+        def ok(t):  # a weak title with no text yet is kept as "technical evidence pending" (A19)
+            passed, reason = check_listing(mk(t), self.c, now=NOW)
+            return passed or reason.startswith("technical evidence pending")
         for t in ("Software Engineer, Lead Tools", "Solutions Architect Engineer", "Hardware Engineer",
                   "Electrical Engineer, Embedded", "Field Engineer", "Customer Support Engineer",
                   "Support Engineer", "Systems Analyst", "Test Engineer", "Verification Engineer",

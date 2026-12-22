@@ -1,97 +1,100 @@
 % =============================================================================
-% job-applier resume template (one page, plain single column).
+% job-applier resume template: the owner's own design (the classic one-page
+% layout: 11pt, small-caps section rules, two-line job headers, indented
+% bullets). Restyled 2026-12-22 to match the owner's hand-made resume.
 %
 % HOW IT WORKS
-%   The program fills the line "%%JA_BODY%%" below with calls to the JA... macros
-%   defined here. Every piece of text it inserts is escaped first and appears only
-%   as a macro ARGUMENT. To change the look, edit what the macros do. To use your
-%   own resume design, keep your preamble and define the macros below in terms of
-%   your own commands. Do not remove the %%JA_BODY%% line.
+%   The program replaces the line "%%JA_BODY%%" below with calls to the JA...
+%   macros defined here. Every piece of text it inserts is escaped first and is
+%   only ever a macro ARGUMENT. To change the look, edit what the macros do.
+%   Do not remove the %%JA_BODY%% line. `./run latex-check` verifies the macros.
 %
-%   Macros the program calls (all must be defined; `./run latex-check` verifies):
-%     \JAname{name}                       the heading
-%     \JAcontact{line}                    email, phone, links (uses \JAsep, \JAlink)
-%     \JAsep                              separator between contact items
-%     \JAlink{url}{label}                 a link (plain label if hyperref is absent)
-%     \JAsection{title}                   a section heading
-%     \JAsummary{text}                    the summary paragraph
-%     \JAskill{category}{items}           one skills line
-%     \JArole{title}{organisation}{dates} one job / project / school header
-%     \begin{JAbullets} ... \end{JAbullets}   list wrapper
-%     \JAbullet{text}                     one bullet inside JAbullets
+%   Required:  \JAname \JAcontact \JAsep \JAlink \JAsection \JAsummary \JAskill
+%              \JArole  JAbullets (environment)  \JAbullet
+%   Rich layout (all defined here): \JAlocation \JAicon \JAjob \JAproject \JAschool
 %
-%   Optional macros. Define ALL of these and you get the richer layout (location line, icons, the tech
-%   stack beside each title, a separate Projects section, "Expected May 2027" for education); leave any
-%   out and the simpler layout above is used.
-%     \JAlocation{text}                   the line under the name
-%     \JAicon{phone|email|linkedin|github|link}   a small icon (empty when the font is not installed)
-%     \JAjob{title}{tech}{dates}{org}{place}      a job: two lines
-%     \JAproject{title}{tech}             a project heading
-%     \JAschool{school}{degree}{dates}    an education line
-%
-%   Packages: only fontenc/inputenc/lmodern/geometry (and hyperref if present).
-%   If a compile says "File `xyz.sty' not found", install that package
-%   (TeX Live: sudo tlmgr install xyz). Tectonic fetches packages itself.
+%   Packages: geometry, titlesec, enumitem, tabularx, xcolor, hyperref,
+%   fontawesome5 (icons are left out if fontawesome5 is not installed).
 % =============================================================================
-\documentclass[11pt,letterpaper]{article}
+\documentclass[letterpaper,11pt]{article}
 
 \usepackage[T1]{fontenc}
-\usepackage[utf8]{inputenc}   % ignored with a harmless warning on xelatex/lualatex
-\usepackage[left=0.5in,right=0.5in,top=0.4in,bottom=0.4in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage{latexsym}
+\usepackage[margin=0.5in]{geometry}
+\usepackage{titlesec}
 \usepackage[usenames,dvipsnames]{xcolor}
-\IfFileExists{hyperref.sty}{\usepackage[hidelinks]{hyperref}}{}
-% Icons beside the contact details. Without fontawesome5 the icons are simply left out.
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage[english]{babel}
+\usepackage{tabularx}
 \IfFileExists{fontawesome5.sty}{\usepackage{fontawesome5}}{}
+\IfFileExists{glyphtounicode.tex}{\input{glyphtounicode}\pdfgentounicode=1}{}
 
 \pagestyle{empty}
-\setlength{\parindent}{0pt}
-\setlength{\parskip}{0pt}
+\urlstyle{same}
 \raggedbottom
 \raggedright
-\urlstyle{same}
+\setlength{\tabcolsep}{0in}
+\setlength{\parindent}{0pt}
 
-% --- macros the program calls ------------------------------------------------
-\newcommand{\JAname}[1]{{\centering{\Huge\scshape #1}\par}\vspace{1pt}}
-\newcommand{\JAlocation}[1]{{\centering #1\par}\vspace{1pt}}
-\newcommand{\JAcontact}[1]{{\centering\small #1\par}\vspace{1pt}}
-\newcommand{\JAsep}{\ \textbar\ }
-\newcommand{\JAlink}[2]{\ifdefined\href\href{#1}{\underline{#2}}\else #2\fi}
-\newcommand{\JAsection}[1]{\vspace{5pt}{\raggedright\large\scshape #1}\par\nobreak\vspace{0pt}\hrule\vspace{3pt}\nobreak}
-\newcommand{\JAsummary}[1]{{\leftskip=0.15in\small #1\par}}
-\newcommand{\JAskill}[2]{{\leftskip=0.15in\small\textbf{#1}: #2\par}}
-\newcommand{\JArole}[3]{\vspace{4pt}\noindent\textbf{#1}, #2\hfill #3\par}
+% Section formatting (as in the original)
+\titleformat{\section}{\vspace{-4pt}\scshape\raggedright\large}{}{0em}{}[\color{black}\titlerule \vspace{-5pt}]
 
-% bullets: small text, tight, indented like the rest of the section
+% --- the original's building blocks ------------------------------------------
+\newcommand{\resumeItem}[1]{\item\small{{#1 \vspace{-2pt}}}}
+\newcommand{\resumeSubheading}[4]{%
+  \vspace{-2pt}\item
+    \begin{tabular*}{0.97\textwidth}[t]{l@{\extracolsep{\fill}}r}
+      \textbf{#1} & #2 \\
+      \textit{\small#3} & \textit{\small #4} \\
+    \end{tabular*}\vspace{-7pt}}
+\newcommand{\resumeProjectHeading}[2]{%
+    \item
+    \begin{tabular*}{0.97\textwidth}{l@{\extracolsep{\fill}}r}
+      \small#1 & #2 \\
+    \end{tabular*}\vspace{-7pt}}
+\newcommand{\JAdot}{$\vcenter{\hbox{\tiny$\bullet$}}$}
+
+% --- macros the program calls -------------------------------------------------
+\newcommand{\JAname}[1]{\begin{center}{\Huge \scshape #1} \\ \vspace{1pt}}
+\newcommand{\JAlocation}[1]{#1 \\ \vspace{1pt}}
+\newcommand{\JAcontact}[1]{\small #1\end{center}}
+\newcommand{\JAsep}{~}
+\newcommand{\JAlink}[2]{\href{#1}{#2}}
+\newcommand{\JAul}[1]{\underline{#1}}
+\newcommand{\JAsection}[1]{\section{#1}}
+\newcommand{\JAsummary}[1]{\begin{itemize}[leftmargin=0.15in, label={}]\small{\item{#1}}\end{itemize}}
+\newcommand{\JAskill}[2]{{\leftskip=0.15in\small\textbf{#1}{: #2}\par}}
+\newcommand{\JArole}[3]{\begin{itemize}[leftmargin=0.15in, label={}]\resumeSubheading{#1}{#3}{#2}{}\end{itemize}}
+
+% Bullets: one level inside the 0.15in heading list, as in the original.
 \newenvironment{JAbullets}
-  {\begin{list}{$\bullet$}{\setlength{\leftmargin}{0.3in}\setlength{\labelwidth}{0.15in}\setlength{\labelsep}{0.08in}%
-     \setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}\setlength{\topsep}{1pt}\setlength{\partopsep}{0pt}\small}}
-  {\end{list}\vspace{3pt}}
-\newcommand{\JAbullet}[1]{\item #1}
+  {\begin{itemize}[leftmargin=\dimexpr0.15in+2.5em\relax, label=\JAdot, topsep=4pt plus 2pt minus 1pt, parsep=2pt plus 1pt, itemsep=2pt plus 1pt, partopsep=0pt]}
+  {\end{itemize}\vspace{-5pt}}
+\newcommand{\JAbullet}[1]{\resumeItem{#1}}
 
-% --- optional macros: the richer layout --------------------------------------
+% --- rich layout ----------------------------------------------------------------
 \newcommand{\JAicon}[1]{\csname JAicon#1\endcsname}
 \ifdefined\faPhone
-  \newcommand{\JAiconphone}{\raisebox{-0.1\height}{\faPhone}\ }
-  \newcommand{\JAiconemail}{\raisebox{-0.2\height}{\faEnvelope}\ }
-  \newcommand{\JAiconlinkedin}{\raisebox{-0.2\height}{\faLinkedin}\ }
-  \newcommand{\JAicongithub}{\raisebox{-0.2\height}{\faGithub}\ }
-  \newcommand{\JAiconlink}{\raisebox{-0.2\height}{\faLink}\ }
+  \newcommand{\JAiconphone}{\raisebox{-0.1\height}\faPhone\ }
+  \newcommand{\JAiconemail}{\raisebox{-0.2\height}\faEnvelope\ }
+  \newcommand{\JAiconlinkedin}{\raisebox{-0.2\height}\faLinkedin\ }
+  \newcommand{\JAicongithub}{\raisebox{-0.2\height}\faGithub\ }
+  \newcommand{\JAiconlink}{\raisebox{-0.2\height}\faLink\ }
 \else
   \newcommand{\JAiconphone}{}\newcommand{\JAiconemail}{}\newcommand{\JAiconlinkedin}{}
   \newcommand{\JAicongithub}{}\newcommand{\JAiconlink}{}
 \fi
 
-% two lines: bold title | italic tech ... dates, then italic organisation ... place
-\newcommand{\JAjob}[5]{\vspace{2pt}\hspace*{0.15in}%
-  \begin{tabular*}{\dimexpr\textwidth-0.15in\relax}[t]{@{}l@{\extracolsep{\fill}}r@{}}
-    \textbf{#1}\if\relax\detokenize{#2}\relax\else\ $|$ \textmd{\emph{#2}}\fi & #3 \\
-    \emph{\small #4} & \emph{\small #5} \\
-  \end{tabular*}\vspace{-1pt}\par}
-\newcommand{\JAproject}[2]{\vspace{2pt}\hspace*{0.15in}\small #1\if\relax\detokenize{#2}\relax\else\ $|$ \emph{#2}\fi\par\vspace{-1pt}}
-\newcommand{\JAschool}[3]{\hspace*{0.15in}%
-  \begin{tabular*}{\dimexpr\textwidth-0.15in\relax}[t]{@{}l@{\extracolsep{\fill}}r@{}}
-    \textbf{#1}, #2 & #3 \\
-  \end{tabular*}\par}
+% job: Title | tech ... dates / Org ... place
+\newcommand{\JAjob}[5]{\begin{itemize}[leftmargin=0.15in, label={}, topsep=9pt]%
+  \resumeSubheading{#1\if\relax\detokenize{#2}\relax\else\ $|$ \textmd{\emph{#2}}\fi}{#3}{#4}{#5}\end{itemize}}
+% project: underlined bold title | tech
+\newcommand{\JAproject}[2]{\begin{itemize}[leftmargin=0.15in, label={}, topsep=4pt]%
+  \resumeProjectHeading{\underline{#1}\if\relax\detokenize{#2}\relax\else\ $|$ \emph{#2}\fi}{}\end{itemize}}
+% education: at the margin, like the original's tabularx line
+\newcommand{\JAschool}[3]{\begin{tabularx}{\textwidth}{@{}X r@{}}\textbf{#1}, #2 & #3 \\\end{tabularx}\par}
 
 \begin{document}
 %%JA_BODY%%

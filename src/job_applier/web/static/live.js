@@ -1,0 +1,61 @@
+(function () {
+  "use strict";
+  var root = document.getElementById("live");
+  if (!root) return;
+  var ref = root.dataset.ref;
+  var meta = document.querySelector('meta[name="csrf-token"]');
+  var csrf = meta ? meta.content : "";
+  var img = document.getElementById("frame"), status = document.getElementById("framestatus");
+  var box = document.getElementById("typebox"), msg = document.getElementById("msg");
+  var inflight = false, over = false, timer = null;
+
+  function post(path, body) {
+    return fetch(path, {method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf}, body: JSON.stringify(body || {})})
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { j.http = r.status; return j; }); });
+  }
+  function say(t) { if (msg) msg.textContent = t; }
+
+  function tick() {
+    if (inflight || over) return;
+    inflight = true;
+    fetch("/api/live/" + ref + "/frame", {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      if (r.status === 200) {
+        return r.blob().then(function (b) {
+          var old = img.src;
+          img.src = URL.createObjectURL(b);
+          if (old && old.indexOf("blob:") === 0) URL.revokeObjectURL(old);
+          status.textContent = "";
+        });
+      }
+      if (r.status === 409) { over = true; status.textContent = "This job is no longer waiting. Go back to Needs you."; return; }
+      status.textContent = "Waiting for the Mac...";
+    }).catch(function () { status.textContent = "Cannot reach the Mac."; })
+      .then(function () { inflight = false; if (!over) timer = setTimeout(tick, 700); });
+  }
+  function soon() { if (timer) clearTimeout(timer); timer = setTimeout(tick, 350); }
+
+  img.addEventListener("click", function (e) {
+    var r = img.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    var x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+    post("/api/live/" + ref + "/click", {x: x, y: y}).then(function (j) { if (j.http !== 200) say(j.message || "Tap not sent."); soon(); });
+  });
+  function typeNow() {
+    var t = box.value;
+    if (!t) return;
+    post("/api/live/" + ref + "/type", {text: t}).then(function (j) {
+      if (j.http === 200) { box.value = ""; say("Typed."); } else { say(j.message || "Not typed."); }
+      soon();
+    });
+  }
+  document.getElementById("typego").addEventListener("click", typeNow);
+  box.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); typeNow(); } });
+  document.getElementById("hidetext").addEventListener("change", function (e) { box.type = e.target.checked ? "password" : "text"; });
+  root.addEventListener("click", function (e) {
+    var t = e.target;
+    if (!(t instanceof HTMLElement) || !t.classList.contains("js-key")) return;
+    post("/api/live/" + ref + "/key", {key: t.dataset.key}).then(function (j) { if (j.http !== 200) say(j.message || "Not sent."); soon(); });
+  });
+  tick();
+})();

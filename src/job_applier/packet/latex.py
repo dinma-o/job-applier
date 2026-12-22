@@ -45,7 +45,7 @@ REQUIRED_COMMANDS = (
 REQUIRED_ENVIRONMENTS = ("JAbullets",)
 # A template that defines all of these gets the richer layout (location line, icons, tech stack beside each
 # title, separate Projects section). Older templates that only define the required macros keep the old output.
-RICH_COMMANDS = ("JAlocation", "JAicon", "JAjob", "JAproject", "JAschool")
+RICH_COMMANDS = ("JAlocation", "JAicon", "JAjob", "JAproject", "JAschool", "JAul")
 ENGINES = ("pdflatex", "xelatex", "lualatex", "tectonic")
 AUTO_ORDER = ENGINES  # first one found on PATH wins when engine = "auto"
 TEX_NAME = "resume.tex"
@@ -67,7 +67,7 @@ class LatexError(Exception):
 
 _SPECIAL = {
     "\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "$": r"\$", "&": r"\&",
-    "#": r"\#", "_": r"\_", "%": r"\%", "~": r"\textasciitilde{}",
+    "#": r"\#", "_": r"\_", "%": r"\%", "~": r"$\sim$",
     "^": r"\textasciicircum{}", "<": r"\textless{}", ">": r"\textgreater{}",
     "|": r"\textbar{}",
 }
@@ -162,6 +162,38 @@ def _latex_span(e: Experience, today: tuple[int, int] | None = None) -> str:
     return _month_label(e.start or e.end)
 
 
+_PROVINCES = {
+    "alberta": "AB", "british columbia": "BC", "manitoba": "MB", "new brunswick": "NB",
+    "newfoundland and labrador": "NL", "newfoundland": "NL", "nova scotia": "NS", "ontario": "ON",
+    "prince edward island": "PE", "quebec": "QC", "québec": "QC", "saskatchewan": "SK",
+    "northwest territories": "NT", "nunavut": "NU", "yukon": "YT",
+}
+_PROV_CODES = set(_PROVINCES.values())
+
+
+def resume_city(job_location: str) -> str:
+    """The job's city as 'City, PR' for the resume's location line ('Toronto, Ontario, Canada' -> 'Toronto, ON').
+
+    The first Canadian place in a multi-location string wins. Remote, empty or unrecognised places give '' so the
+    caller keeps the profile's own location."""
+    for part in re.split(r"\s*(?:;|\||/|\bor\b|\n)\s*", job_location or ""):
+        bits = [b.strip() for b in re.split(r"[,\-–]", part) if b.strip()]
+        if not bits or bits[0].lower() in ("remote", "hybrid", "canada", "anywhere"):
+            continue
+        city, prov = bits[0], ""
+        for b in bits[1:]:
+            low = b.lower()
+            if low in _PROVINCES:
+                prov = _PROVINCES[low]
+                break
+            if b.upper() in _PROV_CODES:
+                prov = b.upper()
+                break
+        if prov and not any(ch.isdigit() for ch in city) and len(city) <= 40:
+            return f"{city}, {prov}"
+    return ""
+
+
 def _handle(url: str) -> str:
     """linkedin.com/in/name -> name, github.com/name -> name (what a recruiter reads)."""
     return _display_url(url).split("/")[-1] or _display_url(url)
@@ -171,25 +203,28 @@ def _rich_contact(profile: Profile) -> str:
     esc = latex_escape
     parts: list[str] = []
     if profile.phone:
-        parts.append(rf"\JAicon{{phone}}{esc(profile.phone)}")
+        tel = re.sub(r"[^0-9+]", "", profile.phone)
+        label = rf"\JAicon{{phone}}{esc(profile.phone)}"
+        parts.append(rf"\JAlink{{tel:{tel}}}{{{label}}}" if re.fullmatch(r"\+?[0-9]{7,15}", tel) else label)
     if profile.email:
-        label = rf"\JAicon{{email}}{esc(profile.email)}"
+        label = rf"\JAicon{{email}}\JAul{{{esc(profile.email)}}}"
         if _SAFE_EMAIL.fullmatch(profile.email.strip()):
             parts.append(rf"\JAlink{{mailto:{profile.email.strip()}}}{{{label}}}")
         else:
             parts.append(label)
-    for key, raw in profile.links.items():
+    order = {"linkedin": 0, "github": 1}  # the owner's resume: phone, email, LinkedIn, GitHub, then others
+    for key, raw in sorted(profile.links.items(), key=lambda kv: order.get(kv[0].lower(), 2)):
         url = raw.strip()
-        if not url:
+        if not url or key.lower() not in order:  # owner: the header has exactly phone, email, LinkedIn, GitHub
             continue
         icon = _ICONS.get(key.lower(), "link")
         shown = _handle(url) if key.lower() in _ICONS else _display_url(url)
-        label = rf"\JAicon{{{icon}}}{esc(shown)}"
+        label = rf"\JAicon{{{icon}}}\JAul{{{esc(shown)}}}"
         if len(url) <= _MAX_URL and _SAFE_URL.fullmatch(url):
             parts.append(rf"\JAlink{{{url}}}{{{label}}}")
         else:
             parts.append(label)
-    return " ".join(parts)
+    return r" \JAsep{} ".join(parts)
 
 
 def _title_case(text: str) -> str:

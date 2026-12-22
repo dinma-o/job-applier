@@ -38,7 +38,8 @@ class TitleTests(unittest.TestCase):
         self.c = real_criteria(max_age_days=0, min_posted_date="", posted_on_or_after="")
 
     def ok(self, title, desc=""):
-        return check_listing(mkjob(title, desc=desc), self.c, now=NOW)[0]
+        ok, reason = check_listing(mkjob(title, desc=desc), self.c, now=NOW)
+        return ok or reason.startswith("technical evidence pending")  # weak title, no text yet: kept (A19)
 
     def test_senior_words_excluded(self):
         for t in ["Senior Software Engineer", "Sr. Software Engineer", "Sr Software Engineer",

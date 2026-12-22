@@ -62,6 +62,75 @@ def matches_location_term(text: str, term: str) -> bool:
     return matches_term(text, term)
 
 
+# ---- technical-title rule (A19) ------------------------------------------------------------------------------
+# Terms in criteria.toml (title_strong / title_weak / nontech_family / tech_evidence) match whole words, case-insensitive,
+# hyphen/space-insensitive ("front-end" == "front end"), with a simple plural ("engineer" matches "engineers"). A trailing
+# "*" means any word ending ("merchandis*"). A short ALL-CAPS term ("IT", "C") is case-sensitive.
+NOT_TECHNICAL_PREFIX = "not a technical role"
+TECH_PENDING_PREFIX = "technical evidence pending"
+
+
+@lru_cache(maxsize=1024)
+def _flex_regex(term: str) -> re.Pattern[str]:
+    t = term.strip()
+    star = t.endswith("*")
+    t = t.rstrip("*")
+    body = r"[\s\-]+".join(re.escape(w) for w in re.split(r"[\s\-]+", t) if w)
+    tail = r"[a-z]*" if star else r"(?:s|es)?"
+    flags = 0 if (0 < len(t) <= 2 and t.isalpha() and t.isupper()) else re.I
+    if flags == 0:
+        tail = ""
+    return re.compile(r"(?<![A-Za-z0-9])" + body + tail + r"(?![A-Za-z0-9])", flags)
+
+
+def flex_match(text: str, term: str) -> bool:
+    return bool(term.strip()) and _flex_regex(term).search(text) is not None
+
+
+def _flex_first(text: str, terms: list[str]) -> str | None:
+    return next((t for t in terms if flex_match(text, t)), None)
+
+
+def tech_rule_on(criteria: Criteria) -> bool:
+    return bool(criteria.title_strong or criteria.title_weak)
+
+
+def tech_evidence_count(job: Job, criteria: Criteria) -> int:
+    text = (job.title or "") + "\n" + (job.description_text or "")
+    return sum(1 for t in criteria.tech_evidence if flex_match(text, t))
+
+
+def technical_verdict(job: Job, criteria: Criteria) -> tuple[str, str]:
+    """('ok' | 'no' | 'pending', detail). Strong title word => ok. Else a non-technical family word => no. Else a
+    weak word => ok only with ``evidence_min`` distinct tech_evidence words in title + description; with no
+    description yet it is 'pending' (kept, re-checked when the text loads)."""
+    if not tech_rule_on(criteria):
+        return "ok", ""
+    title = job.title or ""
+    if _flex_first(title, criteria.title_strong) is not None:
+        return "ok", ""
+    if (n := _flex_first(title, criteria.nontech_family)) is not None:
+        return "no", f"{NOT_TECHNICAL_PREFIX}: '{n}' is a non-technical family"
+    weak = _flex_first(title, criteria.title_weak) or _flex_first(title, criteria.title_include)
+    if weak is None:
+        return "ok", ""  # not an include match at all: the include gate decides
+    if not (job.description_text or "").strip():
+        return "pending", f"{TECH_PENDING_PREFIX}: '{weak}' needs technical evidence in the description"
+    have = tech_evidence_count(job, criteria)
+    if have >= max(1, criteria.evidence_min):
+        return "ok", ""
+    return "no", f"{NOT_TECHNICAL_PREFIX}: '{weak}' title with only {have} technical terms (needs {criteria.evidence_min})"
+
+
+def _title_gate(title: str, criteria: Criteria) -> bool:
+    """True when the title has at least one include word (title_include plus the strong/weak lists)."""
+    if not (criteria.title_include or tech_rule_on(criteria)):
+        return True
+    if _first_match(title, criteria.title_include) is not None:
+        return True
+    return _flex_first(title, criteria.title_strong + criteria.title_weak) is not None
+
+
 def title_block(job: Job, criteria: Criteria) -> str:
     """Why the TITLE alone rules the job out ('' when it does not). Needs no description.
 
@@ -80,8 +149,11 @@ def rule_block(job: Job, criteria: Criteria) -> str:
     if reason := title_block(job, criteria):
         return reason
     ok, reason = check_description(job, criteria)
-    if not ok and reason.startswith("requires "):
+    if not ok and reason.startswith(("requires ", STUDENT_ONLY_PREFIX)):
         return reason
+    verdict, detail = technical_verdict(job, criteria)
+    if verdict == "no":
+        return detail
     return ""
 
 
@@ -93,10 +165,13 @@ def check_listing(job: Job, criteria: Criteria, *, now: datetime) -> tuple[bool,
 
     A missing or placeholder location is neither a pass nor a rejection: it returns (False, LOCATION_UNCONFIRMED...)
     and ``listing_stage`` turns that into Stage.PROVISIONAL. Every real rejection wins over it."""
-    if criteria.title_include and _first_match(job.title, criteria.title_include) is None:
+    if not _title_gate(job.title, criteria):
         return False, "title has none of the include terms"
     if reason := title_block(job, criteria):
         return False, reason
+    verdict, tech_detail = technical_verdict(job, criteria)
+    if verdict == "no":
+        return False, tech_detail
     status = location_status(job, criteria)
     if status == "out":
         return False, f"location '{job.location}' not in allowed list"
@@ -107,6 +182,8 @@ def check_listing(job: Job, criteria: Criteria, *, now: datetime) -> tuple[bool,
         return False, reason
     if status == "provisional":
         return False, f"{LOCATION_UNCONFIRMED}: no usable location on the posting"
+    if verdict == "pending":
+        return False, tech_detail
     return True, ""
 
 
@@ -115,7 +192,7 @@ def listing_stage(job: Job, criteria: Criteria, *, now: datetime) -> tuple[Stage
     ok, reason = check_listing(job, criteria, now=now)
     if ok:
         return Stage.PASSED_FILTER, ""
-    if reason.startswith(LOCATION_UNCONFIRMED):
+    if reason.startswith((LOCATION_UNCONFIRMED, TECH_PENDING_PREFIX)):
         return Stage.PROVISIONAL, reason
     return Stage.FILTERED_OUT, reason
 
@@ -130,6 +207,15 @@ def evaluate(job: Job, criteria: Criteria, *, now: datetime) -> tuple[Stage, str
     return stage, reason
 
 
+REJECT_LABELS = {"NOT_TECHNICAL": "Not a technical role", "TECH_PENDING": "Technical evidence pending",
+                 "TITLE_NOT_INCLUDED": "Title not in scope", "TITLE_EXCLUDED": "Title excluded",
+                 "STUDENT_ONLY": "Student only", "NON_CANADA": "Not in Canada"}
+
+
+def reject_label(code: str) -> str:
+    return REJECT_LABELS.get(code, code)
+
+
 def reason_code(reason: str, criteria: Criteria | None = None) -> str:
     """Stable machine code for a human-readable filter reason ('' for no reason)."""
     r = (reason or "").strip()
@@ -142,6 +228,10 @@ def reason_code(reason: str, criteria: Criteria | None = None) -> str:
         return "TITLE_NOT_INCLUDED"
     if low.startswith("title excluded"):
         return "TITLE_EXCLUDED"
+    if low.startswith(NOT_TECHNICAL_PREFIX):
+        return "NOT_TECHNICAL"
+    if low.startswith(TECH_PENDING_PREFIX):
+        return "TECH_PENDING"
     if low.startswith(LOCATION_UNCONFIRMED):
         return "LOCATION_UNCONFIRMED"
     if low.startswith("location"):
@@ -150,6 +240,8 @@ def reason_code(reason: str, criteria: Criteria | None = None) -> str:
         return "REMOTE_NOT_ALLOWED"
     if low.startswith("posted "):
         return "TOO_OLD"
+    if low.startswith(STUDENT_ONLY_PREFIX):
+        return "STUDENT_ONLY"
     if low.startswith("description excluded"):
         return "DESC_EXCLUDED"
     if low.startswith("requires more than"):
@@ -274,7 +366,45 @@ def stretch_flags(job: Job) -> list[str]:
         flags.append("term / contract")
     if job.remote == Remote.REMOTE and _GLOBAL_REMOTE.search(job.location or ""):
         flags.append("globally remote, not Canada-specific")
+    if is_internship(job):
+        flags.insert(0, "Internship")
     return flags
+
+
+# Internships / co-ops. They are INCLUDED when open to new grads and EXCLUDED (STUDENT_ONLY) only when the text clearly
+# requires being a student during or after the term. Vague wording ("students or recent graduates", "currently
+# pursuing a degree") is kept: the owner is still enrolled until May 2027. A missing description is kept.
+STUDENT_ONLY_PREFIX = "student only"
+_INTERN_WORD = re.compile(r"\b(intern|interns|internship|internships|co-?op|co-?ops|work[- ]term|student)\b", re.I)
+_WELCOMES_GRADS = re.compile(
+    r"\b(recent|new|fresh)\s+(?:college\s+|university\s+)?grad(?:uate)?s?\b|\bnew[- ]?grads?\b|"
+    r"\bgraduat(?:ing|e|es|ed)\s+(?:in|by|before)\s+(?:\w+\s+)?20(?:26|27)\b|"
+    r"\bgraduated\s+within\b|\bopen to (?:recent )?graduates\b|\bgraduates? (?:are|is) (?:welcome|eligible)\b", re.I)
+_STUDENT_ONLY = re.compile(
+    r"\b(?:must|need(?:s)? to|should|will)\s+(?:be\s+)?returning\s+to\s+(?:full[- ]time\s+)?(?:studies|school|university|college|their\s+(?:studies|degree))|"
+    r"\breturning\s+to\s+(?:full[- ]time\s+)?(?:studies|school|university|college)\s+(?:after|following|in)\b|"
+    r"\b(?:must|need(?:s)? to)\s+(?:be|remain)\s+(?:currently\s+)?(?:enrolled|registered)\b[^.\n]{0,80}?\b(?:for the duration|throughout|during|after|upon)\b|"
+    r"\bcurrently\s+enrolled\s+and\s+returning\b|"
+    r"\b(?:enrolled|registered)\s+in\s+(?:a|an|the|your)\s+(?:\w+\s+){0,2}co-?op\s+(?:program|programme)\b|"
+    r"\bat\s+least\s+one\s+(?:academic\s+)?(?:term|semester)\s+(?:remaining|left)\b|"
+    r"\bnot\s+graduating\s+(?:before|until|prior)\b|\bnot\s+(?:be\s+)?graduat(?:ing|ed)\s+(?:before|until)\b", re.I)
+
+
+def is_internship(job: Job) -> bool:
+    """Title or employment type says intern / internship / co-op / work term / student."""
+    return bool(_INTERN_WORD.search(job.title or "") or _INTERN_WORD.search(job.employment_type or ""))
+
+
+def student_only_match(job: Job) -> str:
+    """The wording that makes an internship student-only ('' when the job is not an internship, has no text, welcomes
+    new grads, or only mentions enrolment vaguely)."""
+    text = job.description_text or ""
+    if not text or not is_internship(job):
+        return ""
+    if _WELCOMES_GRADS.search(text):
+        return ""
+    m = _STUDENT_ONLY.search(text)
+    return " ".join(m.group(0).split()) if m else ""
 
 
 def check_description(job: Job, criteria: Criteria) -> tuple[bool, str]:
@@ -284,6 +414,8 @@ def check_description(job: Job, criteria: Criteria) -> tuple[bool, str]:
     term = _first_match(job.description_text, criteria.description_exclude)
     if term is not None:
         return False, f"description excluded: '{term}'"
+    if (wording := student_only_match(job)):
+        return False, f"{STUDENT_ONLY_PREFIX}: '{wording}'"
     if criteria.max_required_years:
         req = required_years(job.title + "\n" + job.description_text)
         if exceeds_requirement(req, criteria.max_required_years):

@@ -9,6 +9,8 @@ config/answer_bank.csv
 # your own voice notes, with your contact details
 config/writing_guidance.md
 config/*.bak*
+# private overlay on settings.toml (e.g. your tailnet app_url)
+config/settings.local.toml
 # database, browser profile (login cookies), workbook, company sheet, logs
 data/
 # design notes, decisions and improvement lists: personal working documents

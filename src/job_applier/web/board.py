@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta, timezone
 
 from .. import dashboard
 from ..config import Settings
 from ..db import SELECTION_ACTIVE, Database
 from ..models import JobState
 from ..pipeline import tailor_queue
+from . import plain
 
 REF_LEN = 8
 NEW = "new"
@@ -52,8 +54,10 @@ def board_rows(db: Database, criteria) -> tuple[list[dict], dict]:
         rows.append({"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": r["company"], "title": r["title"],
                      "location": r["location"], "posted": r["posted"], "years": r["years"], "years_n": r["years_n"],
                      "tier": r["tier"], "pct": r["pct"], "url": r["url"], "flags": list(r["flags"] or []),
-                     "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "status": key, "message": msg,
-                     "pickable": key in PICKABLE})
+                     "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "status": key,
+                     "message": plain.fix_pronoun(msg, r["company"]),
+                     "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
+                     "intern": "intern" in f'{r["title"]} {r["state"].job.employment_type}'.lower()})
     return rows, d
 
 
@@ -123,24 +127,165 @@ def queue_rows(db: Database) -> list[dict]:
             c = db.get_company(cid) if cid else None
             names[cid] = c.name if c else cid
         out.append({"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": names[cid],
-                    "title": st.job.title if st else r["job_id"], "status": r["status"], "message": r["message"],
+                    "title": st.job.title if st else r["job_id"], "status": r["status"],
+                    "message": plain.fix_pronoun(r["message"], names[cid]),
                     "updated": r["updated_at"]})
     return out
 
 
 STEPS = ("selected", "tailoring", "filling", "needs_you", "ready_to_review", "submitted")
-REASON_WORDS = {"login": "Sign in to {c}", "captcha": "Captcha on {c}", "verify": "Verify your email for {c}",
-                "needs_input": "Questions only you can answer ({c})", "consent": "Consent boxes to tick at {c}"}
 
 
-def reason_text(reason: str, company: str) -> str:
-    return REASON_WORDS.get(reason, "{c} needs you").format(c=company)
+def reason_text(reason: str, company: str, message: str = "") -> str:
+    from .plain import plain_reason
+    return plain_reason(reason, company, message)
 
 
 def counts(db: Database, needs: int) -> dict:
     review = {r["job_id"] for r in db.list_selections(["ready_to_review"])} | \
              {r["job_id"] for r in db.list_queue(["ready_to_review"])}
-    return {"needs": needs, "review": len(review)}
+    waiting = [r for r in db.list_selections() if r["status"] not in ("cancelled", "submitted", "skipped", "failed", "held")]
+    out = {"needs": needs, "review": len(review), "queue": len(waiting)}
+    try:  # sidebar footer: the latest full / scheduled run (never a subset), honestly described
+        run = last_full_run(db)
+        if run:
+            out["run"] = run
+            out["lastrun"] = run["when"]
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def local_when(t: datetime, now: datetime | None = None) -> str:
+    """Local time of day, with the date ('Dec 21, 10:41') when it is not today."""
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    t = t.astimezone()
+    hm = t.strftime("%H:%M")
+    return hm if t.date() == now.date() else f"{t:%b} {t.day}, {hm}"
+
+
+def local_day(t: datetime, now: datetime | None = None) -> str:
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    t = t.astimezone()
+    return "today" if t.date() == now.date() else f"{t:%b} {t.day}"
+
+
+def _utc(iso: str) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def last_full_run(db: Database, now: datetime | None = None) -> dict | None:
+    """The newest fetch run whose scope is 'all' or 'scheduled' (a subset run says nothing about coverage)."""
+    r = db.conn.execute("SELECT * FROM fetch_run_summaries WHERE scope IN ('all','scheduled') "
+                        "ORDER BY id DESC LIMIT 1").fetchone()
+    if not r:
+        return None
+    t = _utc(r["finished_at"]) or _utc(r["started_at"])
+    if t is None:
+        return None
+    attempted, ok, failed = int(r["attempted"]), int(r["ok"]), int(r["failed"])
+    return {"when": local_when(t, now), "day": local_day(t, now), "today": local_day(t, now) == "today",
+            "attempted": attempted, "ok": ok, "failed": failed,
+            "bad": attempted > 0 and failed * 2 > attempted, "finished": t}
+
+
+def _batch_of(db: Database):
+    inactive = {r["company_id"] for r in db.conn.execute("SELECT company_id FROM companies WHERE active = 0")}
+    return dashboard._last_batch(db, inactive)
+
+
+def _first_seen_days(rows: list[dict], now: datetime, days: int = 14) -> list[tuple[str, int]]:
+    """New roles per local day for the last `days` days (by first_seen of the counted roles): [(label, n)]."""
+    today = now.astimezone().date()
+    per: dict = {}
+    for r in rows:
+        f = dashboard._parse(getattr(r.get("state"), "first_seen", "") or "")
+        if f is not None:
+            d = f.astimezone().date()
+            per[d] = per.get(d, 0) + 1
+    out = []
+    for i in range(days - 1, -1, -1):
+        d = today - timedelta(days=i)
+        out.append((d.strftime("%b ") + str(d.day), per.get(d, 0)))
+    return out
+
+
+def overview(db: Database, rows: list[dict], d: dict, manual_n: int | None = None, now: datetime | None = None) -> dict:
+    """Read-only numbers for the board's cards. A key is absent when its data is unavailable (the card is then hidden)."""
+    now = now or datetime.now(timezone.utc)
+    out: dict = {"total": len(rows), "new": sum(1 for r in rows if r["new"])}
+    days = _first_seen_days(d["roles"], now)
+    out["days"] = days
+    out["week"] = sum(n for _l, n in days[-7:])
+    sel = db.list_selections()
+    wk = now - timedelta(days=7)
+    picked_week = [r for r in sel if (dashboard._parse(r["selected_at"]) or now) >= wk]
+    by = {}
+    for r in sel:
+        by[r["status"]] = by.get(r["status"], 0) + 1
+    out["pipe"] = {"picked_week": len(picked_week), "selected": by.get("selected", 0),
+                   "tailoring": by.get("tailoring", 0) + by.get("filling", 0), "needs": by.get("needs_you", 0),
+                   "review": by.get("ready_to_review", 0), "sent": by.get("submitted", 0)}
+    try:
+        n_old = db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND filter_code LIKE 'YEARS_%'").fetchone()[0]
+        n_tech = db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND filter_code = 'NOT_TECHNICAL'").fetchone()[0]
+        out["rules"] = {"pass": len(rows), "senior": n_old, "tech": n_tech}
+        active = db.conn.execute("SELECT COUNT(*) FROM companies WHERE active = 1").fetchone()[0]
+        run = last_full_run(db, now)
+        if run:
+            out["cover"] = {"companies": active, "ok": run["ok"], "manual": manual_n}
+        else:
+            batch, _s, _f = _batch_of(db)
+            if batch:
+                out["cover"] = {"companies": active, "ok": len({r["company_id"] for r in batch if r["ok"]}),
+                                "manual": manual_n}
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+_TL = {"selected": ("", "In queue"), "tailoring": ("now", "Tailoring resume and cover note"),
+       "filling": ("now", "Filling the form"), "needs_you": ("wait", "Waiting for you"),
+       "ready_to_review": ("ok", "Filled, ready to review"), "submitted": ("ok", "Submitted"),
+       "held": ("", "On hold"), "failed": ("", "Did not finish"), "skipped": ("", "Skipped")}
+
+
+def timeline(db: Database, now: datetime | None = None, limit: int = 6) -> list[dict]:
+    """Today's events: the daily run, then picks changed today (local time), then what is next in the queue."""
+    now = now or datetime.now(timezone.utc)
+    today = now.astimezone().date()
+    out = []
+    try:
+        run = last_full_run(db, now)
+        if run and run["today"]:
+            out.append({"t": run["finished"].astimezone().strftime("%H:%M"), "kind": "" if run["bad"] else "ok",
+                        "head": "Full check", "sub": f"{run['ok']} of {run['attempted']} boards read"})
+    except Exception:  # noqa: BLE001
+        pass
+    nxt = []
+    for r in db.list_selections():
+        if r["status"] == "cancelled":
+            continue
+        st = db.get_job(r["job_id"])
+        if st is None:
+            continue
+        c = db.get_company(st.job.company_id)
+        name = f'{c.name if c else st.job.company_id} · {st.job.title}'
+        kind, text = _TL.get(r["status"], ("", label(r["status"])))
+        if r["status"] == "selected":
+            nxt.append({"t": "next", "kind": "", "head": name, "sub": text})
+            continue
+        u = dashboard._parse(r["updated_at"])
+        if u is not None and u.astimezone().date() == today:
+            out.append({"t": u.astimezone().strftime("%H:%M"), "kind": kind, "head": name, "sub": text, "_u": u})
+    head, rest = out[:1], sorted(out[1:], key=lambda e: e["_u"])
+    for e in rest:
+        e.pop("_u", None)
+    return (head + rest + nxt[:2])[-limit:]
 
 
 def review_rows(db: Database) -> list[dict]:
