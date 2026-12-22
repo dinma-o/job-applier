@@ -25,7 +25,7 @@ STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; char
 MAX_BODY = 64 * 1024
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
        "frame-ancestors 'none'")
-HEADERS = {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+HEADERS = {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
            "Cache-Control": "no-store"}
 _PROXY_HEADERS = ("Tailscale-User-Login", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "Forwarded",
                   "X-Real-Ip")
@@ -137,11 +137,36 @@ class Handler(BaseHTTPRequestHandler):
         name = host.rsplit(":", 1)[0].lower() if not host.startswith("[") else ""
         return name in self.app.allowed_hosts() or name.endswith(".ts.net")
 
+    @staticmethod
+    def _norm_host(value: str, scheme: str = "") -> str:
+        """Lowercase host[:port] with the scheme's default port dropped (Safari sends no port for https)."""
+        value = (value or "").strip().lower()
+        for suffix in (":443", ":80"):
+            if value.endswith(suffix):
+                value = value[: -len(suffix)]
+        return value
+
+    def _effective_hosts(self) -> set[str]:
+        """The names this request was addressed to. Behind `tailscale serve` the browser's host can arrive as
+        X-Forwarded-Host (or Host may be rewritten), so accept either, but only names _host_ok would accept."""
+        names = {self._norm_host(self.headers.get("Host") or "")}
+        fwd = (self.headers.get("X-Forwarded-Host") or "").split(",")[0]
+        if fwd and self.client_address[0] == "127.0.0.1":
+            names.add(self._norm_host(fwd))
+        allowed = self.app.allowed_hosts()
+        return {n for n in names if n and (n.rsplit(":", 1)[0] in allowed or n.rsplit(":", 1)[0].endswith(".ts.net"))}
+
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
         if origin is None:
             return True
-        return urlsplit(origin).netloc.lower() == (self.headers.get("Host") or "").lower() and origin != "null"
+        if origin == "null":
+            # Safari sends Origin: null on same-site form posts in some privacy modes. Accept it only when the
+            # browser itself vouches the request came from this site (Fetch Metadata); cross-site posts say
+            # cross-site or same-site, and old browsers that omit the header are refused.
+            return (self.headers.get("Sec-Fetch-Site") or "").lower() == "same-origin"
+        parts = urlsplit(origin)
+        return self._norm_host(parts.netloc) in self._effective_hosts()
 
     def _token(self) -> str:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -194,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._send(421, views.error_page("Wrong address", "Open the app at its own address."))
         if method == "POST" and not self._origin_ok():
+            log.warning("refused cross-site POST %s: origin=%r host=%r x-forwarded-host=%r", path,
+                        self.headers.get("Origin"), self.headers.get("Host"), self.headers.get("X-Forwarded-Host"))
             return self._send(403, views.error_page("Refused", "Cross-site request refused."))
         if path.startswith("/static/") and method == "GET":
             return self._static(path[len("/static/"):])

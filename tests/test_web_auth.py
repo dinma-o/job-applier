@@ -178,12 +178,33 @@ class FlowTests(WebBase):
         self.assertEqual(st, 403)
         st, _, _ = self.request("POST", "/api/select", json_body={"refs": []}, cookie=token, csrf=csrf,
                                 headers={"Origin": "null"})
+        self.assertEqual(st, 403)  # null origin without the browser's same-origin vouching
+        st, _, _ = self.request("POST", "/api/select", json_body={"refs": []}, cookie=token, csrf=csrf,
+                                headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"})
         self.assertEqual(st, 403)
+        st, _, _ = self.request("POST", "/api/select", json_body={"refs": []}, cookie=token, csrf=csrf,
+                                headers={"Origin": "null", "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(st, 200)  # Safari: same-site form post with Origin null
         st, _, _ = self.request("POST", "/api/select", json_body={"refs": []}, cookie=token, csrf=csrf,
                                 headers={"Origin": f"http://{host}"})
         self.assertEqual(st, 200)
         code = self.app.pairing.new_code()
         st, _, _ = self.request("POST", "/pair", form={"code": code}, headers={"Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+
+    def test_tailscale_serve_origin_accepted(self):
+        """Behind `tailscale serve`: Safari sends Origin https://<name>.ts.net (no port); Host may be the ts.net
+        name (sometimes with :443) or 127.0.0.1 with X-Forwarded-Host carrying the ts.net name."""
+        ts = "macbook.tailexample.ts.net"
+        fwd = {"X-Forwarded-Proto": "https", "Origin": f"https://{ts}"}
+        for extra in ({"Host": ts}, {"Host": f"{ts}:443"}, {"X-Forwarded-Host": ts}):
+            code = self.app.pairing.new_code()
+            st, hd, _ = self.request("POST", "/pair", form={"code": code}, headers={**fwd, **extra})
+            self.assertEqual(st, 303, extra)
+            self.assertIn("Secure", hd.get("set-cookie", ""), extra)
+        code = self.app.pairing.new_code()
+        st, _, _ = self.request("POST", "/pair", form={"code": code},
+                                headers={"Origin": "https://evil.example", "X-Forwarded-Host": "evil.example"})
         self.assertEqual(st, 403)
 
     def test_security_headers_everywhere(self):
@@ -195,7 +216,7 @@ class FlowTests(WebBase):
             self.assertIn("script-src 'self'", hd["content-security-policy"])
             self.assertIn("frame-ancestors 'none'", hd["content-security-policy"])
             self.assertEqual(hd["x-content-type-options"], "nosniff")
-            self.assertEqual(hd["referrer-policy"], "no-referrer")
+            self.assertEqual(hd["referrer-policy"], "same-origin")
             self.assertEqual(hd["cache-control"], "no-store")
 
     def test_pages_have_no_inline_script(self):
