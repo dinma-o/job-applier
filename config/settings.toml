@@ -166,6 +166,13 @@ enabled = false   # false = the daily run makes no scoring calls; `./run score` 
 # Assumption A17: the owner has not picked a number; 40 a day is a placeholder to change.
 max_tailored_per_day = 40      # new tailored packets per day, newest jobs first (0 = no cap)
 max_queued_unreviewed = 120    # pause new tailoring while this many ready_to_review/needs_human items wait for you (0 = never)
+mode = "selected"              # "selected": only jobs you pick in the web app (`./run web`) are tailored and applied; "auto": every eligible job
+
+[web]
+port = 8765                    # the server listens on 127.0.0.1 only; phone access is `tailscale serve --bg 8765`
+app_url = ""                   # your https://<mac>.<tailnet>.ts.net address (shown by `./run web setup`)
+max_open_reviews = 3           # filled applications that may keep a browser page open while waiting for review
+worker = true                  # run the tailor-and-fill worker inside `./run web`
 
 [boards]
 # Daily self-healing of job-board sources. EVERY company gets a board status each run (confirmed / repaired / no_openings /

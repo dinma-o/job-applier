@@ -145,7 +145,20 @@ CREATE TABLE IF NOT EXISTS apply_queue (
     updated_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS apply_queue_status ON apply_queue(status);
+
+CREATE TABLE IF NOT EXISTS selections (
+    job_id      TEXT PRIMARY KEY,
+    selected_at TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'selected',
+    message     TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL
+);
 """
+
+# Jobs the owner picked in the web app. selected = waiting for the worker; the rest follow the work.
+SELECTION_STATUSES = ("selected", "tailoring", "filling", "needs_you", "ready_to_review", "submitted", "held",
+                      "skipped", "failed", "cancelled")
+SELECTION_ACTIVE = ("tailoring", "filling")  # the worker is on it right now
 
 _JOB_FIELDS = [f.name for f in fields(Job)]
 _COMPANY_FIELDS = [f.name for f in fields(Company)]
@@ -514,6 +527,36 @@ class Database:
 
     def get_queue(self, job_id: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM apply_queue WHERE job_id = ?", (job_id,)).fetchone()
+
+    # ---- selections (web app): the jobs the owner picked; the worker processes them oldest first
+
+    def select_job(self, job_id: str, *, message: str = "") -> None:
+        """Pick a job (or pick it again after it ended failed / cancelled / skipped)."""
+        now = now_iso()
+        with self.transaction() as tx:
+            tx.execute(
+                """INSERT INTO selections (job_id, selected_at, status, message, updated_at) VALUES (?, ?, 'selected', ?, ?)
+                   ON CONFLICT(job_id) DO UPDATE SET selected_at = excluded.selected_at, status = 'selected',
+                       message = excluded.message, updated_at = excluded.updated_at""",
+                (job_id, now, message[:500], now))
+
+    def set_selection(self, job_id: str, status: str, message: str = "") -> None:
+        if status not in SELECTION_STATUSES:
+            raise ValueError(f"unknown selection status {status!r}")
+        with self.transaction() as tx:
+            tx.execute("UPDATE selections SET status = ?, message = ?, updated_at = ? WHERE job_id = ?",
+                       (status, message[:500], now_iso(), job_id))
+
+    def get_selection(self, job_id: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM selections WHERE job_id = ?", (job_id,)).fetchone()
+
+    def list_selections(self, statuses: list[str] | None = None) -> list[sqlite3.Row]:
+        """Oldest pick first."""
+        if not statuses:
+            return self.conn.execute("SELECT * FROM selections ORDER BY selected_at, rowid").fetchall()
+        marks = ",".join("?" * len(statuses))
+        return self.conn.execute(f"SELECT * FROM selections WHERE status IN ({marks}) ORDER BY selected_at, rowid",
+                                 list(statuses)).fetchall()
 
     def reset_queue(self, job_id: str) -> None:
         """Delete the queue row (and so its attempt count): the job is new again."""

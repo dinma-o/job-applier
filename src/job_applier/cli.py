@@ -242,7 +242,30 @@ def cmd_import(ctx: Context) -> int:
     from .manual_only import manual_ids
 
     path = Path(ctx.args.file) if ctx.args.file else ctx.settings.path(ctx.settings.paths.companies_source)
+    entries = []
+    if path.exists():
+        from .sheets import dedupe
+
+        check = dedupe.check_file(path)
+        entries = check.entries
+        dedupe.write_report(check, ctx.settings.data_dir / "company_check.csv")
+        for line in check.lines()[1:] if check.findings else []:
+            print(line)
+        if check.duplicates:
+            if not getattr(ctx.args, "allow_duplicates", False):
+                print(f"Import refused: {len(check.duplicates)} duplicate group(s) in {path}. Fix the sheet (one row per "
+                      f"company; merged names go in Also Known As) or re-run with --allow-duplicates. Nothing was imported.")
+                return 2
+            print(f"WARNING: importing despite {len(check.duplicates)} duplicate group(s) (--allow-duplicates).")
     report = import_companies(ctx.db, path, manual_ids=manual_ids(ctx.settings))
+    if entries:
+        from .sheets import dedupe
+        from .textutil import slugify
+
+        for old, new in dedupe.deactivate_renamed(ctx.db, entries, slugify):
+            print(f"Deactivated old database row {old!r}: the sheet now lists it as {new!r} (name or Also Known As).")
+        for names in dedupe.db_name_collisions(ctx.db):
+            print(f"WARNING: active database companies share one name: {', '.join(names)}")
     print(f"Imported from {path}: {report.added} added, {report.updated} updated, {len(report.skipped)} skipped")
     for reason in report.skipped:
         print(f"  skipped: {reason}")
@@ -255,6 +278,22 @@ def cmd_import(ctx: Context) -> int:
         print(f"Kept inactive (inactive in the database; the sheet's Active column is not an explicit yes with a "
               f"careers URL): {len(report.kept_inactive)} compan{'y' if len(report.kept_inactive) == 1 else 'ies'}")
     return 0
+
+
+def cmd_companies(ctx: Context) -> int:
+    from .sheets import dedupe
+
+    path = Path(ctx.args.csv) if getattr(ctx.args, "csv", None) else ctx.settings.path(ctx.settings.paths.companies_source)
+    if not path.exists():
+        print(f"No company sheet at {path}")
+        return 1
+    check = dedupe.check_file(path)
+    for line in check.lines():
+        print(line)
+    out = ctx.settings.data_dir / "company_check.csv"
+    dedupe.write_report(check, out)
+    print(f"Wrote {out}")
+    return 2 if check.duplicates else 0
 
 
 def cmd_validate(ctx: Context) -> int:
@@ -1211,6 +1250,13 @@ def _handoff_for(ctx: Context, job_id: str, company: str):
     return Handoff(data_dir=s.data_dir, wait_minutes=s.handoff.wait_minutes, notify=alert, company=company, job_id=job_id)
 
 
+def cmd_web(ctx: Context) -> int:
+    """The private web app: board, queue and hand-off (127.0.0.1 only; phone access via Tailscale Serve)."""
+    from .web.commands import run_command
+
+    return run_command(ctx)
+
+
 def cmd_handoff(ctx: Context) -> int:
     """Show the jobs waiting at a human step, or signal one to resume or skip."""
     from .apply import handoff as h
@@ -1595,6 +1641,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("import", cmd_import, "import companies from your spreadsheet (.xlsx or .csv)")
     sp.add_argument("--file", help="path to the sheet (default: [paths] companies_source)")
+    sp.add_argument("--allow-duplicates", action="store_true", help="import even when the sheet has duplicate companies (warns)")
+
+    sp = add("companies", cmd_companies, "company list tools")
+    csub = sp.add_subparsers(dest="companies_cmd", required=True, metavar="<action>")
+    cp = csub.add_parser("check", help="find duplicate companies and shared careers links; writes data/company_check.csv")
+    cp.add_argument("--csv", help="path to the sheet (default: [paths] companies_source)")
 
     sp = add("validate", cmd_validate, "check careers links, detect each company's ATS, recover stale links")
     sp.add_argument("--only-unchecked", action="store_true")
@@ -1647,6 +1699,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--unattended", action="store_true",
                     help="fill as far as possible without you; park jobs that need you (see `review`); never submits")
     add_provider(sp)
+
+    sp = add("web", cmd_web, "private web app (127.0.0.1 only): run | setup | pair | devices")
+    sp.add_argument("action", nargs="?", choices=["run", "setup", "pair", "devices"], default="run")
+    sp.add_argument("--no-worker", action="store_true", help="viewing only: do not start the tailor-and-fill worker")
+    sp.add_argument("--port", type=int, help="override [web] port")
+    sp.add_argument("--revoke", metavar="ID", help="with 'devices': revoke one paired device")
+    sp.add_argument("--revoke-all", action="store_true", help="with 'devices': revoke every paired device")
 
     sp = add("handoff", cmd_handoff, "jobs waiting with the browser open at a human step (needs [handoff] enabled)")
     sp.add_argument("--list", action="store_true", help="show the waiting jobs (the default)")

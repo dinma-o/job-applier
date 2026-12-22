@@ -205,6 +205,17 @@ class PaceSettings:
 
     max_tailored_per_day: int = 40  # new packets per local day (0 = no cap)
     max_queued_unreviewed: int = 120  # pause new tailoring while this many items wait for you (0 = never pause)
+    mode: str = "auto"  # "selected": only jobs you picked in the web app are tailored and applied; "auto": every eligible job (code default; the shipped settings.toml sets "selected")
+
+
+@dataclass
+class WebSettings:
+    """The private web app (``./run web``). It listens on 127.0.0.1 only; phone access is Tailscale Serve."""
+
+    port: int = 8765
+    app_url: str = ""  # your https://<mac>.<tailnet>.ts.net URL, used in alerts (optional)
+    max_open_reviews: int = 3  # filled applications that may keep a browser page open while waiting for review
+    worker: bool = True  # run the background worker (tailor + fill) inside ./run web
 
 
 @dataclass
@@ -244,6 +255,7 @@ class Settings:
     boards: BoardsSettings = field(default_factory=BoardsSettings)
     scoring: ScoringSettings = field(default_factory=ScoringSettings)
     pace: PaceSettings = field(default_factory=PaceSettings)
+    web: WebSettings = field(default_factory=WebSettings)
 
     def path(self, rel: str) -> Path:
         """Resolve a path from settings relative to the project root."""
@@ -297,6 +309,7 @@ def load_settings(root: Path | None = None) -> Settings:
         boards=from_dict(BoardsSettings, raw.get("boards", {}), path="boards"),
         scoring=from_dict(ScoringSettings, raw.get("scoring", {}), path="scoring"),
         pace=from_dict(PaceSettings, raw.get("pace", {}), path="pace"),
+        web=from_dict(WebSettings, raw.get("web", {}), path="web"),
     )
 
 

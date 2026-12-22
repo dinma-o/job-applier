@@ -295,6 +295,15 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
             "link_counts": link_counts, "no_link_roles": [f'{r["company"]}: {r["title"]}' for r in roles if r["link"] == "none"]}
 
 
+def counted_roles(db: Database, criteria: Criteria | None = None, *, now: datetime | None = None) -> dict:
+    """Read-only: the dashboard's 'All counted live roles' data (keys roles, lacking, unconfirmed, ...), so the
+    web board lists exactly the same jobs. Same rules as ``collect``."""
+    now = now or datetime.now(timezone.utc)
+    inactive = {r["company_id"] for r in db.conn.execute("SELECT company_id FROM companies WHERE active = 0")}
+    _batch, start, _finish = _last_batch(db, inactive)
+    return _counted_roles(db, criteria or Criteria(), _company_names(db), now, start)
+
+
 def collect(db: Database, *, now: datetime | None = None, root: Path | None = None,
             criteria: Criteria | None = None, manual_ids: set[str] | frozenset[str] = frozenset(),
             manual_rows: list[dict] | None = None) -> dict:
@@ -308,6 +317,7 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
     d: dict = {"now": now, "root": root, "last_run": finish, "run_start": start,
                "manual_only_n": len(manual_rows) if manual_rows is not None else 0}
     d["run_note"] = _run_note(db, start)
+    d["company_check"] = _company_check(root)
     d.update({f"counted_{k}": v for k, v in _counted_roles(db, criteria, cname, now, start).items()})
     counted_ids = {r["job_id"] for r in d["counted_roles"]}
     d["counted"] = len(d["counted_roles"])
@@ -523,6 +533,14 @@ def _roles_table(roles: list[dict]) -> str:
             f"<script>{SCRIPT}</script>")
 
 
+def _company_check(root: Path | None) -> tuple[int, int] | None:
+    if root is None:
+        return None
+    from .sheets.dedupe import summary_counts
+
+    return summary_counts(Path(root) / "data" / "company_check.csv")
+
+
 def _coverage(d: dict) -> str:
     last = d["last_run"]
     stale_cls = ' class="red"' if d["stale"] else ""
@@ -560,6 +578,9 @@ def _coverage(d: dict) -> str:
     h.append(("Companies with no working careers link",
               f'{d["no_link"]}' + (f' ({_names(d["no_link_companies"])})' if d["no_link_companies"] else "")))
     h.append(("Jobs lacking a description (not counted until it loads)", str(d["no_description"])))
+    cc = d.get("company_check")
+    if cc and (cc[0] or cc[1]):
+        h.append(("Company list", f"{cc[0]} duplicate groups, {cc[1]} shared-link warnings"))
     canary = (sm["canary"] if sm else []) or ([f"{n}: board suddenly empty" for n in d["canary"]])
     if canary:
         h.append(("Canary warnings", _names(canary)))

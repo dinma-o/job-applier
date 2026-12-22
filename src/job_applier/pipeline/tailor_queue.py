@@ -126,14 +126,71 @@ class Selection:
     jobs: list[JobState] = field(default_factory=list)
     pace: Pace | None = None
     capped: int = 0  # new jobs left for later because of the daily cap or the pause
+    refused: list[tuple[str, str]] = field(default_factory=list)  # (job_id, why) picked jobs that no longer qualify
+
+
+def is_selected_mode(settings: Settings) -> bool:
+    return getattr(getattr(settings, "pace", None), "mode", "auto") == "selected"
+
+
+_DONE_QUEUE = ("ready_to_review", "submitted", "held", "skipped")
+
+
+def selection_refusal(db: Database, state: JobState | None, criteria: Criteria | None = None,
+                      max_years: int = 0) -> str:
+    """Why a picked job cannot be tailored now ('' = fine). The rule filter, the seniority gate and the years
+    rule are asked again at pick time and again when the worker starts it."""
+    from .filter import _first_match, exceeds, required_years_info, rule_block
+
+    if state is None or not state.is_open:
+        return "the posting is closed or gone"
+    if state.stage not in ELIGIBLE_STAGES:
+        return f"it no longer passes the filter (stage {state.stage.value})"
+    job = state.job
+    if not job.description_text.strip():
+        return "no job description yet, so the rules cannot be checked"
+    if criteria is not None:
+        if criteria.title_include and _first_match(job.title, criteria.title_include) is None:
+            return "the title has none of the include terms"
+        if block := rule_block(job, criteria):
+            return f"blocked by the rules: {block}"
+    if exceeds(*required_years_info(job.description_text)[:2], max_years):
+        return "it wants more years of experience than your limit"
+    q = db.get_queue(job.job_id)
+    if db.get_application(job.job_id) is not None:
+        return "already tracked as applied"
+    if q is not None and q["status"] in _DONE_QUEUE:
+        return f"already in the apply queue ({q['status']})"
+    return ""
+
+
+def _select_picked(db: Database, settings: Settings, *, limit: int, criteria: Criteria | None,
+                   max_years: int) -> Selection:
+    """mode = selected: only the picks the worker has not started, oldest pick first. The daily cap does not
+    apply (you chose them); the rules do, and a pick that fails them is marked failed with the reason."""
+    sel = Selection(pace=pace(db, settings))
+    for row in db.list_selections(["selected"]):
+        state = db.get_job(row["job_id"])
+        why = selection_refusal(db, state, criteria, max_years)
+        if why:
+            db.set_selection(row["job_id"], "failed", f"refused: {why}")
+            sel.refused.append((row["job_id"], why))
+            continue
+        sel.jobs.append(state)
+        if limit and len(sel.jobs) >= limit:
+            break
+    return sel
 
 
 def select(db: Database, settings: Settings, *, limit: int, criteria: Criteria | None = None,
            max_years: int = 0, today: date | None = None) -> Selection:
     """Jobs to process now: tailored-but-unqueued ones first-come (their packet is reused, not rebuilt),
-    new ones while the daily cap and the backlog pause allow. Queued jobs are never returned."""
+    new ones while the daily cap and the backlog pause allow. Queued jobs are never returned.
+    With ``[pace] mode = "selected"`` only the jobs picked in the web app are returned."""
     from .filter import exceeds, required_years_info
 
+    if is_selected_mode(settings):
+        return _select_picked(db, settings, limit=limit, criteria=criteria, max_years=max_years)
     pc = pace(db, settings, today)
     sel = Selection(pace=pc)
     budget = pc.remaining_today

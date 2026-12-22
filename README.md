@@ -74,6 +74,20 @@ To get real results:
 - **Truthfulness checks.** Tailored resume bullets are checked against your profile so the tool cannot invent experience.
 - **Git guard.** `python3 scripts/install_git_hooks.py` installs pre-commit and pre-push hooks that block personal data, secrets and private folders from ever being committed or pushed. `python3 scripts/pii_check.py --audit` runs the same checks on demand. Hooks can be bypassed with `--no-verify`, so do not use it.
 
+## Private web app
+
+Pick jobs from the full board on your phone or Mac; the Mac tailors and fills them and parks each one at review. Nothing is submitted until you type `submit` for that application. The server listens on 127.0.0.1 only; the phone reaches it through Tailscale Serve (your tailnet only, never the internet).
+
+One-time setup:
+
+1. Install Tailscale on the Mac and on the iPhone and sign in to the same account.
+2. On the Mac: `tailscale serve --bg 8765` (never `tailscale funnel`). The `tailscale` command may be at `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
+3. Start the app: `./run web` (or `./run web --no-worker` to only look).
+4. On the iPhone open your `https://<mac-name>.<tailnet>.ts.net` address in Safari.
+5. Pair it: run `./run web pair` on the Mac and type the 6-digit code on the phone (valid 10 minutes, one use; 5 wrong tries lock pairing for 10 minutes). On the Mac itself you can also use `http://127.0.0.1:8765/pair/new`.
+
+`./run web setup` checks Tailscale (read only) and prints these steps and your address. `./run web devices` lists paired devices; `--revoke ID` or `--revoke-all` signs them out. Sessions last 30 days and renew when used. Settings: `[web]` (port, app_url, max_open_reviews, worker) and `[pace] mode = "selected"` (only picked jobs are tailored; `"auto"` keeps the old tailor-everything behaviour). Pairing data, tokens (hashed) and the audit log live under `data/` (private).
+
 ## Commands
 
 | Command | What it does |
