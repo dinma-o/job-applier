@@ -259,6 +259,16 @@ class BoardsSettings:
 
 
 @dataclass
+class LeadsSettings:
+    """Public lead lists that only SUGGEST companies (``job_applier.leads``). Off by default. The source URLs live only
+    in the private, git-ignored config/settings.local.toml; the repo ships none."""
+
+    enabled: bool = False
+    sources: list[str] = field(default_factory=list)  # raw.githubusercontent.com / api.github.com URLs only
+    weekly: bool = False  # also fetch once a week from the daily run (needs enabled = true)
+
+
+@dataclass
 class Settings:
     root: Path
     paths: PathSettings = field(default_factory=PathSettings)
@@ -277,6 +287,7 @@ class Settings:
     scoring: ScoringSettings = field(default_factory=ScoringSettings)
     pace: PaceSettings = field(default_factory=PaceSettings)
     web: WebSettings = field(default_factory=WebSettings)
+    leads: LeadsSettings = field(default_factory=LeadsSettings)
 
     def path(self, rel: str) -> Path:
         """Resolve a path from settings relative to the project root."""
@@ -334,6 +345,7 @@ def load_settings(root: Path | None = None) -> Settings:
         scoring=from_dict(ScoringSettings, raw.get("scoring", {}), path="scoring"),
         pace=from_dict(PaceSettings, raw.get("pace", {}), path="pace"),
         web=from_dict(WebSettings, raw.get("web", {}), path="web"),
+        leads=from_dict(LeadsSettings, raw.get("leads", {}), path="leads"),
     )
 
 

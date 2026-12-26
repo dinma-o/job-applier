@@ -605,6 +605,11 @@ class Database:
     def list_rescues(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM rescues ORDER BY rescued_at, job_id")]
 
+    def remove_rescue(self, job_id: str) -> bool:
+        """Delete the rescue row (the Undo on the Rejected page). True when a row was removed. The caller re-judges the job."""
+        with self.transaction() as tx:
+            return tx.execute("DELETE FROM rescues WHERE job_id = ?", (job_id,)).rowcount > 0
+
     # ---- meta key/value (e.g. criteria fingerprint)
 
     def get_meta(self, key: str, default: str = "") -> str:
@@ -632,10 +637,15 @@ class Database:
 
     def lead_suggestions(self) -> list[dict]:
         """Open suggestions (not dismissed), most roles first. ``sample`` is the parsed sample list."""
+        from .sheets.dedupe import name_key
+
+        tracked = {name_key(r["name"]) for r in self.conn.execute("SELECT name FROM companies")}
         out = []
         for r in self.conn.execute(
                 "SELECT * FROM lead_suggestions WHERE name_key NOT IN (SELECT name_key FROM lead_dismissed)"
                 " ORDER BY role_count DESC, name"):
+            if r["name_key"] in tracked:  # already a company here: nothing to suggest
+                continue
             d = dict(r)
             d["sample"] = json.loads(d.pop("sample_json") or "[]")
             out.append(d)

@@ -514,8 +514,8 @@ class SilentZeroTests(WebChecksBase):
         self.assertIn("2 companies need a new link", home)  # right-hand panel: the same link_n as the page and badge
         _, needs = self.get("/needs")
         self.assertIn("Need a new link · 2", needs)
-        self.assertIn("3 companies weren&#x27;t checked." if "&#x27;" in needs else "3 companies weren't checked.", needs)
-        self.assertIn("0 applications need you", home)  # the lead counts applications only, never the badge
+        self.assertIn("1 needs a new link. 2 can be retried.", needs)  # the badge's words, not the unread count
+        self.assertIn('<p class="needline"><a href="/needs">2 companies need a new link</a>', home)  # one phrase: applications + link companies, never the unread count
 
     def test_snooze_hides_it_from_badge_and_banner_then_it_comes_back(self):
         self.amber()
@@ -529,6 +529,56 @@ class SilentZeroTests(WebChecksBase):
         self.assertNotIn("need a new link", home)
         later = checks.status(self.db, now=checks.now_utc() + __import__("datetime").timedelta(days=8))
         self.assertEqual(later["link_n"], 1)
+
+    def test_snooze_and_stop_tracking_can_be_undone(self):
+        self.settings.paths.companies_source = "data/Companies.csv"
+        sheet = self.data / "Companies.csv"
+        sheet.write_text("Company,Careers URL,Active\nKinaxis,https://dead.example,yes\n", encoding="utf-8")
+        self.amber()
+        self.api("/api/checks/exit", {"company_id": "kinaxis", "action": "snooze"}, self.token, self.csrf)
+        self.assertEqual(checks.status(self.db)["link_n"], 0)
+        st, j = self.api("/api/checks/exit", {"company_id": "kinaxis", "action": "unsnooze"}, self.token, self.csrf)
+        self.assertEqual((st, j["ok"]), (200, True))
+        self.assertEqual(checks.status(self.db)["link_n"], 1)
+        self.api("/api/checks/exit", {"company_id": "kinaxis", "action": "stop"}, self.token, self.csrf)
+        self.assertFalse(self.db.get_company("kinaxis").active)
+        st, j = self.api("/api/checks/exit", {"company_id": "kinaxis", "action": "restart"}, self.token, self.csrf)
+        self.assertEqual((st, j["ok"]), (200, True))
+        self.assertTrue(self.db.get_company("kinaxis").active)
+        self.assertIn("Kinaxis,https://dead.example,yes", sheet.read_text())
+
+    def test_needs_page_confirms_in_the_page_and_offers_add_company(self):
+        self.amber()
+        _, html = self.get("/needs")
+        self.assertIn("/static/needs.js", html)
+        self.assertIn('href="/companies/add"', html)
+        js = self.request("GET", "/static/needs.js")[2].decode()
+        self.assertNotIn("window.confirm", js)
+        self.assertIn("Undo", js)
+
+    def test_dead_ends_link_back_and_errors_are_plain(self):
+        st, html = self.get("/nothing-here")
+        self.assertEqual(st, 404)
+        self.assertIn('href="/"', html)
+        self.assertIn("Back to the Board", html)
+        st, hd, body = self.request("POST", "/api/checks/start", json_body={}, cookie=self.token)
+        self.assertEqual(st, 403)
+        self.assertIn("Reload", __import__("json").loads(body)["message"])
+        for bad in ("Failed (", "Refused."):
+            for f in ("board.js", "checks.js", "review.js", "applied.js", "devices.js", "ui.js"):
+                self.assertNotIn(bad, self.request("GET", "/static/" + f)[2].decode(), f)
+
+    def test_pair_page_is_phone_copy_off_the_mac_and_shows_commands_on_it(self):
+        self.request("GET", "/pair")
+        _, _, phone = self.request("GET", "/pair", headers={"X-Forwarded-Host": "mac.example.ts.net", "X-Forwarded-For": "100.64.0.9"})
+        text = phone.decode()
+        self.assertNotIn("./run", text)
+        self.assertNotIn("8765", text)
+        self.assertIn("Show a pairing code", text)
+        self.assertIn('<label for="code">Pairing code</label>', text)
+        _, _, mac = self.request("GET", "/pair")
+        self.assertIn("./run web pair", mac.decode())
+        self.assertNotIn("8765", mac.decode())
 
     def test_stop_tracking_updates_the_sheet_with_a_backup(self):
         self.settings.paths.companies_source = "data/Companies.csv"

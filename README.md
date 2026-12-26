@@ -157,4 +157,25 @@ Tests run offline, use fake data, and run browsers in the background.
 - Supported job boards: Greenhouse, Lever, Ashby, Workday, SmartRecruiters and Workable, plus a generic browser fallback. Other systems may need a new fetcher.
 - Complex form widgets and some multi-step flows still stop for you to finish.
 - Scores are a guide, not a guarantee. Read a job before you submit.
-- Known gap: public GitHub lead lists (for example the Canada internship and new-grad 2027 repositories, grind-fyi, Zapply, Simplify) are not read. Roles only reach the dashboard through the companies you track. Building that source is out of scope for now.
+- Lead lists: public GitHub lead lists (new-grad and internship repositories) are never added to your company list automatically. An optional importer (`./run leads fetch`, off by default) reads lists you name in the private `config/settings.local.toml` and only suggests companies with Canada roles on the Suggestions page; you press Add or Dismiss. See "Lead lists" in the setup notes below.
+
+## Lead lists (optional suggestions)
+
+The importer only suggests companies. It never writes your company sheet or the companies table. The repository ships no source URLs: you add them to the private, git-ignored `config/settings.local.toml`:
+
+```toml
+[leads]
+enabled = true     # default false; nothing is fetched while this is false
+weekly = false     # true: the daily run reads the sources at most once every 7 days
+sources = [
+  # raw Markdown or JSON URLs of public lists you chose; only raw.githubusercontent.com and api.github.com are allowed
+]
+```
+
+```bash
+./run leads fetch          # the only network step: one request per source, 2 MB and 5,000-row caps
+./run leads list           # open suggestions
+./run leads dismiss "Name" # never suggest it again
+```
+
+Check each list's own terms before using it. Requests carry only the public URL and a generic User-Agent.

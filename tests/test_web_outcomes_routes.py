@@ -51,13 +51,38 @@ class AppliedRouteTests(WebBase):
         self.assertIn(" stage ", (self.data / "web_audit.log").read_text())
 
 
+class AppliedFeedbackTests(AppliedRouteTests):
+    def test_stage_change_returns_the_follow_up_line_to_show(self):
+        path = f"/api/applied/{self.ref}/stage"
+        st, out = self.api(path, {"stage": "Online assessment"}, self.token, self.csrf)
+        self.assertEqual((st, out["due"]), (200, True))  # the old nudge stays, and the line still says it is due
+        self.assertTrue(out["followup"].endswith("(due)"))
+        st, out = self.api(path, {"stage": "Applied"}, self.token, self.csrf)  # back to Applied starts a fresh nudge
+        self.assertRegex(out["followup"], r"^Follow up [A-Z][a-z]{2} \d+")
+        self.assertFalse(out["due"])
+        st, out = self.api(path, {"stage": "Offer"}, self.token, self.csrf)
+        self.assertEqual((out["followup"], out["due"]), ("", False))  # a closed stage ends the nudge
+
+    def test_page_has_a_visible_stage_label_and_a_follow_up_slot(self):
+        html = self.request("GET", "/applied", cookie=self.token)[2].decode()
+        self.assertIn('<label class="small mut" for="st-' + self.ref + '">Stage</label>', html)
+        self.assertIn("data-fu", html)
+        self.assertIn("Follow up Jan 1, 2000 (due)", html)
+        js = self.request("GET", "/static/applied.js")[2].decode()
+        self.assertNotIn("alert(", js)
+
+
 class DevicesRouteTests(WebBase):
     def test_devices_page_and_sign_out_all(self):
         token, csrf = self.pair()
         other, _ = self.pair()
         st, _, body = self.request("GET", "/devices", cookie=token)
         self.assertEqual(st, 200)
-        self.assertIn("Sign out all devices", body.decode())
+        html = body.decode()
+        self.assertIn("Sign out all devices", html)
+        self.assertIn('<time class="lt" datetime="', html)  # shown in the browser's local time by devices.js
+        self.assertNotIn("window.confirm", self.request("GET", "/static/devices.js")[2].decode())
+        self.assertIn("Pair a phone", html)  # this request is from the Mac itself
         self.assertEqual(self.api("/api/devices/revoke-all", {}, None, None)[0], 401)
         self.assertEqual(self.api("/api/devices/revoke-all", {}, token, None)[0], 403)
         st, hd, data = self.request("POST", "/api/devices/revoke-all", json_body={}, cookie=token, csrf=csrf)

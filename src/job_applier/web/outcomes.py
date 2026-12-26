@@ -99,6 +99,10 @@ def short_date(iso: str, today: date | None = None) -> str:
     return f"{d:%b} {d.day}" + ("" if d.year == cur else f", {d.year}")
 
 
+def followup_text(iso: str, due: bool) -> str:
+    return f"Follow up {short_date(iso)}" + (" (due)" if due else "") if iso else ""
+
+
 def applied_fragment(rows: list[dict]) -> str:
     """The body of an 'Applied' page (put it inside views.layout). The stage <select> is wired by static/applied.js,
     which posts {"stage": ...} to /api/applied/<ref>/stage."""
@@ -109,11 +113,13 @@ def applied_fragment(rows: list[dict]) -> str:
         opts = "".join(f'<option{" selected" if n == r["stage"] else ""}>{escape(n)}</option>' for n, _ in STAGES)
         if r["stage"] not in dict(STAGES):
             opts = f'<option selected>{escape(r["stage"])}</option>' + opts
-        nudge = (f'<span class="{"warn" if r["due"] else "mut"} small">Follow up {escape(short_date(r["next_follow_up"]))}'
-                 f'{" (due)" if r["due"] else ""}</span>' if r["next_follow_up"] else "")
+        nudge = (f'<span class="fu {"warn" if r["due"] else "mut"} small" data-fu>{escape(followup_text(r["next_follow_up"], r["due"]))}</span>'
+                 if r["next_follow_up"] else '<span class="fu mut small" data-fu></span>')
         items.append(f'<li class="card"><div class="qb"><b>{escape(r["company"])}</b><span>{escape(r["title"])}</span>'
                      f'<span class="mut small">Applied {escape(short_date(r["submitted_at"]))}</span>{nudge}</div>'
-                     f'<select class="stagesel" data-ref="{escape(r["ref"])}" aria-label="Stage for {escape(r["company"])}">{opts}</select></li>')
+                     f'<div class="stagebox"><label class="small mut" for="st-{escape(r["ref"])}">Stage</label>'
+                     f'<select class="stagesel" id="st-{escape(r["ref"])}" data-ref="{escape(r["ref"])}" aria-label="Stage for {escape(r["company"])}">{opts}</select>'
+                     '<span class="actmsg stagemsg" role="status" aria-live="polite"></span></div></li>')
     return f'<h1 class="ph">Applied <small>{len(rows)}</small></h1><ul class="cards" id="applied">{"".join(items)}</ul>'
 
 
@@ -125,4 +131,7 @@ def handle_stage_post(db: Database, ref: str, body: dict, *, followup_days: int 
         return 400, {"ok": False, "message": str(e)}
     except ValueError as e:
         return 404, {"ok": False, "message": str(e)}
-    return 200, {"ok": True, "stage": stage_label(app.status), "next_follow_up": app.next_action_date}
+    nxt = "" if app.status in _CLOSED else app.next_action_date
+    due = bool(nxt and nxt <= date.today().isoformat())
+    return 200, {"ok": True, "stage": stage_label(app.status), "next_follow_up": app.next_action_date,
+                 "followup": followup_text(nxt, due), "due": due}

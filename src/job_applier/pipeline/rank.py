@@ -35,7 +35,8 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "priority_high": 10, "priority_mid": 5,
     "closing_soon": 5, "closing_days": 7,
     "penalty_per_flag": 5,
-    "band_high": 55, "band_medium": 30,
+    "band_high": 50, "band_medium": 34,  # fixed from the real score spread: Strong is about the top quarter, OK the next 40%
+    "why_max_chars": 46,  # one short line on the Board row (the full reason is in the details panel)
 }
 
 # "I" as a level is only a level when written as a capital I after a role word; keep that part case-sensitive.
@@ -48,7 +49,8 @@ _PRIORITY = {"P1": "high", "A": "high", "P2": "mid", "B": "mid"}
 class RankResult:
     score: int = 0
     band: str = "Low"  # High / Medium / Low: what the UI shows instead of a fake-precise number
-    why: str = ""
+    why: str = ""  # one short line that leads with what sets this role apart (fits the Board row)
+    why_full: str = ""  # the general reason, for the details panel
     parts: list[tuple[str, int]] = field(default_factory=list)  # (signal key, points) for tests and debugging
     closing_soon: bool = False
 
@@ -97,6 +99,28 @@ def _ago(days: int) -> str:
     return "posted today" if days <= 0 else "posted yesterday" if days == 1 else f"posted {days} days ago"
 
 
+def _skill_phrase(names: list[str]) -> str:
+    if not names:
+        return ""
+    if len(names) == 1:
+        return f"{names[0]} matches your resume"
+    return f"{names[0]}, {names[1]} match your resume"  # two names at most: the line stays short
+
+
+def _closes_phrase(days: int) -> str:
+    return "closes today" if days <= 0 else "closes tomorrow" if days == 1 else f"closes in {days} days"
+
+
+def _distinct_why(parts: list[str], limit: int) -> str:
+    """Whole pieces joined with commas while they fit in ``limit`` characters. Never cut mid-word, never an ellipsis."""
+    out = ""
+    for p in parts:
+        nxt = f"{out}, {p}" if out else p
+        if len(nxt) <= limit:
+            out = nxt
+    return (out[0].upper() + out[1:]) if out else ""
+
+
 def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags: Iterable[str] = (),
              priority: str = "", scorer: Callable[[Job], int] | None = None, now: datetime | None = None,
              weights: dict[str, float] | None = None) -> RankResult:
@@ -107,6 +131,7 @@ def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags:
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     pos: list[tuple[str, int, str]] = []  # (key, points, phrase)
+    matched: list[str] = []
 
     if early_career_title(job.title):
         pos.append(("early_career", int(w["early_career_title"]), "new-grad or entry-level title"))
@@ -126,6 +151,12 @@ def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags:
         pts = round(w["skills_max"] * min(raw, w["skills_saturation"]) / w["skills_saturation"])
         if pts > 0:
             pos.append(("skills", pts, "matches your skills" if pts >= w["skills_max"] / 2 else "some skills match"))
+        matcher = getattr(scorer, "matched", None)
+        if matcher is not None and pts > 0:
+            try:
+                matched = [str(x) for x in matcher(job)]
+            except Exception:  # noqa: BLE001 - a naming problem never breaks the ranking
+                matched = []
 
     age = _age_days(job, first_seen, now)
     if age is not None and age < w["recency_days"]:
@@ -153,11 +184,23 @@ def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags:
     why = ", ".join(t for _k, _p, t in top)
     if why:
         why = why[0].upper() + why[1:]
+    note = ""
     if penalties:
         note = "a note lowers it" if len(penalties) == 1 else "notes lower it"
         why = f"{why}; {note}" if why else note[0].upper() + note[1:]
+    distinct = [x for x in (_skill_phrase(matched), _closes_phrase(to_close) if closing else "",
+                            "priority company" if kind else "", "posted today" if age == 0 else "") if x]
+    lim = int(w["why_max_chars"])
+    room = lim - (len(note) + 2 if penalties else 0)  # keep room for "a note lowers it" when there is one
+    short = _distinct_why(distinct, room)
     parts = [(k, p) for k, p, _t in pos] + ([("penalty", -penalty)] if penalty else [])
-    return RankResult(score=score, band=band, why=why or "Nothing stands out", parts=parts, closing_soon=closing)
+    full = why or "Nothing stands out"
+    if not short:  # nothing sets it apart: the general reason, kept to whole phrases that fit
+        short = _distinct_why([t for _k, _p, t in top], room)
+    if penalties:
+        short = f"{short}; {note}" if short else note[0].upper() + note[1:]
+    short = short or full
+    return RankResult(score=score, band=band, why=short, why_full=full, parts=parts, closing_soon=closing)
 
 
 def rank_roles(roles: list[dict], *, hidden: set[str] | frozenset[str] = frozenset(), now: datetime | None = None,
@@ -176,6 +219,7 @@ def rank_roles(roles: list[dict], *, hidden: set[str] | frozenset[str] = frozens
         res = rank_job(st.job, first_seen=st.first_seen, years=r.get("years_n"), flags=r.get("flags") or (),
                        priority=(priorities or {}).get(r.get("company_id", ""), ""), scorer=scorer, now=now, weights=weights)
         r["rank_score"], r["rank_band"], r["why_rank"], r["closing_soon"] = res.score, res.band, res.why, res.closing_soon
+        r["why_rank_full"] = res.why_full
         out.append(r)
     out.sort(key=sort_key)
     return out

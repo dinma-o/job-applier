@@ -220,6 +220,7 @@ class Suggestion:
     count: int
     titles: list[str]
     text: str  # plain sentence for the owner
+    plain: str = ""  # the same idea in everyday words for the Rejected page ("" when the owner cannot act on it there)
 
 
 def _tokens(title: str) -> list[str]:
@@ -263,7 +264,9 @@ def suggest_rule_changes(db: Database, criteria: Criteria | None = None, *, min_
         titles = sorted(set(cands[p]))
         out.append(Suggestion("add_include", p, len(titles), titles[:3],
                               f"You rescued {len(titles)} titles containing '{p}'. Consider adding '{p}' to title_include "
-                              f"and title_weak (weak: the description must still show technical evidence)."))
+                              f"and title_weak (weak: the description must still show technical evidence).",
+                              plain=f"You've rescued {len(titles)} roles with '{p}' in the title. "
+                                    "Let these through when the job description is technical?"))
     for kind, code in (("narrow_exclude", "TITLE_EXCLUDED"), ("relax_technical", "NOT_TECHNICAL")):
         by_phrase: dict[str, list[str]] = {}
         for r in rows:

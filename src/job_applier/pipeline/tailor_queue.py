@@ -209,7 +209,10 @@ def select(db: Database, settings: Settings, *, limit: int, criteria: Criteria |
     pc = pace(db, settings, today)
     sel = Selection(pace=pc)
     budget = pc.remaining_today
+    hidden = db.hidden_ids()
     for s in eligible(db, criteria):
+        if s.job.job_id in hidden:
+            continue  # the owner hid it: never picked up on its own
         lab = label_of(db, s)
         if lab == QUEUED:
             continue

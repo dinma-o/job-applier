@@ -55,7 +55,10 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
     auto = settings.auto
     out = []
     rescued = db.rescued_ids()
+    hidden = db.hidden_ids()
     for s in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):
+        if s.job.job_id in hidden:
+            continue  # the owner hid it: never applied to on its own
         if not s.job.description_text.strip():
             continue  # never apply on a score made without the posting text
         if db.get_application(s.job.job_id):

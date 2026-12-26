@@ -282,6 +282,38 @@ class SubmitTests(ReviewBase):
         self.assertIn('id="ackpanel"', page)
         self.assertIn("data-ackid", page)
 
+    def test_ticks_come_before_submit_and_skip_is_apart_from_it(self):
+        j = self.ready()
+        page = self.request("GET", f"/review/{board.job_ref(j.job_id)}", cookie=self.token)[2].decode()
+        self.assertLess(page.index('id="ackpanel"'), page.index('id="submitbtn"'))
+        self.assertLess(page.index('id="submitbtn"'), page.index('id="skipbtn"'))
+        self.assertLess(page.index('id="submitbtn"'), page.index("What was filled"))  # the long table comes after the buttons
+        self.assertIn('id="submithint"', page)
+        self.assertIn("Submit unlocks when you have ticked every box above.", page)
+        self.assertIn('class="rvsum"', page)  # "Before you submit: 1 answer to check ..."
+        self.assertIn("1 answer to check", page)
+        self.assertNotIn("<script>", page)
+
+    def test_each_button_has_its_own_result_line_beside_it(self):
+        j = self.ready()
+        page = self.request("GET", f"/review/{board.job_ref(j.job_id)}", cookie=self.token)[2].decode()
+        self.assertIn('id="actmsg" role="status"', page)
+        self.assertIn('id="skipmsg" role="status"', page)
+        self.assertIn("/static/ui.js", page)
+        js = self.request("GET", "/static/review.js")[2].decode()
+        self.assertNotIn("window.confirm", js)
+        self.assertNotIn("alert(", js)
+        self.assertNotIn('"Refused."', js)
+
+    def test_a_greyed_submit_says_why_when_the_worker_is_off(self):
+        j = self.ready()
+        self.app.worker = None
+        page = self.request("GET", f"/review/{board.job_ref(j.job_id)}", cookie=self.token)[2].decode()
+        self.assertIn("Submit is off here: the app is in viewing-only mode.", page)
+        st, out = self.api(f"/api/review/{board.job_ref(j.job_id)}/hold", {}, self.token, self.csrf)
+        self.assertEqual(st, 503)
+        self.assertIn("viewing-only", out["message"])
+
     def test_recheck_route_needs_auth_and_csrf_and_calls_the_worker(self):
         j = self.ready()
         path = f"/api/review/{board.job_ref(j.job_id)}/recheck"

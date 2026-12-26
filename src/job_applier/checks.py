@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - not on Windows
     fcntl = None
 
 from .db import Database
-from .models import AtsType, LinkStatus
+from .models import AtsType, Company, LinkStatus, Stage
 from .netcheck import DNS_MARKERS
 from .textutil import slugify
 
@@ -413,10 +413,10 @@ def _read_json(path: Path) -> dict | None:
 
 
 @contextlib.contextmanager
-def _guard(data_dir: Path):
+def _guard(data_dir: Path, name: str | None = None):
     """Short exclusive section (flock on a sidecar file) so that "is this lock stale?" + "remove it" + "create a new
     one" happen as one step: two starters can never both conclude the lock is stale and both win."""
-    p = _path(data_dir, LOCK_NAME + ".guard")
+    p = _path(data_dir, name or LOCK_NAME + ".guard")
     p.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -838,6 +838,11 @@ def _records(text: str) -> list[tuple[list[str], str]]:
 
 
 def _edit_sheet(path: Path, company_id: str, columns: tuple[str, ...], value: str, tag: str) -> bool:
+    with _guard(path.parent, f".{path.name}.guard"):  # one writer at a time: read, change, replace
+        return _edit_sheet_unlocked(path, company_id, columns, value, tag)
+
+
+def _edit_sheet_unlocked(path: Path, company_id: str, columns: tuple[str, ...], value: str, tag: str) -> bool:
     """Change one cell of the company's row, byte for byte everywhere else: BOM, line endings, quoting and every other
     field stay as the owner had them. A copy of the file as it was is kept as ``<name>.bak-before-<tag>-<date>``."""
     if path.suffix.lower() != ".csv" or not path.is_file():
@@ -857,7 +862,7 @@ def _edit_sheet(path: Path, company_id: str, columns: tuple[str, ...], value: st
     hit = False
     pieces = [recs[0][1]]
     for row, rawrec in recs[1:]:
-        if len(row) > max(ci, ui) and slugify(row[ci].strip()) == company_id:
+        if len(row) > max(ci, ui) and company_id_for(row[ci].strip()) == company_id:
             hit = True
             body = rawrec.rstrip("\r\n")
             eol = rawrec[len(body):]
@@ -925,6 +930,17 @@ def exit_company(db: Database, settings, company_id: str, action: str, *, now: d
             log.warning("could not update the company sheet: %s", type(e).__name__)
         db.upsert_company(replace(c, active=False))
         return True, "No longer tracked." if sheet else "No longer tracked. " + SHEET_NOTE
+    if action == "unsnooze":  # the Undo for Snooze: an expired snooze is no snooze
+        db.snooze_company(company_id, "1970-01-01T00:00:00")
+        return True, "Back on your list."
+    if action == "restart":  # the Undo for Stop tracking
+        sheet = False
+        try:
+            sheet = update_sheet_active(settings.path(settings.paths.companies_source), company_id, True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not update the company sheet: %s", type(e).__name__)
+        db.upsert_company(replace(c, active=True))
+        return True, "Tracked again." if sheet else "Tracked again. " + SHEET_NOTE
     if action == "manual":
         from . import manual_only
 
@@ -961,6 +977,210 @@ def probe_link(db: Database, settings, company_id: str, url: str, *, http=None, 
     except Exception as e:  # noqa: BLE001
         log.info("link test failed: %s", type(e).__name__)
         return {"ok": False, "found": 0}
+
+
+# ------------------------------------------------------------------------------------------ adding a company
+
+ADD_NAME_MAX = 80
+ADD_SOURCE = "Added in the app"
+
+
+def clean_name(raw) -> str | None:
+    """A company name safe to store and show: one line, 2 to 80 characters, no control characters. None when unusable."""
+    name = " ".join(str(raw or "").split())
+    if len(name) < 2 or len(name) > ADD_NAME_MAX or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return None
+    if sum(c.isalnum() for c in name) < 2:  # "!!" has nothing to call a company by; "日本" is fine (letters count)
+        return None
+    return name
+
+
+def company_id_for(name: str) -> str:
+    """The id a company added here gets. Latin names slug as before; a name whose letters do not survive an ASCII slug
+    ("日本", "Acme 日本") gets a short hash on the end so it never collides with another such name."""
+    import hashlib
+    import unicodedata
+
+    base = slugify(name)
+    ascii_part = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    if sum(c.isalnum() for c in name) > sum(c.isalnum() for c in ascii_part) or base == "unnamed":
+        base = f"{base}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
+    return base
+
+
+def find_duplicate(db: Database, settings, name: str, url: str) -> dict | None:
+    """The company this name or link already belongs to, or None. {'kind': tracked | stopped | manual | removed,
+    'name', 'company_id', 'detail'}. Looks at the database, the manual-only list and the removed list."""
+    from . import manual_only
+    from .sheets.dedupe import board_key, name_key
+
+    want = name_key(name)
+    cid = company_id_for(name)
+    bkey, is_ats = board_key(url) if url else ("", False)
+    for c in db.list_companies(active_only=False):
+        same_name = c.company_id == cid or (want and name_key(c.name) == want)
+        same_board = bool(is_ats and bkey and c.careers_url and board_key(c.careers_url) == (bkey, True))
+        if same_name or same_board:
+            return {"kind": "tracked" if c.active else "stopped", "name": c.name, "company_id": c.company_id, "detail": ""}
+    try:  # a company already on the sheet but not imported yet counts too
+        from .sheets.sync import read_company_rows
+
+        path = settings.path(settings.paths.companies_source)
+        for r in (read_company_rows(path) if path.is_file() else []):
+            rn = r.get("name", "")
+            if rn and (company_id_for(rn) == cid or (want and name_key(rn) == want)):
+                return {"kind": "tracked", "name": rn, "company_id": company_id_for(rn), "detail": ""}
+    except Exception as e:  # noqa: BLE001 - an unreadable sheet must not block an add
+        log.info("could not read the company sheet for the duplicate check: %s", type(e).__name__)
+    for kind, rows, note in (("manual", manual_only.load_manual_only(settings.path(settings.paths.manual_only)), "note"),
+                             ("removed", manual_only.load_removed(settings.path(settings.paths.removed_companies)), "reason")):
+        for r in rows:
+            if company_id_for(r["company"]) == cid or (want and name_key(r["company"]) == want):
+                return {"kind": kind, "name": r["company"], "company_id": company_id_for(r["company"]), "detail": r.get(note, "")}
+    return None
+
+
+def duplicate_message(dup: dict) -> str:
+    n = dup["name"]
+    return {"tracked": f"{n} is already tracked. If its link is wrong, fix it from the Needs you page.",
+            "stopped": f"You stopped tracking {n}. It stays off until you change that in your company sheet.",
+            "manual": f"{n} is on your manual-only list (apply by email or contact page), so it is not added.",
+            "removed": f"{n} was removed from your sheet on purpose" + (f" ({dup['detail']})" if dup.get("detail") else "") + ", so it is not added."
+            }.get(dup["kind"], f"{n} is already known.")
+
+
+def preview_company(db: Database, settings, criteria, name: str, url: str, *, http=None, fetcher_for=None,
+                    timeout: float = 90.0, now: datetime | None = None) -> dict:
+    """Test a new company before saving anything: {'ok', 'found', 'passing', 'samples', 'name', 'url', 'ats',
+    'duplicate', 'message'}. Goes through the same URL checks and fetcher as Fix link. Never writes, never raises."""
+    out: dict = {"ok": False, "found": 0, "passing": 0, "samples": [], "name": "", "url": "", "ats": "", "duplicate": None,
+                 "message": ""}
+    try:
+        nm = clean_name(name)
+        if nm is None:
+            out["message"] = f"Type the company name (2 to {ADD_NAME_MAX} characters)."
+            return out
+        out["name"] = nm
+        clean = clean_url(url)
+        if clean is None or not resolves_public(clean):
+            out["message"] = "That does not look like a web address. Paste a link that starts with http:// or https://."
+            return out
+        out["url"] = clean
+        dup = find_duplicate(db, settings, nm, clean)
+        if dup:
+            out["duplicate"] = dup
+            out["message"] = duplicate_message(dup)
+            return out
+        from .discovery.detect import detect_from_url
+        from .fetchers.registry import get_fetcher
+        from .net import HttpClient
+        from .pipeline.filter import evaluate
+        from .pipeline.ingest import _call_with_timeout
+        from .textutil import clean_title
+
+        ats, cfg = detect_from_url(clean)
+        out["ats"] = ats.value
+        trial = Company(company_id=company_id_for(nm), name=nm, careers_url=clean, ats_type=ats, ats_config=dict(cfg))
+        fetcher = (fetcher_for or get_fetcher)(trial.ats_type)
+        if fetcher is None:
+            out["message"] = "The app cannot read that kind of page yet."
+            return out
+        if http is None:
+            h = settings.http
+            http = HttpClient(timeout=h.timeout, retries=0, min_interval_per_host=h.min_interval_per_host)
+        jobs = _call_with_timeout(lambda: fetcher.fetch(trial, http, search_terms=[]), timeout)
+        now = now or datetime.now(timezone.utc)
+        passing = [j for j in jobs if evaluate(j, criteria, now=now)[0] != Stage.FILTERED_OUT]
+        out.update(ok=True, found=len(jobs), passing=len(passing), samples=[clean_title(j.title)[:90] for j in passing[:3]])
+        out["message"] = f"Found {len(jobs)} {'opening' if len(jobs) == 1 else 'openings'}, {len(passing)} pass your rules."
+    except Exception as e:  # noqa: BLE001
+        log.info("company test failed: %s", type(e).__name__)
+        out.update(ok=False, found=0, passing=0, samples=[])
+        out["message"] = "The app could not read that page. Check the link and try again."
+    return out
+
+
+def _append_sheet_row(path: Path, values: dict[str, str], tag: str = "add") -> bool:
+    with _guard(path.parent, f".{path.name}.guard"):  # one writer at a time: read, change, replace
+        return _append_sheet_row_unlocked(path, values, tag)
+
+
+def _append_sheet_row_unlocked(path: Path, values: dict[str, str], tag: str = "add") -> bool:
+    """Add one row to the end of the company sheet (CSV only), byte for byte everywhere else: BOM, line endings and
+    quoting of the existing rows stay as they were, and a copy is kept as ``<name>.bak-before-<tag>-<date>``.
+    ``values`` is keyed by canonical field (name, careers_url, source, active, ...); columns the sheet has but the values
+    lack stay empty. False when the file is not a CSV, is missing, or has no name or link column."""
+    from .sheets.safety import escape_cell
+    from .sheets.sync import _ALIASES
+
+    if path.suffix.lower() != ".csv" or not path.is_file():
+        return False
+    raw = path.read_bytes()
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
+    recs = _records(text)
+    if not recs or not recs[0][0]:
+        return False
+    head = [_ALIASES.get(_norm_header(h), "") for h in recs[0][0]]
+    if "name" not in head or "careers_url" not in head:
+        return False
+    eol = next((r[len(r.rstrip("\r\n")):] for _, r in recs if r.rstrip("\r\n") != r), "\n")
+    cells = []
+    for canon in head:
+        v = str(escape_cell(values.get(canon, "")) if canon else "")
+        cells.append('"' + v.replace('"', '""') + '"' if any(c in v for c in ',"\r\n') else v)
+    line = ",".join(cells) + eol
+    if not text.endswith(("\n", "\r")):
+        text += eol
+    bak = path.with_name(f"{path.name}.bak-before-{tag}-{datetime.now().strftime('%Y%m%d')}")
+    if not bak.exists():
+        shutil.copy2(path, bak)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((b"\xef\xbb\xbf" if bom else b"") + (text + line).encode("utf-8"))
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink(Path(tmp))
+        raise
+    return True
+
+
+def _norm_header(h: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", h.lower())
+
+
+def add_company(db: Database, settings, name: str, url: str) -> tuple[bool, str, str, bool]:
+    """Save a new company: one row in the company sheet (when it is a CSV) and the companies table, active, never fetched.
+    (ok, message, company_id, sheet_updated). Refuses a duplicate, a bad name and a bad or private link."""
+    with _guard(settings.data_dir, "company-add.guard"):  # two adds at once: the second sees the first and is refused
+        return _add_company(db, settings, name, url)
+
+
+def _add_company(db: Database, settings, name: str, url: str) -> tuple[bool, str, str, bool]:
+    nm = clean_name(name)
+    if nm is None:
+        return False, f"Type the company name (2 to {ADD_NAME_MAX} characters).", "", False
+    clean = clean_url(url)
+    if clean is None or not resolves_public(clean):
+        return False, "That does not look like a web address. Paste a link that starts with http:// or https://.", "", False
+    dup = find_duplicate(db, settings, nm, clean)
+    if dup:
+        return False, duplicate_message(dup), dup["company_id"], False
+    from .discovery.detect import detect_from_url
+
+    ats, cfg = detect_from_url(clean)
+    cid = company_id_for(nm)
+    sheet = False
+    try:
+        sheet = _append_sheet_row(settings.path(settings.paths.companies_source),
+                                  {"name": nm, "careers_url": clean, "source": ADD_SOURCE, "active": "yes"})
+    except Exception as e:  # noqa: BLE001 - the database copy is still worth saving
+        log.warning("could not add to the company sheet: %s", type(e).__name__)
+    db.upsert_company(Company(company_id=cid, name=nm, careers_url=clean, ats_type=ats, ats_config=dict(cfg),
+                              source=ADD_SOURCE, active=True))
+    return True, "Saved.", cid, sheet
 
 
 def now_utc() -> datetime:

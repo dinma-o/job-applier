@@ -17,7 +17,7 @@ from .. import checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
-from . import auth, board, outcomes, plain, review, views
+from . import auth, board, staticfiles, outcomes, pages_add, pages_rejected, plain, review, views
 
 log = logging.getLogger("job_applier.web")
 
@@ -49,10 +49,15 @@ class App:
     audit: auth.AuditLog = field(default=None)  # type: ignore[assignment]
     criteria_loader: object = None
     prober: object = None  # tries a pasted careers link (checks.probe_link by default); tests swap in a fake
+    previewer: object = None  # tests a new company's link (checks.preview_company by default); tests swap in a fake
     probes: dict = field(default_factory=dict)  # test id -> {"state", "ok", "found", "at"}; pruned after an hour
     probe_slots: object = field(default_factory=lambda: threading.BoundedSemaphore(2))  # at most 2 link tests at once
 
+    static: object = None  # staticfiles.Snapshot, read once at start
+
     def __post_init__(self):
+        self.static = staticfiles.Snapshot()
+        staticfiles.CURRENT = self.static
         self.pairing = self.pairing or auth.Pairing(self.data_dir)
         self.devices = self.devices or auth.DeviceStore(self.data_dir)
         self.audit = self.audit or auth.AuditLog(self.data_dir)
@@ -216,18 +221,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001 - never leak a traceback to the browser
             log.warning("web: %s on %s", type(e).__name__, method)
             try:
-                self._send(500, views.error_page("Something went wrong", "The app hit an error. Try again."))
+                if urlsplit(self.path).path.startswith("/api/"):  # the page's script shows this sentence next to the button
+                    return self._json(500, {"ok": False, "message": "The app hit a problem. Nothing was changed. Try again."})
+                self._send(500, views.error_page("Something went wrong", "The app hit a problem. Try again in a moment.", back=True))
             except Exception:  # noqa: BLE001
                 pass
 
     def _route(self, method: str) -> None:
         path = urlsplit(self.path).path
         if not self._host_ok():
-            return self._send(421, views.error_page("Wrong address", "Open the app at its own address."))
+            return self._send(421, views.error_page("Wrong address", "Open the app at its own address.", back=False))
         if method == "POST" and not self._origin_ok():
             log.warning("refused cross-site POST %s: origin=%r host=%r x-forwarded-host=%r", path,
                         self.headers.get("Origin"), self.headers.get("Host"), self.headers.get("X-Forwarded-Host"))
-            return self._send(403, views.error_page("Refused", "Cross-site request refused."))
+            return self._send(403, views.error_page("That was not sent from this app", "Open the app itself and try again."))
         if path.startswith("/static/") and method == "GET":
             return self._static(path[len("/static/"):])
         if path == "/pair":
@@ -239,15 +246,15 @@ class Handler(BaseHTTPRequestHandler):
         api = path.startswith("/api/")
         if dev is None:
             if api:
-                return self._json(401, {"error": "not paired"})
+                return self._json(401, {"ok": False, "error": "not paired", "message": "This device is no longer signed in. Pair it again."})
             return self._redirect("/pair") if method == "GET" else self._send(
-                401, views.error_page("Not paired", "Pair this device first at /pair."))
+                401, views.error_page("This device is not paired yet", "Pair it first on the pairing page.", back=False, pair=True))
         cookie = auth.cookie_header(self._token(), secure=self._secure())  # sliding 30-day expiry
         if method == "POST":
             sent = self.headers.get("X-CSRF-Token") or ""
             if not sent or not auth.hmac.compare_digest(sent, dev.csrf):
-                return self._json(403, {"error": "bad CSRF token"}, cookie) if api else self._send(
-                    403, views.error_page("Refused", "Missing or wrong CSRF token."), cookie=cookie)
+                return self._json(403, {"ok": False, "error": "bad CSRF token", "message": "This page is out of date. Reload it and try again."}, cookie) if api else self._send(
+                    403, views.error_page("Please reload the page", "This page is out of date. Reload it and try again."), cookie=cookie)
         self.dev, self.cookie = dev, cookie
         if method == "GET":
             return self._get(path)
@@ -256,26 +263,24 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ static and pairing
 
     def _static(self, name: str) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(css|js|webmanifest|png)", name) or ".." in name:
+        hit = self.app.static.get(name)  # from memory: the files as they were when the app started
+        if hit is None:
             return self._send(404, views.error_page("Not found", "No such file."))
-        f = STATIC_DIR / name
-        if not f.is_file():
-            return self._send(404, views.error_page("Not found", "No such file."))
-        self._send(200, f.read_bytes(), STATIC_TYPES[f.suffix])
+        self._send(200, hit[0], hit[1])
 
     def _pair(self, method: str) -> None:
         app = self.app
         if method == "GET":
-            return self._send(200, views.pair_page())
+            return self._send(200, views.pair_page(local=self._is_local()))
         if app.limiter.locked():
             app.audit.write("", "pair_locked")
-            return self._send(429, views.pair_page(f"Too many wrong codes. Try again in {app.limiter.seconds_left() // 60 + 1} minutes."))
+            return self._send(429, views.pair_page(f"Too many wrong codes. Try again in {app.limiter.seconds_left() // 60 + 1} minutes.", local=self._is_local()))
         form = parse_qs(self._body().decode(errors="replace"))
         code = (form.get("code") or [""])[0]
         if not app.pairing.consume(code):
             app.limiter.fail()
             app.audit.write("", "pair_fail")
-            return self._send(403, views.pair_page("That code is wrong or has expired."))
+            return self._send(403, views.pair_page("That code is wrong or has expired.", local=self._is_local()))
         app.limiter.success()
         dev_id, token = app.devices.add(auth.device_label(self.headers.get("User-Agent") or ""))
         app.audit.write(dev_id, "pair")
@@ -315,6 +320,10 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             res = app.probes.get((q.get("id") or [""])[0])
             return self._json(200 if res else 404, res or {"error": "no such test"}, self.cookie)
+        if path == "/api/companies/preview-status":
+            q = parse_qs(urlsplit(self.path).query)
+            res = app.probes.get((q.get("id") or [""])[0])
+            return self._json(200 if res else 404, res or {"message": "That test is gone. Check the link again."}, self.cookie)
         if path == "/api/checks/status":
             db = app.db()
             try:
@@ -332,10 +341,15 @@ class Handler(BaseHTTPRequestHandler):
             cn = board.counts(db, len(needs) + ch["link_n"])  # applications waiting on you + companies needing a new link
             cn["worker"] = worker
             cn["checks"] = ch
+            try:
+                cn["suggestions"] = len(db.lead_suggestions())  # shown on the Add-company entry only, never on Needs you
+            except Exception:  # noqa: BLE001
+                cn["suggestions"] = 0
             if path == "/":
                 cn["followups_due"] = sum(1 for r in outcomes.list_applications(db) if r["due"])
                 crit = app.criteria()
-                rows, d = board.board_rows(db, crit)
+                gu = app.settings.ingest.enrich_giveup_attempts
+                rows, d = board.board_rows(db, crit, scorer=board.profile_scorer(app.settings), giveup_attempts=gu)
                 try:
                     s = app.settings
                     manual_n = len(manual_only.load_manual_only(s.path(s.paths.manual_only)))
@@ -344,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
                 return page(views.board_page(rows, d, csrf=csrf, worker=worker, counts=cn,
                                              ov=board.overview(db, rows, d, manual_n), needs=needs, tl=board.timeline(db),
                                              max_years=getattr(crit, "max_required_years", 0),
-                                             name=getattr(app.settings.web, "greeting_name", "")))
+                                             name=getattr(app.settings.web, "greeting_name", ""), giveup_attempts=gu))
             if path == "/unconfirmed":
                 from .. import dashboard
                 return page(views.unconfirmed_page(dashboard.counted_roles(db, app.criteria()), csrf=csrf, counts=cn))
@@ -354,9 +368,17 @@ class Handler(BaseHTTPRequestHandler):
                 return page(views.needs_page(needs, csrf=csrf, counts=cn))
             if path == "/applied":
                 return page(views.layout("Applied", outcomes.applied_fragment(outcomes.list_applications(db)), csrf=csrf, counts=cn,
-                                         scripts=("applied.js",), active="/applied"))
+                                         scripts=("ui.js", "applied.js"), active="/applied"))
             if path == "/devices":
-                return page(views.devices_page(app.devices.list(), dev.id, csrf=csrf, counts=cn))
+                return page(views.devices_page(app.devices.list(), dev.id, csrf=csrf, counts=cn, local=self._is_local()))
+            if path == "/rejected":
+                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                return page(pages_rejected.page(db, app.criteria(), q, csrf=csrf, counts=cn))
+            if path == "/companies/add":
+                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                return page(pages_add.add_page(q.get("name", ""), q.get("url", ""), csrf=csrf, counts=cn))
+            if path == "/suggestions":
+                return page(pages_add.suggestions_page(db.lead_suggestions(), csrf=csrf, counts=cn))
             if path == "/review":
                 return page(views.review_page(board.review_rows(db, app.worker), csrf=csrf, counts=cn))
             m = re.fullmatch(r"/live/([0-9a-f]{8})", path)
@@ -529,6 +551,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, out, self.cookie)
             if path.startswith("/api/checks/"):
                 return self._checks_post(db, path, body)
+            if path in ("/api/hide", "/api/unhide"):  # a lasting Hide, keyed by job id (never touches picks)
+                done, refused = board.hide_refs(db, refs, hide=path == "/api/hide")
+                for r in done:
+                    app.audit.write(dev.id, path[5:], r)
+                return self._json(200, {"done": done, "refused": refused}, self.cookie)
             if path == "/api/unselect":
                 done, refused = board.unselect_refs(db, refs)
                 for r in done:
@@ -540,6 +567,30 @@ class Handler(BaseHTTPRequestHandler):
                 if out.get("ok"):
                     app.audit.write(dev.id, "stage", m.group(1))
                 return self._json(status, out, self.cookie)
+            if path in ("/api/rescue", "/api/rescue/undo"):
+                ref = body.get("ref") if isinstance(body.get("ref"), str) else ""
+                fn = pages_rejected.rescue_post if path == "/api/rescue" else pages_rejected.undo_post
+                status, out = fn(db, app.criteria(), ref)
+                if out.get("ok"):
+                    app.audit.write(dev.id, "rescue" if path == "/api/rescue" else "rescue_undo", ref)
+                return self._json(status, out, self.cookie)
+            if path in ("/api/rules/add", "/api/rules/undo"):
+                undo = path.endswith("undo")
+                status, out = pages_rejected.rule_post(
+                    db, app.settings.path(app.settings.paths.criteria), body.get("word"), undo=undo,
+                    open_db=app.db, load_criteria=app.criteria)
+                if out.get("ok"):
+                    app.audit.write(dev.id, "rule_undo" if undo else "rule_add", out.get("word", ""))
+                return self._json(status, out, self.cookie)
+            if path == "/api/suggestions/dismiss":
+                key = body.get("key") if isinstance(body.get("key"), str) else ""
+                if not any(x["name_key"] == key for x in db.lead_suggestions()):
+                    return self._json(404, {"ok": False, "message": "That suggestion is already gone. Reload the page."}, self.cookie)
+                db.dismiss_lead(key)
+                app.audit.write(dev.id, "lead_dismiss", key[:40])
+                return self._json(200, {"ok": True}, self.cookie)
+            if path in ("/api/companies/preview", "/api/companies/add"):
+                return self._company_post(db, path, body)
             if path == "/api/devices/revoke-all":
                 n = auth.revoke_all_devices(app.data_dir, dev.id)
                 return self._json(200, {"ok": True, "revoked": n, "go": "/pair"}, auth.clear_cookie_header(secure=self._secure()))
@@ -553,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
                 ref = body.get("ref") if isinstance(body.get("ref"), str) else ""
                 st = board.resolve_ref(db, ref)
                 if st is None:
-                    return self._json(404, {"ok": False, "message": "no such job"}, self.cookie)
+                    return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
                 if not any(w["id"] == st.job.job_id for w in handoff.list_waiting(app.data_dir)):
                     worker = app.worker
                     if worker is not None and worker.has_parked(st.job.job_id):  # type: ignore[attr-defined]
@@ -561,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
                             app.audit.write(dev.id, "continue", ref)
                             return self._json(200, {"ok": True, "message": "Opening the review.", "go": f"/review/{ref}"}, self.cookie)
                         return self._review_post(db, ref, "skip", {})
-                    return self._json(409, {"ok": False, "message": "not waiting at a step right now"}, self.cookie)
+                    return self._json(409, {"ok": False, "message": "This job is not waiting at a step right now."}, self.cookie)
                 if path == "/api/continue":
                     handoff.signal_resume(st.job.job_id, app.data_dir)
                 else:
@@ -570,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "message": "Sent."}, self.cookie)
         finally:
             db.close()
-        self._json(404, {"error": "no such endpoint"}, self.cookie)
+        self._json(404, {"ok": False, "error": "no such endpoint", "message": "The app does not know that action. Reload the page."}, self.cookie)
 
     def _checks_post(self, db: Database, path: str, body: dict) -> None:
         app, dev = self.app, self.dev
@@ -592,7 +643,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(asked, list):
                     ids = [i for i in dict.fromkeys(asked) if isinstance(i, str) and db.get_company(i)][:2000]
                     if not ids:
-                        return self._json(400, {"ok": False, "message": "no such company"}, self.cookie)
+                        return self._json(400, {"ok": False, "message": "That company is not there anymore. Reload the page."}, self.cookie)
                     waiting = [cooling[i] for i in ids if i in cooling]
                     ids = [i for i in ids if i not in cooling]
                     if not ids:
@@ -657,16 +708,82 @@ class Handler(BaseHTTPRequestHandler):
             if not sheet:  # an .xlsx (or a sheet without that row) cannot be edited here
                 note = checks.SHEET_NOTE + (" Checking it now." if started else " It will be checked in the next check.")
             return self._json(200, {"ok": True, "message": note, "started": started, "sheet": sheet}, self.cookie)
-        return self._json(404, {"error": "no such endpoint"}, self.cookie)
+        return self._json(404, {"ok": False, "error": "no such endpoint", "message": "The app does not know that action. Reload the page."}, self.cookie)
+
+    def _company_post(self, db: Database, path: str, body: dict) -> None:
+        """Test a new company's link, then save it. Saving needs a finished, successful test of the same name and link."""
+        app, dev = self.app, self.dev
+        name = checks.clean_name(body.get("name"))
+        url = checks.clean_url(body.get("url") if isinstance(body.get("url"), str) else "")
+        if name is None:
+            return self._json(400, {"ok": False, "message": f"Type the company name (2 to {checks.ADD_NAME_MAX} characters)."}, self.cookie)
+        if url is None or not checks.resolves_public(url):
+            return self._json(400, {"ok": False, "message": "That does not look like a web address. Paste a link that starts with http:// or https://."},
+                              self.cookie)
+        if path == "/api/companies/add":
+            # Take the test token first (pop is atomic): of two simultaneous saves only one gets the result.
+            res = app.probes.pop(body.get("test") if isinstance(body.get("test"), str) else "", None)
+            if not (res and res.get("state") == "done" and res.get("ok") and res.get("name") == name and res.get("url") == url):
+                return self._json(409, {"ok": False, "message": "Check the link first, then save."}, self.cookie)
+            ok, msg, cid, sheet = checks.add_company(db, app.settings, name, url)
+            if not ok:
+                return self._json(409, {"ok": False, "message": msg}, self.cookie)
+            try:
+                from ..sheets.dedupe import name_key
+                db.dismiss_lead(name_key(name))  # it is a tracked company now: drop it from Suggestions
+            except Exception:  # noqa: BLE001 - never fails a save
+                pass
+            app.audit.write(dev.id, "company_add", cid)
+            started, _ = checks.start_check(app.settings, "retry", [cid])
+            note = "Saved. Checking it now." if started else "Saved. It will be checked in the next check."
+            if not sheet:
+                note = checks.SHEET_NOTE.replace("or the next import will undo this.", "so it stays there.") + (
+                    " Checking it now." if started else " It will be checked in the next check.")
+            return self._json(200, {"ok": True, "message": note, "started": started, "sheet": sheet}, self.cookie)
+        dup = checks.find_duplicate(db, app.settings, name, url)
+        if dup:
+            return self._json(200, {"ok": False, "state": "done", "duplicate": dup["kind"], "message": checks.duplicate_message(dup)}, self.cookie)
+        checks.prune_probes(app.probes)
+        if not app.probe_slots.acquire(blocking=False):  # type: ignore[attr-defined]
+            return self._json(429, {"ok": False, "message": "Two links are already being tested. Wait a moment and try again."}, self.cookie)
+        tid = checks.secrets.token_hex(6)
+        app.probes[tid] = {"state": "running", "at": time.time()}
+        settings, data_dir, crit = app.settings, app.data_dir, app.criteria()
+        previewer = app.previewer or checks.preview_company
+
+        def work() -> None:
+            res: dict = {}
+            try:
+                pdb = Database(data_dir / "jobs.db")
+                try:
+                    res = previewer(pdb, settings, crit, name, url)
+                finally:
+                    pdb.close()
+            except Exception:  # noqa: BLE001
+                res = {}
+            finally:
+                app.probe_slots.release()  # type: ignore[attr-defined]
+            app.probes[tid] = {"state": "done", "ok": bool(res.get("ok")), "found": int(res.get("found", 0)),
+                               "passing": int(res.get("passing", 0)), "samples": [str(x) for x in res.get("samples", [])][:3],
+                               "message": str(res.get("message") or "The app could not read that page. Check the link and try again."),
+                               "name": name, "url": url, "at": time.time()}
+
+        try:
+            threading.Thread(target=work, name="company-test", daemon=True).start()
+        except Exception:  # noqa: BLE001
+            app.probe_slots.release()  # type: ignore[attr-defined]
+            app.probes.pop(tid, None)
+            return self._json(500, {"ok": False, "message": "Could not start the test. Try again."}, self.cookie)
+        return self._json(200, {"ok": True, "id": tid}, self.cookie)
 
     def _live_post(self, db: Database, ref: str, kind: str, body: dict) -> None:
         app, dev, worker = self.app, self.dev, self.app.worker
         st = board.resolve_ref(db, ref)
         if st is None:
-            return self._json(404, {"ok": False, "message": "no such job"}, self.cookie)
+            return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
         jid = st.job.job_id
         if worker is None or not worker.can_interact(jid):  # type: ignore[attr-defined]
-            return self._json(409, {"ok": False, "message": "not waiting at a step right now"}, self.cookie)
+            return self._json(409, {"ok": False, "message": "This job is not waiting at a step right now."}, self.cookie)
         args: dict = {}
         if kind == "click":
             try:
@@ -697,16 +814,16 @@ class Handler(BaseHTTPRequestHandler):
         app, dev, worker = self.app, self.dev, self.app.worker
         st = board.resolve_ref(db, ref)
         if st is None:
-            return self._json(404, {"ok": False, "message": "no such job"}, self.cookie)
+            return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
         jid = st.job.job_id
         if worker is None:
-            return self._json(503, {"ok": False, "message": "viewing only: the worker is off"}, self.cookie)
+            return self._json(503, {"ok": False, "message": "The app is in viewing-only mode, so nothing can be sent from here."}, self.cookie)
         key, _ = board.status_map(db).get(jid, (board.NEW, ""))
         parked = worker.has_parked(jid)  # type: ignore[attr-defined]
         if not (key == "ready_to_review" or (key == "needs_you" and parked) or (action not in ("submit", "recheck") and key == "held")):
             if action == "submit":
                 app.audit.write(dev.id, "submit_refused", ref + ":not_waiting")
-            return self._json(409, {"ok": False, "message": "this job is not waiting for review"}, self.cookie)
+            return self._json(409, {"ok": False, "message": "This job is not waiting for review anymore. Reload the page."}, self.cookie)
         ack = False
         if action == "submit" and not parked:  # nothing is open behind this review: refuse here, say what to do, log it honestly
             app.audit.write(dev.id, "submit_refused", ref + ":not_open")

@@ -1017,6 +1017,7 @@ def _daily(ctx, checks) -> int:
                       [f"{c}: {n} in a row" for c, n in empties]))
     _run_daily_score(ctx, extra)
     _run_sync(ctx)
+    _run_leads_weekly(ctx)
     _run_digest(ctx, since=started, extra=extra, email=False)
     _run_dashboard(ctx, notify=not finished_local)  # the finish alert already said it, locally
     _notify_iphone(ctx)
@@ -1882,6 +1883,54 @@ def cmd_account_forget(ctx: Context) -> int:
     return 0
 
 
+def _run_leads_weekly(ctx) -> None:
+    """Daily hook: once a week, when [leads] enabled and weekly are both true, read the public lead lists (suggestions
+    only). Never raises and prints at most one line."""
+    try:
+        from .leads import suggest
+
+        note = suggest.weekly_run(ctx.db, ctx.settings, ctx.criteria)
+        if note:
+            print(note)
+    except Exception as e:  # noqa: BLE001 - a lead list can never break the daily check
+        print(f"Lead lists skipped: {type(e).__name__}")
+
+
+def cmd_leads(ctx: Context) -> int:
+    """Public lead lists that only SUGGEST companies. Never adds one; the Add button on /suggestions does that."""
+    from .leads import suggest
+    from .sheets.dedupe import name_key
+
+    a = ctx.args
+    if a.leads_cmd == "fetch":
+        if not ctx.settings.leads.enabled:
+            print("Lead lists are off. Set [leads] enabled = true and add sources in config/settings.local.toml.")
+            return 1
+        if not ctx.settings.leads.sources:
+            print("No sources: add [leads] sources = [...] to config/settings.local.toml.")
+            return 1
+        r = suggest.fetch_leads(ctx.db, ctx.settings, ctx.criteria())
+        print(f"Read {r['read']} of {r['sources']} sources ({r['rows']} rows): {r['suggested']} suggestions. "
+              "Nothing was added to your company list.")
+        return 0
+    if a.leads_cmd == "list":
+        rows = ctx.db.lead_suggestions()
+        for r in rows:
+            print(f"{r['name']}: {r['reason']} [{r['ats'] or 'ats unknown'}] ({r['source']})")
+        if not rows:
+            print("No suggestions. Run `./run leads fetch` (needs [leads] enabled = true).")
+        return 0
+    if a.leads_cmd == "dismiss":
+        key = name_key(a.name)
+        if not key:
+            print("Give a company name.")
+            return 1
+        ctx.db.dismiss_lead(key)
+        print(f"Dismissed '{a.name}': it will not be suggested again.")
+        return 0
+    return 1
+
+
 def cmd_boards(ctx: Context) -> int:
     from .boards import repair
     from .boards.overrides import store_for_db
@@ -1984,6 +2033,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("account-forget", cmd_account_forget,
              "delete the saved login, saved session and consent for one host")
     sp.add_argument("host")
+    sp = add("leads", cmd_leads, "public lead lists that only suggest companies: fetch / list / dismiss (never adds one)")
+    lsub0 = sp.add_subparsers(dest="leads_cmd", required=True, metavar="<action>")
+    lsub0.add_parser("fetch", help="read the sources in [leads] sources (needs [leads] enabled = true; the only network step)")
+    lsub0.add_parser("list", help="show open suggestions")
+    lp0 = lsub0.add_parser("dismiss", help="never suggest this company again")
+    lp0.add_argument("name")
     sp = add("boards", cmd_boards, "self-heal job-board sources: list / repair / forget / import (never edits your sheet)")
     bsub = sp.add_subparsers(dest="boards_cmd", required=True, metavar="<action>")
     bsub.add_parser("list", help="overrides, recent unresolved attempts and hosts being left alone")

@@ -33,8 +33,14 @@
 
   /* ---------- starting, retrying, stopping ---------- */
   function start(mode, ids, btn) {
-    if ((mode === "daily" || mode === "full") && !window.confirm("Daily check: keep your Mac open and plugged in until it finishes. Start?")) return;
-    if (btn) btn.disabled = true;
+    if (mode === "daily" || mode === "full") {
+      window.JA.confirm("Daily check: keep your Mac open and plugged in until it finishes. Start?", "Start", "Not now").then(function (yes) { if (yes) go(mode, ids, btn); });
+      return;
+    }
+    go(mode, ids, btn);
+  }
+  function go(mode, ids, btn) {
+    if (btn) { btn.disabled = true; btn.dataset.busy = "Starting..."; }
     say("Starting...");
     post("/api/checks/start", {mode: mode, ids: ids}).then(function (j) {
       if (j.ok) { window.location.reload(); return; }
@@ -101,13 +107,16 @@
   /* ---------- snooze / stop tracking / manual-only ---------- */
   all("[data-exit]").forEach(function (b) {
     b.addEventListener("click", function () {
-      if (b.dataset.sure && !window.confirm(b.dataset.sure)) return;
       var row = b.closest(".fx");
-      b.disabled = true;
-      post("/api/checks/exit", {company_id: row.dataset.id, action: b.dataset.exit}).then(function (j) {
-        if (j.ok) { row.querySelector(".why").textContent = j.message; window.setTimeout(function () { window.location.reload(); }, j.message.length > 40 ? 6000 : 800); }
-        else { b.disabled = false; say(j.message || "Could not do that."); }
-      });
+      function run() {
+        b.disabled = true;
+        post("/api/checks/exit", {company_id: row.dataset.id, action: b.dataset.exit}).then(function (j) {
+          if (j.ok) { row.querySelector(".why").textContent = j.message; window.setTimeout(function () { window.location.reload(); }, j.message.length > 40 ? 6000 : 800); }
+          else { b.disabled = false; say(j.message || "Could not do that."); }
+        });
+      }
+      if (b.dataset.sure) window.JA.confirm(b.dataset.sure, "Yes, do it", "Not now").then(function (yes) { if (yes) run(); });
+      else run();
     });
   });
 

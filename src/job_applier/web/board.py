@@ -53,17 +53,40 @@ def _board_row(r: dict, status: dict) -> dict:
             "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "status": key,
             "message": plain.fix_pronoun(msg, r["company"]),
             "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
-            "intern": is_internship(r["state"].job), "maybe": r.get("maybe", "")}
+            "intern": is_internship(r["state"].job), "maybe": r.get("maybe", ""),
+            "rank": r.get("rank_score", -1), "band": BAND_WORDS.get(r.get("rank_band", ""), ""),
+            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "gave_up": bool(r.get("gave_up"))}
 
 
-def board_rows(db: Database, criteria) -> tuple[list[dict], dict]:
+BAND_WORDS = {"High": "Strong", "Medium": "OK"}  # Low shows nothing: a guide, never a verdict
+
+
+def profile_scorer(settings):
+    """The free profile pre-score as a callable, or None when there is no profile. Read in memory only."""
+    try:
+        from ..config import load_profile
+        from ..scoring.prescore import PreScorer
+        return PreScorer(load_profile(settings))
+    except Exception:  # noqa: BLE001 - no profile / unreadable: rank without the skills signal
+        return None
+
+
+def board_rows(db: Database, criteria, scorer=None, giveup_attempts: int = 4) -> tuple[list[dict], dict]:
     """The dashboard's counted live roles plus a status each. Returns (rows, the raw dashboard dict).
 
     The Maybe roles (provisional: location not confirmed / waiting for the description) are never in ``rows`` (so
     the All count is the dashboard's count); they come as ``d["maybe_rows"]``, same shape plus a plain ``maybe`` reason."""
-    d = dashboard.counted_roles(db, criteria)
+    d = dashboard.counted_roles(db, criteria, scorer=scorer)
     status = status_map(db)
+    try:
+        from ..pipeline.ingest import gave_up_ids
+        gave = gave_up_ids(db, giveup_attempts)
+    except Exception:  # noqa: BLE001
+        gave = set()
+    for r in d.get("maybe", []):
+        r["gave_up"] = r["job_id"] in gave
     d["maybe_rows"] = [_board_row(r, status) for r in d.get("maybe", [])]
+    d["hidden_rows"] = [_board_row(r, status) for r in d.get("hidden", [])]
     return [_board_row(r, status) for r in d["roles"]], d
 
 
@@ -85,12 +108,16 @@ def select_refs(db: Database, settings: Settings, criteria, refs: list[str],
     forced_refs = set(force or ())
     by_ref = {job_ref(s.job.job_id): s for s in db.list_jobs(open_only=False)}
     status = status_map(db)
+    hidden = db.hidden_ids()
     max_years = getattr(criteria, "max_required_years", 0)
     accepted, refused = [], []
     for ref in dict.fromkeys(refs):
         state = by_ref.get(ref)
         if state is None:
             refused.append({"ref": ref, "message": "no such job"})
+            continue
+        if state.job.job_id in hidden:
+            refused.append({"ref": ref, "message": "hidden by you"})
             continue
         cur = status.get(state.job.job_id, (NEW, ""))[0]
         if cur not in PICKABLE:
@@ -111,6 +138,28 @@ def select_refs(db: Database, settings: Settings, criteria, refs: list[str],
             db.select_job(state.job.job_id)
         accepted.append(ref)
     return accepted, refused
+
+
+def hide_refs(db: Database, refs: list[str], hide: bool = True) -> tuple[list[str], list[dict]]:
+    """Hide (or unhide) roles for good. Keyed by job id, so a re-fetch never brings them back. Never touches picks."""
+    by_ref = {job_ref(s.job.job_id): s for s in db.list_jobs(open_only=False)}
+    done, refused = [], []
+    statuses = status_map(db) if hide else {}  # once, not once per role
+    for ref in dict.fromkeys(refs):
+        state = by_ref.get(ref)
+        if state is None:
+            refused.append({"ref": ref, "message": "no such job"})
+            continue
+        if hide:
+            cur = statuses.get(state.job.job_id, (NEW, ""))[0]
+            if cur not in PICKABLE:
+                refused.append({"ref": ref, "message": f"already {label(cur)}"})
+                continue
+            db.hide_job(state.job.job_id, "hidden by you")
+        else:
+            db.unhide_job(state.job.job_id)
+        done.append(ref)
+    return done, refused
 
 
 def unselect_refs(db: Database, refs: list[str]) -> tuple[list[str], list[dict]]:
@@ -192,7 +241,20 @@ def checks_view(db: Database, data_dir, now: datetime | None = None) -> dict:
     st["running"] = checks.running(data_dir)
     st["battery"] = checks.battery() if st["running"] else None
     st["nocheck"] = no_check_today(db, now)
+    st["took"] = _took(db, st.get("run_id"))
     return st
+
+
+def _took(db: Database, run_id) -> str:
+    """'2 h 31 min' for the run the status describes (empty when its start or finish is unknown)."""
+    if not run_id:
+        return ""
+    r = db.conn.execute("SELECT started_at, finished_at FROM fetch_run_summaries WHERE id = ?", (run_id,)).fetchone()
+    a, b = (_utc(r["started_at"]), _utc(r["finished_at"])) if r else (None, None)
+    if a is None or b is None or b <= a:
+        return ""
+    m = round((b - a).total_seconds() / 60)
+    return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d} min"
 
 
 NOCHECK_HOUR = 10  # by this local hour a daily check should have started
@@ -302,9 +364,11 @@ def overview(db: Database, rows: list[dict], d: dict, manual_n: int | None = Non
         n_tech = db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND filter_code = 'NOT_TECHNICAL'").fetchone()[0]
         out["rules"] = {"pass": len(rows), "senior": n_old, "tech": n_tech}
         active = db.conn.execute("SELECT COUNT(*) FROM companies WHERE active = 1").fetchone()[0]
-        run = last_full_run(db, now)
-        if run:
-            out["cover"] = {"companies": active, "ok": run["ok"], "manual": manual_n}
+        from .. import checks
+        st = checks.status(db, now)  # the same run the banner and the sidebar describe
+        if st["state"] != "none":
+            ok = st["read"] if st["of"] else st["sum_read"]
+            out["cover"] = {"companies": active, "ok": ok, "manual": manual_n}
         else:
             batch, _s, _f = _batch_of(db)
             if batch:
