@@ -110,6 +110,9 @@ class PlanUnavailable(Exception):
 
 
 NOT_OPEN = "This form isn't open anymore; re-open it first."
+INTERRUPTED_MSG = "The form closed when the app restarted. Start it again to pick up where it left off."
+NO_FORM_LINE = "We couldn't find the application form on this page."
+LOST_LINE = "The form isn't open anymore. Start it again to pick up where it left off."
 REOPEN_LINE = "This form isn't open anymore. Re-open it to fill and review it again."
 
 PLAN_UNAVAILABLE = "The saved answers for this form could not be read, so nothing can be submitted. Hold this job and finish it yourself."

@@ -16,6 +16,24 @@
   }
   function say(t) { if (msg) msg.textContent = t; }
 
+  /* The page is gone (the app restarted, or it closed): swap to the one-line "Start again" state, no reload. */
+  function gone() {
+    fetch("/api/review/" + ref + "/state", {credentials: "same-origin", cache: "no-store"}).then(function (r) { return r.ok ? r.json() : {}; }).then(function (j) {
+      var lost = document.getElementById("lost"), line = document.getElementById("lostline");
+      if (j && j.reopen && !j.closed && lost) {
+        if (line && j.line) line.textContent = j.line;
+        root.hidden = true;
+        lost.hidden = false;
+      } else if (j && j.closed) {
+        root.textContent = "";
+        var p = document.createElement("p"); p.className = "warn"; p.textContent = "This posting has closed, so there is nothing to start again.";
+        root.appendChild(p);
+      } else {
+        status.textContent = "This job is no longer waiting. Go back to Needs you.";
+      }
+    }).catch(function () { status.textContent = "This job is no longer waiting. Go back to Needs you."; });
+  }
+
   function tick() {
     if (inflight || over) return;
     inflight = true;
@@ -28,7 +46,7 @@
           status.textContent = "";
         });
       }
-      if (r.status === 409) { over = true; status.textContent = "This job is no longer waiting. Go back to Needs you."; return; }
+      if (r.status === 409) { over = true; status.textContent = ""; gone(); return; }
       status.textContent = "Waiting for the Mac...";
     }).catch(function () { status.textContent = "Cannot reach the Mac."; })
       .then(function () { inflight = false; if (!over) timer = setTimeout(tick, 700); });

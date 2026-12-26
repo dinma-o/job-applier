@@ -16,9 +16,9 @@ from . import plain
 REF_LEN = 8
 NEW = "new"
 # a job in one of these states can be picked (again); everything else is already on its way
-PICKABLE = frozenset({NEW, "failed", "cancelled", "skipped", "needs_you"})
+PICKABLE = frozenset({NEW, "failed", "cancelled", "skipped", "needs_you", "interrupted"})
 LABELS = {"selected": "selected", "tailoring": "tailoring", "filling": "filling", "needs_you": "needs you",
-          "needs_human": "needs you", "ready_to_review": "ready to review", "submitted": "submitted",
+          "needs_human": "needs you", "interrupted": "stopped", "ready_to_review": "ready to review", "submitted": "submitted",
           "held": "held", "skipped": "skipped", "failed": "failed", "cancelled": NEW, NEW: NEW}
 
 
@@ -181,9 +181,36 @@ def unselect_refs(db: Database, refs: list[str]) -> tuple[list[str], list[dict]]
     return done, refused
 
 
+HANDOFF_STATES = frozenset({"needs_you", "needs_human", "interrupted"})
+
+
 def needs_reopen(status: str, worker, job_id: str) -> bool:
-    """A review with no parked page behind it: nothing is open, so it cannot be submitted until it is re-opened."""
-    return status == "ready_to_review" and worker is not None and not worker.has_parked(job_id)
+    """A job that should have a browser page but has none: nothing is open, so it cannot be reviewed, continued or
+    submitted until it is started again. A review needs its parked page; a hand-off (needs_you / needs_human) needs
+    a parked or waiting page; an interrupted job (A110) never has one."""
+    if worker is None:
+        return False
+    if status == "ready_to_review":
+        return not worker.has_parked(job_id)
+    if status in HANDOFF_STATES:
+        return not worker.can_interact(job_id)
+    return False
+
+
+def lost_kind(db: Database, job_id: str, status: str) -> str:
+    """Why a hand-off has no page: "noform" when the tool never found a form (a re-run would fail the same way, so
+    the owner is sent to the posting), else "lost" (a page that was open and is gone: Start again)."""
+    q = db.get_queue(job_id)
+    sel = db.get_selection(job_id)
+    if q is not None and q["status"] == "needs_human" and q["reason"] == "no_form" and (sel is None or sel["status"] == "needs_you"):
+        return "noform"
+    return "lost"
+
+
+def lost_line(status: str, message: str = "") -> str:
+    """The one plain line shown when a job has no page: the stored words after a restart, else the general line."""
+    from . import review
+    return message if status == "interrupted" and message else review.LOST_LINE
 
 
 def queue_rows(db: Database, worker=None) -> list[dict]:
@@ -202,7 +229,9 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
                     "title": st.job.title if st else r["job_id"], "status": r["status"],
                     "message": plain.fix_pronoun(r["message"], names[cid]),
                     "updated": r["updated_at"],
-                    "needs_reopen": needs_reopen(r["status"], worker, r["job_id"])})
+                    "needs_reopen": needs_reopen(r["status"], worker, r["job_id"]),
+                    "kind": lost_kind(db, r["job_id"], r["status"]) if r["status"] in HANDOFF_STATES else "",
+                    "url": (st.job.url if st else "") or ""})
     return out
 
 
@@ -357,7 +386,7 @@ def overview(db: Database, rows: list[dict], d: dict, manual_n: int | None = Non
     for r in sel:
         by[r["status"]] = by.get(r["status"], 0) + 1
     out["pipe"] = {"picked_week": len(picked_week), "selected": by.get("selected", 0),
-                   "tailoring": by.get("tailoring", 0) + by.get("filling", 0), "needs": by.get("needs_you", 0),
+                   "tailoring": by.get("tailoring", 0) + by.get("filling", 0), "needs": by.get("needs_you", 0) + by.get("interrupted", 0),
                    "review": by.get("ready_to_review", 0), "sent": by.get("submitted", 0)}
     try:
         n_old = db.conn.execute("SELECT COUNT(*) FROM jobs WHERE is_open = 1 AND filter_code LIKE 'YEARS_%'").fetchone()[0]
@@ -380,7 +409,7 @@ def overview(db: Database, rows: list[dict], d: dict, manual_n: int | None = Non
 
 
 _TL = {"selected": ("", "In queue"), "tailoring": ("now", "Tailoring resume and cover note"),
-       "filling": ("now", "Filling the form"), "needs_you": ("wait", "Waiting for you"),
+       "filling": ("now", "Filling the form"), "needs_you": ("wait", "Waiting for you"), "interrupted": ("wait", "Stopped; start it again"),
        "ready_to_review": ("ok", "Filled, ready to review"), "submitted": ("ok", "Submitted"),
        "held": ("", "On hold"), "failed": ("", "Did not finish"), "skipped": ("", "Skipped")}
 

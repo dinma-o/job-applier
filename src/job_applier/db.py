@@ -226,8 +226,8 @@ CREATE TABLE IF NOT EXISTS lead_dismissed (
 """
 
 # Jobs the owner picked in the web app. selected = waiting for the worker; the rest follow the work.
-SELECTION_STATUSES = ("selected", "tailoring", "filling", "needs_you", "ready_to_review", "submitted", "held",
-                      "skipped", "failed", "cancelled")
+SELECTION_STATUSES = ("selected", "tailoring", "filling", "needs_you", "interrupted", "ready_to_review", "submitted",
+                      "held", "skipped", "failed", "cancelled")  # interrupted: its page was lost (A110)
 SELECTION_ACTIVE = ("tailoring", "filling")  # the worker is on it right now
 
 _JOB_FIELDS = [f.name for f in fields(Job)]
@@ -435,7 +435,7 @@ class Database:
                 tx.execute("UPDATE apply_queue SET status='skipped', reason='posting_closed', detail=?, updated_at=? WHERE job_id=?",
                            (self.CLOSED_NOTE, now, r["job_id"]))
                 moved.add(r["job_id"])
-            for r in tx.execute(f"SELECT job_id FROM selections WHERE status IN ('selected','needs_you','ready_to_review') AND {closed}{scope}", args).fetchall():
+            for r in tx.execute(f"SELECT job_id FROM selections WHERE status IN ('selected','needs_you','interrupted','ready_to_review') AND {closed}{scope}", args).fetchall():
                 tx.execute("UPDATE selections SET status='skipped', message=?, updated_at=? WHERE job_id=?",
                            (self.CLOSED_NOTE, now, r["job_id"]))
                 moved.add(r["job_id"])

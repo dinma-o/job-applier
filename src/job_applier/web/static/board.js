@@ -47,11 +47,13 @@
   function say(t) { var m = $("msg"); if (m) m.textContent = t; }
   function show(el, on) { el.hidden = !on; }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
-  var LABEL = {needs_you: "needs you", needs_human: "needs you", ready_to_review: "ready to review", cancelled: "new"};
+  var LABEL = {needs_you: "needs you", needs_human: "needs you", interrupted: "stopped", ready_to_review: "ready to review", cancelled: "new"};
   function pillInto(cell, key, msg) {
     cell.textContent = "";
     var s = el("span", "st st-" + key, LABEL[key] || key.replace(/_/g, " ")); cell.appendChild(s);
     if (msg && key !== "new") cell.appendChild(el("small", "msg", msg));
+    var li = cell.closest ? cell.closest("li.job") : null;
+    if (key === "interrupted" && li) { var b = el("button", "primary js-again", "Start again"); b.type = "button"; b.dataset.ref = li.dataset.ref; cell.appendChild(b); }
   }
 
   function avatar(company) {
@@ -313,7 +315,7 @@
           var s = j.status[li.dataset.ref], key = s ? s[0] : "new";
           li.dataset.status = key;
           var c = li.querySelector(".pick");
-          if (c) { var ok = ["new", "failed", "skipped", "needs_you", "cancelled"].indexOf(key) >= 0; c.disabled = !ok; if (!ok) c.checked = false; }
+          if (c) { var ok = ["new", "failed", "skipped", "needs_you", "interrupted", "cancelled"].indexOf(key) >= 0; c.disabled = !ok; if (!ok) c.checked = false; }
           pillInto(li.querySelector(".stcell"), key, s ? s[1] : "");
         });
       }).catch(function () {});
@@ -322,10 +324,10 @@
     if (q) {
       fetch("/api/queue", {credentials: "same-origin"}).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
         if (!j) return;
-        var AT = {selected: 0, tailoring: 1, filling: 2, needs_you: 3, needs_human: 3, ready_to_review: 3, submitted: 4};
+        var AT = {selected: 0, tailoring: 1, filling: 2, needs_you: 3, needs_human: 3, interrupted: 3, ready_to_review: 3, submitted: 4};
         q.textContent = "";
         show($("qempty"), j.rows.length === 0);
-        var rank = {needs_you: 0, needs_human: 0, ready_to_review: 0, submitted: 2};
+        var rank = {needs_you: 0, needs_human: 0, interrupted: 0, ready_to_review: 0, submitted: 2};
         j.rows.sort(function (a, b) { return (rank[a.status] === undefined ? 1 : rank[a.status]) - (rank[b.status] === undefined ? 1 : rank[b.status]); });
         j.rows.forEach(function (r) {
           var li = el("li", "card qrow"); li.dataset.ref = r.ref;
@@ -333,17 +335,22 @@
           var qb = el("div", "qb"), top = el("div", "l1"); top.appendChild(el("span", "co", r.company + " ")); pillInto(top.appendChild(el("span")), r.status, "");
           qb.appendChild(top); qb.appendChild(el("b", "", r.title));
           var ol = el("ol", "steps"), at = AT[r.status] === undefined ? -1 : AT[r.status];
-          var wait = r.status === "needs_you" || r.status === "needs_human", fin = r.status === "ready_to_review" || r.status === "submitted";
-          var names = ["Selected", "Tailoring", "Filling", wait ? "Waiting for you" : r.status === "ready_to_review" ? "Ready to review" : "Review", "Sent"];
+          var wait = r.status === "needs_you" || r.status === "needs_human" || r.status === "interrupted", fin = r.status === "ready_to_review" || r.status === "submitted";
+          var names = ["Selected", "Tailoring", "Filling", r.status === "interrupted" ? "Stopped" : wait ? "Waiting for you" : r.status === "ready_to_review" ? "Ready to review" : "Review", "Sent"];
           names.forEach(function (n, i) {
             var l = el("li", i < at ? "done" : i === at ? "now" + (wait ? " wait" : fin ? " ok" : "") : "", n);
             if (i === at) l.setAttribute("aria-current", "step");
             ol.appendChild(l);
           });
-          qb.appendChild(ol); qb.appendChild(el("span", "mut small", r.message || ""));
+          var lost = r.needs_reopen && r.status !== "ready_to_review";  // a hand-off with no page: one line, Start again (A110)
+          var line = lost ? (r.status === "interrupted" && r.message ? r.message : "The form isn't open anymore. Start it again to pick up where it left off.") : (r.message || "");
+          qb.appendChild(ol); qb.appendChild(el("span", "mut small", line));
           var d = el("div", "btnrow");
-          if (r.status === "needs_you") { var a = el("a", "btn primary", "Open"); a.href = "/live/" + r.ref; d.appendChild(a); }
-          if (r.status === "ready_to_review") { var rv = el("a", "btn primary", r.needs_reopen ? "Re-open" : "Review"); rv.href = "/review/" + r.ref; d.appendChild(rv); }
+          if (lost) {
+            var sa = el("button", "primary js-again", "Start again"); sa.type = "button"; sa.dataset.ref = r.ref; d.appendChild(sa);
+            var sk = el("button", "ghost js-skipjob", "Skip"); sk.type = "button"; sk.dataset.ref = r.ref; d.appendChild(sk);
+          } else if (r.status === "needs_you") { var a = el("a", "btn primary", "Open"); a.href = "/live/" + r.ref; d.appendChild(a); }
+          if (!lost && r.status === "ready_to_review") { var rv = el("a", "btn primary", r.needs_reopen ? "Re-open" : "Review"); rv.href = "/review/" + r.ref; d.appendChild(rv); }
           if (r.status === "selected") { var b = el("button", "ghost js-cancel", "Cancel"); b.type = "button"; b.dataset.ref = r.ref; d.appendChild(b); }
           qb.appendChild(d); li.appendChild(qb); q.appendChild(li);
         });

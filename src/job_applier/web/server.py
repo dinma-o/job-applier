@@ -395,9 +395,26 @@ class Handler(BaseHTTPRequestHandler):
                 jid = st.job.job_id
                 row = next((w for w in handoff.list_waiting(app.data_dir) if w["id"] == jid), None)
                 live = app.worker is not None and app.worker.can_interact(jid)  # type: ignore[attr-defined]
-                if row is None and not live:
-                    return page(views.live_page(m.group(1), "", st.job.title, "", False, csrf=csrf, counts=cn))
                 company = self._company_name(db, st)
+                key, msg = board.status_map(db).get(jid, (board.NEW, ""))
+                # a hand-off row with no page behind it (the app was restarted) is not a live page; only a hand-off
+                # that no pick of the web app owns (a command-line run) keeps the old way
+                if row is not None and not live and db.get_selection(jid) is None and not board.needs_reopen(key, app.worker, jid):
+                    live = True
+                lost = not live and board.needs_reopen(key, app.worker, jid)
+                if not live and not st.is_open and key != "submitted":  # A107: a closed posting is not started again
+                    return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, "", False, csrf=csrf, counts=cn,
+                                                closed=True))
+                if lost:
+                    kind = board.lost_kind(db, jid, key)
+                    return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title,
+                                                review.NO_FORM_LINE if kind == "noform" else board.lost_line(key, msg), False,
+                                                csrf=csrf, counts=cn, lost=True, kind=kind, url=self._posting_url(st)))
+                if row is None and not live:
+                    if key in board.HANDOFF_STATES:  # viewing only: say what it is, offer nothing that cannot work
+                        return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, board.lost_line(key, msg), False,
+                                                    csrf=csrf, counts=cn, lost=True, viewonly=True))
+                    return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, "", False, csrf=csrf, counts=cn))
                 words = (plain.plain_reason(row["reason"], company, "", row["page_kind"]) if row
                          else (plain.fix_pronoun(self._sel_message(db, jid), company) or f"{plain.clean_company(company)} needs you"))
                 return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, words, True, csrf=csrf, counts=cn))
@@ -416,8 +433,10 @@ class Handler(BaseHTTPRequestHandler):
                 if st is None:
                     return self._json(404, {"error": "no such job"}, self.cookie)
                 key, msg = board.status_map(db).get(st.job.job_id, (board.NEW, ""))
+                reopen = board.needs_reopen(key, app.worker, st.job.job_id)
                 return self._json(200, {"status": key, "label": board.label(key), "message": plain.scrub(msg, 300),
-                                        "reopen": board.needs_reopen(key, app.worker, st.job.job_id)}, self.cookie)
+                                        "reopen": reopen, "closed": not st.is_open,
+                                        "line": board.lost_line(key, plain.scrub(msg, 300)) if reopen else ""}, self.cookie)
             if path == "/manual":
                 s = app.settings
                 try:
@@ -458,6 +477,22 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return None
 
+    def _live_waiting(self, db: Database) -> list[dict]:
+        """Hand-off rows that still have a page behind them. A row left by an app that was restarted (a pick of the
+        web app that the running worker has no page for) is not one (A110)."""
+        worker = self.app.worker
+        out = []
+        for w in handoff.list_waiting(self.app.data_dir):
+            if worker is not None and db.get_selection(w["id"]) is not None and not worker.can_interact(w["id"]):  # type: ignore[attr-defined]
+                continue
+            out.append(w)
+        return out
+
+    @staticmethod
+    def _posting_url(st) -> str:
+        from .. import dashboard
+        return dashboard.safe_url(st.job.url) if st is not None and st.job.url else ""
+
     def _needs(self, db: Database) -> list[dict]:
         """Jobs waiting on a human step: live hand-offs, picks marked needs_you, and parked queue rows. Plain words only."""
         seen: dict[str, dict] = {}
@@ -470,21 +505,31 @@ class Handler(BaseHTTPRequestHandler):
             seen[job_id] = {"ref": board.job_ref(job_id), "company": plain.clean_company(self._company_name(db, st)),
                             "title": st.job.title, "text": text, **extra}
 
-        for w in handoff.list_waiting(self.app.data_dir):
+        for w in self._live_waiting(db):
             hst = db.get_job(w["id"])
             hname = (self._company_name(db, hst) if hst else "") or w["company"]
             add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"]), waiting=True,
                 waited=w["minutes_waiting"], expires=w["minutes_left"])
-        for r in db.list_selections(["needs_you"]):
+        for r in db.list_selections(["needs_you", "interrupted"]):
             st = db.get_job(r["job_id"])
             name = self._company_name(db, st) if st else ""
-            add(r["job_id"], plain.fix_pronoun(plain.scrub(r["message"], 160), name) or f"{plain.clean_company(name)} needs you",
-                waited=self._minutes_since(r["updated_at"]))
+            lost = board.needs_reopen(r["status"], worker, r["job_id"]) or (r["status"] == "interrupted" and worker is None)
+            text = (board.lost_line(r["status"], r["message"]) if lost
+                    else plain.fix_pronoun(plain.scrub(r["message"], 160), name) or f"{plain.clean_company(name)} needs you")
+            kind = board.lost_kind(db, r["job_id"], r["status"]) if lost else ""
+            add(r["job_id"], review.NO_FORM_LINE if kind == "noform" else text, waited=self._minutes_since(r["updated_at"]),
+                **({"lost": True, "kind": kind, "url": self._posting_url(st)} if lost else {}))
         for q in db.list_queue(["needs_human"]):
             st = db.get_job(q["job_id"])
             name = self._company_name(db, st) if st else ""
-            add(q["job_id"], plain.plain_reason(q["reason"] or "", name, q["detail"] or ""),
-                waited=self._minutes_since(q["updated_at"]))
+            sel = db.get_selection(q["job_id"])
+            if sel is not None and sel["status"] not in ("needs_you", "interrupted"):
+                continue  # the pick has moved on (filling, review, skipped...): the pick's status is the truth
+            lost = board.needs_reopen("needs_human", worker, q["job_id"])
+            kind = board.lost_kind(db, q["job_id"], "needs_human") if lost else ""
+            words = review.NO_FORM_LINE if kind == "noform" else board.lost_line("needs_human")
+            add(q["job_id"], words if lost else plain.plain_reason(q["reason"] or "", name, q["detail"] or ""),
+                waited=self._minutes_since(q["updated_at"]), **({"lost": True, "kind": kind, "url": self._posting_url(st)} if lost else {}))
         return list(seen.values())
 
     # ------------------------------------------------------------ live view and review
@@ -608,18 +653,40 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip|recheck|reopen)", path)
             if m:
                 return self._review_post(db, m.group(1), m.group(2), body)
+            m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/applied", path)
+            if m:  # "Mark as applied": the owner applied by hand on the posting. Records it; submits nothing.
+                st = board.resolve_ref(db, m.group(1))
+                if st is None:
+                    return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
+                jid = st.job.job_id
+                key = board.status_map(db).get(jid, (board.NEW, ""))[0]
+                if key not in board.HANDOFF_STATES:
+                    return self._json(409, {"ok": False, "message": "This job is not waiting for you anymore. Reload the page."}, self.cookie)
+                from .. import tracker
+                from ..models import QueueStatus
+                tracker.mark_applied(db, jid, notes="marked applied by hand from Needs you")
+                if db.get_queue(jid) is not None:
+                    db.set_queue(jid, QueueStatus.SKIPPED, detail="you applied by hand")
+                if db.get_selection(jid) is not None:
+                    db.set_selection(jid, "submitted", "You applied by hand")
+                app.audit.write(dev.id, "marked_applied", m.group(1))
+                return self._json(200, {"ok": True, "message": "Marked as applied. It is in your Applied list."}, self.cookie)
             if path in ("/api/continue", "/api/skip"):
                 ref = body.get("ref") if isinstance(body.get("ref"), str) else ""
                 st = board.resolve_ref(db, ref)
                 if st is None:
                     return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
-                if not any(w["id"] == st.job.job_id for w in handoff.list_waiting(app.data_dir)):
+                if not any(w["id"] == st.job.job_id for w in self._live_waiting(db)):
                     worker = app.worker
                     if worker is not None and worker.has_parked(st.job.job_id):  # type: ignore[attr-defined]
                         if path == "/api/continue":  # the page is already parked: the next step is the review
                             app.audit.write(dev.id, "continue", ref)
                             return self._json(200, {"ok": True, "message": "Opening the review.", "go": f"/review/{ref}"}, self.cookie)
                         return self._review_post(db, ref, "skip", {})
+                    if board.needs_reopen(board.status_map(db).get(st.job.job_id, (board.NEW, ""))[0], worker, st.job.job_id):
+                        if path == "/api/skip":
+                            return self._review_post(db, ref, "skip", {})
+                        return self._json(409, {"ok": False, "reopen": True, "message": review.LOST_LINE}, self.cookie)
                     return self._json(409, {"ok": False, "message": "This job is not waiting at a step right now."}, self.cookie)
                 if path == "/api/continue":
                     handoff.signal_resume(st.job.job_id, app.data_dir)
@@ -854,7 +921,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"ok": False, "message": "The app is in viewing-only mode, so nothing can be sent from here."}, self.cookie)
         key, _ = board.status_map(db).get(jid, (board.NEW, ""))
         parked = worker.has_parked(jid)  # type: ignore[attr-defined]
-        if not (key == "ready_to_review" or (key == "needs_you" and parked) or (action not in ("submit", "recheck") and key == "held")):
+        lost = board.needs_reopen(key, worker, jid) and key in board.HANDOFF_STATES
+        if lost and action in ("reopen", "skip"):
+            pass  # a hand-off with no page: Start again (the worker refuses a closed posting in words), or Skip it (A110)
+        elif not (key == "ready_to_review" or (key == "needs_you" and parked) or (action not in ("submit", "recheck") and key == "held")):
             if action == "submit":
                 app.audit.write(dev.id, "submit_refused", ref + ":not_waiting")
             return self._json(409, {"ok": False, "message": "This job is not waiting for review anymore. Reload the page."}, self.cookie)

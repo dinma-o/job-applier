@@ -280,6 +280,10 @@ def _why(r: dict, max_years: int) -> str:
 _APPLY = {"direct": "Direct link to this posting", "general": "Company careers page (find the role there)", "none": "No link saved"}
 
 
+def _again_btn(r: dict) -> str:
+    return f'<button type="button" class="primary js-again" data-ref="{escape(r["ref"])}">Start again</button>'
+
+
 def _card(r: dict, max_years: int = 0, hidden: bool = False) -> str:
     text = " ".join((r["company"], r["title"], r["location"])).lower()
     url = dashboard.safe_url(r["url"]) if r["url"] else ""
@@ -321,7 +325,7 @@ def _card(r: dict, max_years: int = 0, hidden: bool = False) -> str:
             f'{box}{avatar(r["company"])}<div class="rt"><button type="button" class="rowtitle js-details">{escape(r["title"])}</button>{wline}'
             f'<span class="sub"><span class="cn">{escape(r["company"])}</span><span class="pl" title="{place}"> · {short}</span>'
             f'<span class="dt"> · {escape(posted or "date n/a")}</span></span>'
-            f'<span class="tags">{internship}{yrs}{flags}</span><span class="stcell">{pill(r["status"], r["message"])}</span></div>{when}'
+            f'<span class="tags">{internship}{yrs}{flags}</span><span class="stcell">{pill(r["status"], r["message"])}{_again_btn(r) if r["status"] == "interrupted" else ""}</span></div>{when}'
             f'<button type="button" class="unhide ghost" aria-label="Unhide {escape(r["title"])}">Unhide</button></li>')
 
 
@@ -545,10 +549,10 @@ def unconfirmed_page(d: dict, *, csrf: str, counts: dict | None = None) -> str:
 
 def _steps(status: str) -> str:
     """Five pastel pills: Selected > Tailoring > Filling > Waiting for you / Review > Sent."""
-    at = {"selected": 0, "tailoring": 1, "filling": 2, "needs_you": 3, "needs_human": 3, "ready_to_review": 3, "submitted": 4}.get(status, -1)
-    fourth = "Waiting for you" if status in ("needs_you", "needs_human") else "Ready to review" if status == "ready_to_review" else "Review"
+    at = {"selected": 0, "tailoring": 1, "filling": 2, "needs_you": 3, "needs_human": 3, "interrupted": 3, "ready_to_review": 3, "submitted": 4}.get(status, -1)
+    fourth = "Stopped" if status == "interrupted" else "Waiting for you" if status in ("needs_you", "needs_human") else "Ready to review" if status == "ready_to_review" else "Review"
     names = ("Selected", "Tailoring", "Filling", fourth, "Sent")
-    tone = " wait" if status in ("needs_you", "needs_human") else " ok" if status in ("ready_to_review", "submitted") else ""
+    tone = " wait" if status in ("needs_you", "needs_human", "interrupted") else " ok" if status in ("ready_to_review", "submitted") else ""
     return ('<ol class="steps" aria-label="Progress">' + "".join(
         f'<li class="{"done" if i < at else ("now" + tone) if i == at else ""}"'
         + (' aria-current="step"' if i == at else "") + f'>{n}</li>' for i, n in enumerate(names)) + "</ol>")
@@ -560,23 +564,30 @@ def queue_card(r: dict) -> str:
     extra = f'<a class="btn primary" href="/live/{escape(r["ref"])}">Open</a>' if r["status"] == "needs_you" else ""
     if r["status"] == "ready_to_review" and not r.get("needs_reopen"):
         extra = f'<a class="btn primary" href="/review/{escape(r["ref"])}">Review</a>'
-    if r.get("needs_reopen"):
+    if r["status"] == "interrupted":
+        extra = ""
+        r = {**r, "message": r["message"] or review_mod.INTERRUPTED_MSG}
+    if r.get("needs_reopen") and r["status"] == "ready_to_review":
         extra = f'<a class="btn primary" href="/review/{escape(r["ref"])}">Re-open</a>'
         r = {**r, "message": review_mod.REOPEN_LINE}
+    elif r.get("needs_reopen"):  # a hand-off with no page: one line, one button, Skip on the side (A110)
+        kind = r.get("kind") or "lost"
+        extra = _lost_buttons(escape(r["ref"]), kind, escape(dashboard.safe_url(r.get("url") or "")), "Skip")
+        r = {**r, "message": review_mod.NO_FORM_LINE if kind == "noform" else r["message"] if r["status"] == "interrupted" else review_mod.LOST_LINE}
     return (f'<li class="card qrow" data-ref="{escape(r["ref"])}">{avatar(r["company"])}<div class="qb"><div class="l1"><span class="co">{escape(r["company"])}</span> '
             f'{pill(r["status"])}</div><b>{escape(r["title"])}</b>{_steps(r["status"])}'
-            f'<span class="mut small">{escape(r["message"])}</span><div class="btnrow">{extra} {cancel}</div></div></li>')
+            f'<span class="mut small">{escape(r["message"])}</span><div class="btnrow">{extra} {cancel}</div><span class="mut small" data-again-msg role="status"></span></div></li>')
 
 
 def queue_page(rows: list[dict], *, csrf: str, worker: bool, counts: dict | None = None) -> str:
     note = "" if worker else '<p class="warn">Viewing only: the worker is off.</p>'
-    rows = sorted(rows, key=lambda r: 0 if r["status"] in ("needs_you", "needs_human", "ready_to_review") else 2 if r["status"] == "submitted" else 1)
+    rows = sorted(rows, key=lambda r: 0 if r["status"] in ("needs_you", "needs_human", "interrupted", "ready_to_review") else 2 if r["status"] == "submitted" else 1)
     rv = sum(1 for r in rows if r["status"] == "ready_to_review")
     top = f'<p class="needline"><a href="/review">{rv} to review</a></p>' if rv else ""
     empty = '<p class="mut empty" id="qempty"' + (" hidden" if rows else "") + '>Nothing selected. Pick jobs on the <a href="/">board</a>.</p>'
     return layout("Queue", f'<h1 class="ph">Queue</h1>{note}{top}{empty}'
                   f'<ul class="cards" id="queue" aria-live="polite">{"".join(queue_card(r) for r in rows)}</ul>',
-                  csrf=csrf, active="/queue", counts=counts)
+                  csrf=csrf, active="/queue", counts=counts, scripts=("ui.js", "again.js"))
 
 
 def _span(minutes: float) -> str:
@@ -664,7 +675,9 @@ def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> st
                 '<p class="sub2">Finish these so the app can carry on.</p>' + "".join(
             f'<div class="fx"><span class="ic2">{ICONS["lock"]}</span><div class="rt"><b>{escape(r["text"])}</b>'
             f'<span>{escape(r["company"])}: {escape(r["title"])}' + (f' · {escape(_waited(r))}' if _waited(r) else "") + '</span></div>'
-            f'<div class="acts"><a class="open" href="/live/{escape(r["ref"])}">Open</a>'
+            f'<div class="acts">'
+            + (_lost_buttons(escape(r["ref"]), r.get("kind") or "lost", escape(r.get("url") or ""), "Skip") if r.get("lost")
+               else f'<a class="open" href="/live/{escape(r["ref"])}">Open</a>')
             + (f'<button type="button" class="ghost js-signal" data-act="skip" data-ref="{escape(r["ref"])}">Skip</button>'
                if r.get("waiting") else "") + '</div></div>' for r in rows) + "</section>")
     else:
@@ -690,7 +703,7 @@ def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> st
     add = ('<p class="addrow"><a class="btn ghostlink" href="/companies/add">Add a company</a>'
            + (f' <a class="sugglink" href="/suggestions">{_plural(sug, "suggestion", "suggestions")}</a>' if sug else "") + "</p>")
     return layout("Needs you", f'<h1 class="ph">Needs you</h1>{sub}{add}{empty}{apps}{_unchecked(ch)}<p id="msg" role="status"></p>',
-                  csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "needs.js"))
+                  csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "needs.js"))
 
 
 def review_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:
@@ -703,12 +716,42 @@ def review_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> s
     return layout("Review", body, csrf=csrf, active="/review", counts=counts)
 
 
+def _lost_buttons(ref_e: str, kind: str, url: str, skip_label: str) -> str:
+    """No page: Start again is the one main button. When the tool never found a form (a re-run fails the same way)
+    the main action is the posting itself; Start again is then only a quiet option (A110)."""
+    if kind == "noform":
+        link = (f'<a class="btn primary" href="{escape(url)}" target="_blank" rel="noopener noreferrer">Open the posting</a> ' if url else "")
+        return (link + f'<button type="button" class="ghost js-applied" data-ref="{ref_e}">Mark as applied</button> '
+                f'<button type="button" class="ghost js-skipjob" data-ref="{ref_e}">{skip_label}</button> '
+                f'<button type="button" class="ghost js-again" data-ref="{ref_e}">Try again</button>')
+    return (f'<button type="button" class="primary js-again" data-ref="{ref_e}">Start again</button> '
+            f'<button type="button" class="ghost js-skipjob" data-ref="{ref_e}">{skip_label}</button>')
+
+
+def _again_block(ref_e: str, line: str, *, hidden: bool = False, kind: str = "lost", url: str = "") -> str:
+    """The one state of a job with no page: one plain line, one primary button, Skip as the quiet option (A110)."""
+    return (f'<div id="lost" class="lostbox"{" hidden" if hidden else ""}><p class="warn" id="lostline">{escape(line)}</p>'
+            f'<p class="btnrow">{_lost_buttons(ref_e, kind, url, "Skip this job")}</p>'
+            '<p id="lostmsg" role="status"></p></div>')
+
+
 def live_page(ref: str, company: str, title: str, reason: str, interactive: bool, *, csrf: str,
-              counts: dict | None = None) -> str:
+              counts: dict | None = None, lost: bool = False, closed: bool = False, viewonly: bool = False,
+              kind: str = "lost", url: str = "") -> str:
     ref_e = escape(ref)
+    if closed:
+        body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="warn">This posting has closed, so there is nothing to start again. It was removed from your lists.</p>'
+                '<p><a class="btn primary" href="/needs">Back to Needs you</a></p>')
+        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts)
+    if lost:  # nothing is parked: no live view, no typing, no keys, no Continue
+        block = (f'<p class="warn">{escape(reason)}</p><p class="warn">Viewing only: the worker is off, so it cannot be started from here.</p>'
+                 if viewonly else _again_block(ref_e, reason, kind=kind, url=url))
+        body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p>' + block
+                + '<p><a href="/needs">Back</a></p>')
+        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js"))
     if not interactive:
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="mut">This job is not waiting at a step right now.</p>'
-                '<p><a href="/needs">Back</a></p>')
+                '<p><a class="btn primary" href="/needs">Back to Needs you</a></p>')
         return layout("Live view", body, csrf=csrf, active="/needs", counts=counts)
     keys = "".join(f'<button type="button" class="ghost js-key" data-key="{k}">{t}</button>'
                    for k, t in (("Enter", "Enter"), ("Tab", "Tab"), ("Backspace", "Backspace"), ("ScrollUp", "Scroll up"),
@@ -723,8 +766,8 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
             f'<div class="keys">{keys}</div>'
             '<p class="btnrow"><button type="button" class="js-signal primary" data-act="continue" data-ref="' + ref_e + '">Continue</button> '
             f'<button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref_e}">Skip this job</button></p>'
-            '<p id="msg" role="status"></p></div><p><a href="/needs">Back</a></p>')
-    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("live.js",))
+            '<p id="msg" role="status"></p></div>' + _again_block(ref_e, review_mod.LOST_LINE, hidden=True) + '<p><a href="/needs">Back</a></p>')
+    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "live.js"))
 
 
 def review_detail_page(ref: str, company: str, title: str, view: dict, *, status: str, message: str, can_act: bool,

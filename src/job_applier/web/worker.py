@@ -45,6 +45,24 @@ CLOSED_MSG = "This posting has closed. It is no longer open on the company's boa
 LIVE_KINDS = frozenset({"frame", "click", "type", "key"})
 
 
+def reconcile_interrupted(db: Database, data_dir, keep: frozenset | set = frozenset()) -> list[str]:
+    """A job waiting at a hand-off (needs_you) whose browser page is gone, because the app that held it was restarted,
+    becomes 'interrupted' with a plain message. Nothing is deleted: the packet, tailored resume and answers stay, and
+    "Start again" re-fills from them. ``keep`` = jobs whose page really is open right now. Returns the job ids."""
+    moved = []
+    for row in db.list_selections(["needs_you"]):
+        if row["job_id"] not in keep:
+            db.set_selection(row["job_id"], "interrupted", review.INTERRUPTED_MSG)
+            moved.append(row["job_id"])
+    if moved:
+        try:
+            handoff_mod.expire_waiting(moved, data_dir)  # the old wait rows would still say the page is open
+        except Exception as e:  # noqa: BLE001 - never stops the start
+            log.warning("reconcile: could not end old waits: %s", type(e).__name__)
+        log.info("reconcile: %d job(s) lost their page and are marked interrupted", len(moved))
+    return moved
+
+
 @dataclass
 class Cmd:
     """A request from an HTTP thread. ``deadline`` (monotonic) lets the worker drop a live command nobody waits for."""
@@ -153,6 +171,7 @@ class Worker:
     def run(self) -> None:
         db = self.db = Database(self.settings.data_dir / "jobs.db")  # this thread's own connection
         try:
+            reconcile_interrupted(db, self.settings.data_dir, set(self.parked) | set(self.waiting))
             for row in db.list_selections(["tailoring", "filling"]):  # left over from a crash
                 db.set_selection(row["job_id"], "selected", "restarted; will run again")
             if db.list_selections(["selected"]):
@@ -425,6 +444,8 @@ class Worker:
         if cmd.kind == "reopen":
             if jid not in self.parked and not guard.posting_open(db, jid):
                 return self._posting_closed(db, jid)
+            if jid in self.waiting:  # a live hand-off page is open: nothing to start again
+                return {"ok": True, "message": "The form is already open. Open it from Needs you."}
             return self._reopen(jid)
         if cmd.kind == "submit":
             ack = bool(cmd.args.get("ack"))
@@ -519,7 +540,7 @@ class Worker:
         if jid not in self.reopen:
             self.reopen.append(jid)
         self.commands.put("start")
-        return {"ok": True, "message": "Reopening the form. It will be re-filled; review it again and type submit again."}
+        return {"ok": True, "message": "Starting it again. The form will be re-filled from your saved answers; review it again and type submit again."}
 
     def _refresh(self, jid: str) -> dict:
         """Refresh and re-check: re-read the parked page and make it the new baseline, telling the owner what moved."""

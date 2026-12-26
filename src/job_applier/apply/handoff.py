@@ -92,6 +92,20 @@ def signal_skip(job_id: str, data_dir: Path | str | None = None) -> Path:
     return p
 
 
+def expire_waiting(job_ids: list[str], data_dir: Path | str | None = None) -> int:
+    """End 'waiting' rows whose browser page no longer exists (the app that held it was restarted). Returns how many."""
+    if not job_ids:
+        return 0
+    conn = _connect(data_dir)
+    try:
+        cur = conn.execute(f"UPDATE handoff SET status = 'expired' WHERE status = 'waiting' AND job_id IN ({','.join('?' * len(job_ids))})",
+                           list(job_ids))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def list_waiting(data_dir: Path | str | None = None, now: datetime | None = None) -> list[dict]:
     """Waiting items: id (job id), company, reason, page_kind, minutes_left. Expired rows are not listed."""
     now = now or _utcnow()

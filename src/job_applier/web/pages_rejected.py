@@ -29,7 +29,7 @@ PLAIN = {
     "TITLE_EXCLUDED": ("Title has a word you excluded", ""),
     "NOT_TECHNICAL": ("Looks like a non-technical job", ""),
 }
-_ACTIVE_PICK = ("selected", "tailoring", "filling", "needs_you", "ready_to_review", "submitted")
+_ACTIVE_PICK = ("selected", "tailoring", "filling", "needs_you", "interrupted", "ready_to_review", "submitted")
 
 
 def window_start(window: str, now: datetime | None = None) -> datetime:
