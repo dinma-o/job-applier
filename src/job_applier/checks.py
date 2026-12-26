@@ -1108,45 +1108,104 @@ def _append_sheet_row(path: Path, values: dict[str, str], tag: str = "add") -> b
 
 
 def _append_sheet_row_unlocked(path: Path, values: dict[str, str], tag: str = "add") -> bool:
-    """Add one row to the end of the company sheet (CSV only), byte for byte everywhere else: BOM, line endings and
-    quoting of the existing rows stay as they were, and a copy is kept as ``<name>.bak-before-<tag>-<date>``.
-    ``values`` is keyed by canonical field (name, careers_url, source, active, ...); columns the sheet has but the values
-    lack stay empty. False when the file is not a CSV, is missing, or has no name or link column."""
-    from .sheets.safety import escape_cell
+    """Add one row to the end of the company sheet (see _append_sheet_rows_unlocked)."""
+    return _append_sheet_rows_unlocked(path, [values], tag)
+
+
+def _append_sheet_rows(path: Path, rows: list[dict[str, str]], tag: str = "add") -> bool:
+    with _guard(path.parent, f".{path.name}.guard"):
+        return _append_sheet_rows_unlocked(path, rows, tag)
+
+
+def _sheet_parts(path: Path):
+    """(bom, text, records, head, eol) of a CSV company sheet, or None when it is not one this app can edit."""
     from .sheets.sync import _ALIASES
 
     if path.suffix.lower() != ".csv" or not path.is_file():
-        return False
+        return None
     raw = path.read_bytes()
     bom = raw.startswith(b"\xef\xbb\xbf")
     text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
     recs = _records(text)
     if not recs or not recs[0][0]:
-        return False
+        return None
     head = [_ALIASES.get(_norm_header(h), "") for h in recs[0][0]]
     if "name" not in head or "careers_url" not in head:
-        return False
+        return None
     eol = next((r[len(r.rstrip("\r\n")):] for _, r in recs if r.rstrip("\r\n") != r), "\n")
-    cells = []
-    for canon in head:
-        v = str(escape_cell(values.get(canon, "")) if canon else "")
-        cells.append('"' + v.replace('"', '""') + '"' if any(c in v for c in ',"\r\n') else v)
-    line = ",".join(cells) + eol
-    if not text.endswith(("\n", "\r")):
-        text += eol
+    return bom, text, recs, head, eol
+
+
+def _replace_sheet(path: Path, bom: bool, text: str, tag: str) -> None:
+    """Keep one dated copy of the old file, then swap the new text in atomically."""
     bak = path.with_name(f"{path.name}.bak-before-{tag}-{datetime.now().strftime('%Y%m%d')}")
     if not bak.exists():
         shutil.copy2(path, bak)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write((b"\xef\xbb\xbf" if bom else b"") + (text + line).encode("utf-8"))
+            fh.write((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
         shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         _unlink(Path(tmp))
         raise
+
+
+def _sheet_line(head: list[str], values: dict[str, str], eol: str) -> str:
+    from .sheets.safety import escape_cell
+
+    cells = []
+    for canon in head:
+        v = str(escape_cell(values.get(canon, "")) if canon else "")
+        cells.append('"' + v.replace('"', '""') + '"' if any(c in v for c in ',"\r\n') else v)
+    return ",".join(cells) + eol
+
+
+def _append_sheet_rows_unlocked(path: Path, rows: list[dict[str, str]], tag: str = "add") -> bool:
+    """Add rows to the end of the company sheet (CSV only) in ONE atomic write, byte for byte everywhere else: BOM, line
+    endings and quoting of the existing rows stay as they were, and a copy is kept as ``<name>.bak-before-<tag>-<date>``.
+    Each value dict is keyed by canonical field (name, careers_url, source, active, ...); columns the sheet has but the values
+    lack stay empty. False when the file is not a CSV, is missing, or has no name or link column."""
+    parts = _sheet_parts(path)
+    if parts is None or not rows:
+        return False
+    bom, text, _recs, head, eol = parts
+    if not text.endswith(("\n", "\r")):
+        text += eol
+    _replace_sheet(path, bom, text + "".join(_sheet_line(head, v, eol) for v in rows), tag)
     return True
+
+
+def _remove_sheet_rows(path: Path, pairs: list[tuple[str, str]], tag: str = "undo-add") -> int:
+    with _guard(path.parent, f".{path.name}.guard"):
+        return _remove_sheet_rows_unlocked(path, pairs, tag)
+
+
+def _remove_sheet_rows_unlocked(path: Path, pairs: list[tuple[str, str]], tag: str = "undo-add") -> int:
+    """Delete the rows whose name AND careers link match one of ``pairs`` AND whose source is the app's own mark. Every other
+    byte stays. Returns how many rows went; 0 (and no write, no backup) when none matched or the file is not editable."""
+    from .sheets.safety import escape_cell
+
+    parts = _sheet_parts(path)
+    if parts is None:
+        return 0
+    bom, text, recs, head, _eol = parts
+    want = {(str(escape_cell(n)), str(escape_cell(u))) for n, u in pairs}
+    ni, ui = head.index("name"), head.index("careers_url")
+    si = head.index("source") if "source" in head else -1
+    kept, gone = [], 0
+    for i, (row, raw) in enumerate(recs):
+        hit = (i > 0 and len(row) > max(ni, ui) and (row[ni].strip(), row[ui].strip()) in want
+               and (si < 0 or (len(row) > si and row[si].strip() == ADD_SOURCE)))
+        if hit:
+            gone += 1
+        else:
+            kept.append(raw)
+    if not gone:
+        return 0
+    _replace_sheet(path, bom, "".join(kept), tag)
+    return gone
 
 
 def _norm_header(h: str) -> str:
@@ -1183,6 +1242,78 @@ def _add_company(db: Database, settings, name: str, url: str) -> tuple[bool, str
     db.upsert_company(Company(company_id=cid, name=nm, careers_url=clean, ats_type=ats, ats_config=dict(cfg),
                               source=ADD_SOURCE, active=True))
     return True, "Saved.", cid, sheet
+
+
+def add_companies_bulk(db: Database, settings, items: list[tuple[str, str, str]]) -> list[dict]:
+    """Save many tested companies at once. ``items`` is [(suggestion key, name, link)]. Everything is re-checked under the add
+    lock (name, link, private-address guard, duplicates, also between the items), then ONE atomic sheet append (one backup)
+    and the database rows. Returns one dict per item: {key, ok, cid, name, url, message}. Never raises."""
+    out: list[dict] = []
+    try:
+        with _guard(settings.data_dir, "company-add.guard"):
+            good: list[tuple[str, str, str, str]] = []
+            seen: list[tuple[str, str]] = []
+            for key, name, url in items:
+                nm, clean = clean_name(name), clean_url(url)
+                r = {"key": key, "ok": False, "cid": "", "name": nm or name, "url": clean or "", "message": "", "duplicate": False}
+                out.append(r)
+                if nm is None or clean is None or not resolves_public(clean):
+                    r["message"] = "That link could not be used."
+                    continue
+                from .sheets.dedupe import board_key, name_key
+
+                bk, ats_board = board_key(clean)
+                if any(name_key(nm) == k or (ats_board and bk and bk == b) for k, b in seen) or \
+                        any(company_id_for(nm) == g[1] for g in good):
+                    r.update(duplicate=True, message=f"{nm} is already in this batch.")
+                    continue
+                dup = find_duplicate(db, settings, nm, clean)
+                if dup:
+                    r.update(duplicate=True, message=duplicate_message(dup))
+                    continue
+                seen.append((name_key(nm), bk if ats_board else ""))
+                good.append((key, company_id_for(nm), nm, clean))
+                r.update(ok=True, cid=company_id_for(nm))
+            if not good:
+                return out
+            sheet = False
+            try:
+                sheet = _append_sheet_rows(settings.path(settings.paths.companies_source),
+                                           [{"name": nm, "careers_url": u, "source": ADD_SOURCE, "active": "yes"} for _k, _c, nm, u in good])
+            except Exception as e:  # noqa: BLE001 - the database copy is still worth saving
+                log.warning("could not add to the company sheet: %s", type(e).__name__)
+            from .discovery.detect import detect_from_url
+
+            for _k, cid, nm, u in good:
+                ats, cfg = detect_from_url(u)
+                db.upsert_company(Company(company_id=cid, name=nm, careers_url=u, ats_type=ats, ats_config=dict(cfg),
+                                          source=ADD_SOURCE, active=True))
+            for r in out:
+                if r["ok"]:
+                    r["sheet"] = sheet
+    except Exception as e:  # noqa: BLE001
+        log.warning("bulk add failed: %s", type(e).__name__)
+        for r in out:
+            if r.get("ok"):
+                r.update(ok=False, message="The app could not save this one. Nothing was changed for it.")
+    return out
+
+
+def remove_added_companies(db: Database, settings, items: list[tuple[str, str, str]]) -> dict:
+    """The batch Undo: ``items`` is [(company_id, name, link)] as saved by add_companies_bulk. Takes the rows out of the sheet
+    (one locked atomic edit, one backup) and the never-fetched companies out of the database. Returns counts."""
+    res = {"removed": 0, "kept": 0, "sheet_rows": 0}
+    with _guard(settings.data_dir, "company-add.guard"):
+        try:
+            res["sheet_rows"] = _remove_sheet_rows(settings.path(settings.paths.companies_source), [(n, u) for _c, n, u in items])
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not edit the company sheet: %s", type(e).__name__)
+        for cid, _n, _u in items:
+            if db.delete_unused_company(cid):
+                res["removed"] += 1
+            else:
+                res["kept"] += 1
+    return res
 
 
 def now_utc() -> datetime:

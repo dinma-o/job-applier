@@ -656,6 +656,22 @@ class Database:
             tx.execute("INSERT OR IGNORE INTO lead_dismissed (name_key, dismissed_at) VALUES (?,?)",
                        (name_key, now_iso()))
 
+    def undismiss_lead(self, name_key: str) -> None:
+        """Put a dismissed suggestion back (the batch Undo)."""
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM lead_dismissed WHERE name_key = ?", (name_key,))
+
+    def delete_unused_company(self, company_id: str) -> bool:
+        """Remove a company that has never been fetched (no jobs, no check history). False when it has any."""
+        with self.transaction() as tx:
+            for t in ("jobs", "fetch_runs", "fetch_company_results", "company_snoozes"):
+                try:
+                    if tx.execute(f"SELECT 1 FROM {t} WHERE company_id = ? LIMIT 1", (company_id,)).fetchone():
+                        return False
+                except Exception:  # noqa: BLE001 - a table this build does not have
+                    continue
+            return tx.execute("DELETE FROM companies WHERE company_id = ?", (company_id,)).rowcount > 0
+
     def dismissed_leads(self) -> set[str]:
         return {r["name_key"] for r in self.conn.execute("SELECT name_key FROM lead_dismissed")}
 

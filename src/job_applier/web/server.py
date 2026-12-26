@@ -13,7 +13,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .. import checks, config, manual_only
+from .. import bulk_add, checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
@@ -52,6 +52,8 @@ class App:
     previewer: object = None  # tests a new company's link (checks.preview_company by default); tests swap in a fake
     probes: dict = field(default_factory=dict)  # test id -> {"state", "ok", "found", "at"}; pruned after an hour
     probe_slots: object = field(default_factory=lambda: threading.BoundedSemaphore(2))  # at most 2 link tests at once
+
+    bulk: object = field(default_factory=bulk_add.BulkRunner)  # the Suggestions bulk-add jobs; tests swap in a faster one
 
     static: object = None  # staticfiles.Snapshot, read once at start
 
@@ -324,6 +326,10 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             res = app.probes.get((q.get("id") or [""])[0])
             return self._json(200 if res else 404, res or {"message": "That test is gone. Check the link again."}, self.cookie)
+        if path == "/api/suggestions/bulk-status":
+            q = parse_qs(urlsplit(self.path).query)
+            res = app.bulk.status((q.get("id") or [""])[0])  # type: ignore[attr-defined]
+            return self._json(200, res or {"state": "none"}, self.cookie)
         if path == "/api/checks/status":
             db = app.db()
             try:
@@ -589,6 +595,8 @@ class Handler(BaseHTTPRequestHandler):
                 db.dismiss_lead(key)
                 app.audit.write(dev.id, "lead_dismiss", key[:40])
                 return self._json(200, {"ok": True}, self.cookie)
+            if path in ("/api/suggestions/bulk-add", "/api/suggestions/bulk-undo"):
+                return self._bulk_post(db, path, body)
             if path in ("/api/companies/preview", "/api/companies/add"):
                 return self._company_post(db, path, body)
             if path == "/api/devices/revoke-all":
@@ -709,6 +717,32 @@ class Handler(BaseHTTPRequestHandler):
                 note = checks.SHEET_NOTE + (" Checking it now." if started else " It will be checked in the next check.")
             return self._json(200, {"ok": True, "message": note, "started": started, "sheet": sheet}, self.cookie)
         return self._json(404, {"ok": False, "error": "no such endpoint", "message": "The app does not know that action. Reload the page."}, self.cookie)
+
+    def _bulk_post(self, db: Database, path: str, body: dict) -> None:
+        """Bulk add from Suggestions: start a background batch (returns its id at once), or undo the last one."""
+        app, dev = self.app, self.dev
+        if path == "/api/suggestions/bulk-undo":
+            jid = body.get("id") if isinstance(body.get("id"), str) else ""
+            status, out = app.bulk.undo(db, app.settings, jid)  # type: ignore[attr-defined]
+            if out.get("ok"):
+                app.audit.write(dev.id, "company_add_bulk_undo", str(out.get("removed", 0)))
+            return self._json(status, out, self.cookie)
+        keys = body.get("keys")
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
+            return self._json(400, {"ok": False, "message": "Pick at least one company first."}, self.cookie)
+        if len(keys) > bulk_add.MAX_KEYS:
+            return self._json(400, {"ok": False, "message": f"Add at most {bulk_add.MAX_KEYS} companies at a time."}, self.cookie)
+        want = list(dict.fromkeys(keys))
+        have = {x["name_key"]: x for x in db.lead_suggestions()}
+        picked = [have[k] for k in want if k in have]  # the name and link come from the saved suggestion, never from the page
+        if not picked:
+            return self._json(404, {"ok": False, "message": "Those suggestions are already gone. Reload the page."}, self.cookie)
+        try:
+            jid = app.bulk.start(app.settings, app.db, app.criteria(), app.previewer or checks.preview_company, picked)  # type: ignore[attr-defined]
+        except bulk_add.Busy:
+            return self._json(409, {"ok": False, "message": "A batch is already running. Wait for it to finish."}, self.cookie)
+        app.audit.write(dev.id, "company_add_bulk", str(len(picked)))
+        return self._json(200, {"ok": True, "id": jid, "total": len(picked)}, self.cookie)
 
     def _company_post(self, db: Database, path: str, body: dict) -> None:
         """Test a new company's link, then save it. Saving needs a finished, successful test of the same name and link."""

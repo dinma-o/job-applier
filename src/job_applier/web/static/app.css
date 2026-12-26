@@ -466,3 +466,21 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
 
 /* phone: links in running text get a 44 px hit area */
 @media (max-width:520px){.needline a,.sugglink,.rj-title a{display:inline-block;padding:12px 2px;min-height:44px;box-sizing:border-box}}
+/* suggestions: bulk add */
+.sg-tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:.5rem 0;max-width:56rem}
+.sg-tools button,.sg-bar button,.sg-pick{min-height:44px}
+.sg-pick{display:inline-flex;align-items:center;justify-content:center;min-width:44px;cursor:pointer}
+.sg-pick input{width:22px;height:22px;margin:0;accent-color:var(--pink,#E8A0BF)}
+.sg-row{padding-left:6px}
+.sg-row.sg-unread{border-color:var(--warn)}
+.sg-live{margin:.4rem 0;font-weight:600;max-width:56rem}
+#sgsum{max-width:56rem}#sgsum .btnrow{margin:.4rem 0 0}
+.sg-bar{position:sticky;bottom:calc(84px + env(safe-area-inset-bottom));z-index:6;display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:var(--bg);border-top:1px solid var(--line);margin:.8rem -4px 0;padding:8px 4px 6px;max-width:58rem}
+.sg-bar[hidden]{display:none}
+@media (max-width:520px){.sg-bar button,.sg-tools button{flex:1 1 auto}.sg-row{gap:6px}}
+.sg-barlive{flex:1 1 100%;font-size:13px;font-weight:600}.sg-barlive:empty{display:none}
+@media (min-width:900px){.sg-bar{bottom:0}}
+@media (max-width:899px){.sg-bar{bottom:0;padding-bottom:calc(92px + env(safe-area-inset-bottom))}}  /* phone: the bar's background runs down behind the tab bar, so no rows show through */
+@media (min-width:521px){.sg-barlive{display:none}}
+@media (max-width:520px){body.sg-baron .sg-live{display:none}}
+#sgsum button{color:var(--onp);border-color:var(--onp);background:transparent}#sgsum button:disabled{opacity:.6}

@@ -41,14 +41,27 @@ def suggestions_page(items: list[dict], *, csrf: str, counts: dict | None = None
         sample = "; ".join(escape(str(x)[:80]) for x in (it.get("sample") or [])[:2] if isinstance(x, str))
         why = escape(it.get("reason") or "") or (f"{int(it.get('role_count') or 0)} roles" if it.get("role_count") else "")
         rows.append(
-            f'<li class="sg-row" data-key="{key}"><div class="sg-main"><b>{escape(it["name"])}</b>'
+            f'<li class="sg-row" data-key="{key}"><label class="sg-pick"><input type="checkbox" data-pick '
+            f'aria-label="Select {escape(it["name"])}"></label><div class="sg-main"><b>{escape(it["name"])}</b>'
             f'<span class="sub">{why}{(" · e.g. " + sample) if sample else ""}</span></div>'
             f'<div class="sg-act"><a class="btn primary" href="{escape(add)}">Add</a>'
             '<button type="button" class="ghost" data-dismiss>Dismiss</button><span class="sg-msg" role="status"></span></div></li>')
+    n = len(rows)
+    tools = (f'<div class="sg-tools" id="sgtools"><button type="button" class="ghost" data-act="all">Select all</button>'
+             '<button type="button" class="ghost" data-act="none">Select none</button>'
+             f'<button type="button" class="primary" data-act="addall">Add all ({n})</button></div>'
+             '<p class="sg-live" id="sglive" role="status" aria-live="polite" hidden></p>'
+             '<div class="aresult good" id="sgsum" hidden></div>') if rows else ""
+    bar = ('<div class="sg-bar" id="sgbar" hidden><span class="sg-barlive" id="sgbarlive"></span>'
+           '<button type="button" class="primary" data-act="addsel">Add selected (0)</button>'
+           f'<button type="button" class="ghost" data-act="addall">Add all ({n})</button>'
+           '<button type="button" class="ghost" data-act="none">Select none</button></div>') if rows else ""
     body = ('<h1 class="ph">Suggested companies</h1>'
-            '<p class="mut">Found in public lists of Canadian new-grad jobs. Nothing is added until you tap Add and the link tests well.</p>'
+            '<p class="mut">Found in public lists of Canadian new-grad jobs. Nothing is added until you tap Add and the link tests well. '
+            'Tick several to test and add them together; each link is tested first and only the ones that work are saved.</p>'
+            + tools
             + (f'<ul class="sg-list" id="sg">{"".join(rows)}</ul>' if rows else
-               '<p class="mut empty">No suggestions right now. They show up here after the importer runs.</p>'))
+               '<p class="mut empty">No suggestions right now. They show up here after the importer runs.</p>') + bar)
     return views.layout("Suggested companies", body, csrf=csrf, active="/suggestions", counts=counts, scripts=("ui.js", "suggestions.js"))
 
 
