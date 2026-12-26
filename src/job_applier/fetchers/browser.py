@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 from ..models import AtsType, Company, Job, LinkStatus, Remote, browser_mode
 from ..net import HttpClient, HttpError
 from ..textutil import clean_title, html_to_text, infer_remote, normalize_whitespace
+from . import hints as _hints
 from ._common import TOKEN_RE, as_str
 from .base import FetchError, FetchResult, malformed_partial
 from .jsonld import JsonLdFetcher, _collect, _scan, jsonld_description
@@ -320,7 +321,7 @@ def _guard_url(url: str) -> None:
 
 
 def _render_in_page(page, url: str, payloads: list[Any], *, timeout_ms: int, load_more: int,
-                    settle: bool = False) -> Rendered:
+                    settle: bool = False, quick: bool = False) -> Rendered:
     """Open ``url`` in ``page`` (a fresh tab) and collect what it shows."""
     from playwright.sync_api import Error as PwError
 
@@ -334,15 +335,15 @@ def _render_in_page(page, url: str, payloads: list[Any], *, timeout_ms: int, loa
             return
 
     page.on("response", on_response)
-    for attempt in (1, 2):  # one retry: HTTP/2 resets and slow first loads are common and transient
+    for attempt in ((1,) if quick else (1, 2)):  # one retry: HTTP/2 resets and slow first loads are common and transient
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             break
         except PwError as e:
-            if attempt == 2:
+            if attempt == (1 if quick else 2):
                 raise FetchError(f"browser could not open {url}: {str(e).splitlines()[0][:120]}") from e
     try:
-        page.wait_for_load_state("networkidle", timeout=6000)
+        page.wait_for_load_state("networkidle", timeout=1500 if quick else 6000)
     except PwError:
         pass
     if settle:  # a posting page: poll until the visible text stops growing (bounded: 8 x 0.5 s)
@@ -385,7 +386,7 @@ def _import_playwright():
 
 
 def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False,
-                           allow_private: bool = False) -> Rendered:
+                           allow_private: bool = False, quick: bool = False) -> Rendered:
     """One-off render: launches its own headless Chromium (no profile, no cookies) and closes it again."""
     if not allow_private:
         _guard_url(url)
@@ -394,7 +395,8 @@ def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int 
         try:
             ctx = browser.new_context()
             ctx.route("**/*", _block_noise if not allow_private else _block_noise_only)
-            return _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more, settle=settle)
+            return _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more, settle=settle,
+                                   quick=quick)
         finally:
             browser.close()
 
@@ -420,11 +422,12 @@ class RenderService:
             t.start()
         return self
 
-    def render(self, url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False) -> Rendered:
+    def render(self, url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False,
+               quick: bool = False) -> Rendered:
         if not self.allow_private:
             _guard_url(url)
         fut: Future = Future()
-        self._queue.put((url, timeout_ms, load_more, settle, fut))
+        self._queue.put((url, timeout_ms, load_more, settle, quick, fut))
         return fut.result()
 
     def close(self) -> None:
@@ -447,7 +450,7 @@ class RenderService:
                 item = self._queue.get()
                 if item is None:
                     return
-                url, timeout_ms, load_more, settle, fut = item
+                url, timeout_ms, load_more, settle, quick, fut = item
                 try:
                     if browser is None or not browser.is_connected() or served >= self.RECYCLE_AFTER:
                         if browser is not None:
@@ -458,7 +461,7 @@ class RenderService:
                     try:
                         ctx.route("**/*", _block_noise_only if self.allow_private else _block_noise)
                         result = _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more,
-                                                 settle=settle)
+                                                 settle=settle, quick=quick)
                     finally:
                         with contextlib.suppress(Exception):
                             ctx.close()
@@ -479,7 +482,7 @@ class RenderService:
             item = self._queue.get()
             if item is None:
                 return
-            item[4].set_exception(FetchError(str(err)))
+            item[-1].set_exception(FetchError(str(err)))
 
 
 _SHARED: RenderService | None = None
@@ -500,7 +503,13 @@ def stop_shared_renderer(service: RenderService) -> None:
 
 
 def default_render(url: str) -> Rendered:
-    return _SHARED.render(url) if _SHARED is not None else render_with_playwright(url)
+    """A careers list page. Per-fetch hints (see fetchers.hints) shorten the read of a site that timed out last run or
+    has never shown a job: a shorter timeout, no retry, no "load more" clicks. No hints = the normal full render."""
+    h = _hints.current()
+    kw: dict = {}
+    if h.quick or h.browser_timeout_ms:
+        kw = {"timeout_ms": h.browser_timeout_ms or 30000, "load_more": 0, "quick": True}
+    return _SHARED.render(url, **kw) if _SHARED is not None else render_with_playwright(url, **kw)
 
 
 def default_render_detail(url: str) -> Rendered:

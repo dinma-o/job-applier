@@ -9,6 +9,7 @@ timeouts, 5xx, rate limits and unknown ATSs leave it open ("unknown").
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -34,6 +35,7 @@ class LivenessReport:
     unknown: int = 0
     suspect: list[str] = field(default_factory=list)  # company ids whose 404s were not trusted
     skipped_inactive: int = 0  # companies switched off (active = 0): their postings are not asked about
+    out_of_time: bool = False  # stopped at the time budget; the companies not reached are asked again next time
 
     def summary_lines(self) -> list[str]:
         lines = [f"Liveness: checked {self.checked}, closed {len(self.closed)}, could not tell {self.unknown}"]
@@ -95,8 +97,10 @@ def _ashby_open_ids(http: HttpClient, token: str) -> set[str] | None:
 
 
 def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None = None,
-                apply: bool = True, skip_ids: set[str] | frozenset[str] | None = None) -> LivenessReport:
+                apply: bool = True, skip_ids: set[str] | frozenset[str] | None = None,
+                max_seconds: float = 0.0, clock=time.monotonic, wall_clock=time.time) -> LivenessReport:
     report = LivenessReport()
+    t0, w0 = clock(), wall_clock()
     by_company: dict[str, list[JobState]] = {}
     for s in db.list_jobs(stages=CHECK_STAGES):  # list_jobs returns open jobs only by default
         if company_ids and s.job.company_id not in company_ids:
@@ -104,6 +108,9 @@ def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None
         by_company.setdefault(s.job.company_id, []).append(s)
 
     for cid, states in by_company.items():
+        if max_seconds > 0 and (clock() - t0 > max_seconds or wall_clock() - w0 > max_seconds):
+            report.out_of_time = True  # awake time or real time (a sleep in the middle counts): stop, nothing is closed by it
+            break
         if skip_ids and cid in skip_ids:
             continue  # manual-only company: no job board to ask
         company = apply_override_for(db, db.get_company(cid))
@@ -143,5 +150,6 @@ def verify_live(db: Database, http: HttpClient, *, company_ids: list[str] | None
             with db.transaction() as tx:
                 tx.executemany("UPDATE jobs SET is_open = 0, closed_at = COALESCE(closed_at, ?) WHERE job_id = ?",
                                [(now_iso(), g) for g in gone])
+            db.retire_closed(gone)  # a closed posting leaves the owner's Review, Queue and Needs you at once
         report.closed += gone
     return report

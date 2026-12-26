@@ -64,6 +64,7 @@ def eligible(db: Database, criteria: Criteria | None = None, *, log_skips: bool 
     Includes ones already tailored or queued (see ``label_of``); the score is never a condition."""
     prio: dict[str, str] = {}
     out = []
+    rescued = db.rescued_ids()  # the owner rescued these from a title rejection: only the non-title rules apply
     for s in db.list_jobs(stages=ELIGIBLE_STAGES):
         if not s.job.description_text.strip():
             if log_skips:
@@ -72,9 +73,10 @@ def eligible(db: Database, criteria: Criteria | None = None, *, log_skips: bool 
         if criteria is not None:
             from .filter import _first_match, rule_block
 
-            if criteria.title_include and _first_match(s.job.title, criteria.title_include) is None:
+            is_resc = s.job.job_id in rescued
+            if not is_resc and criteria.title_include and _first_match(s.job.title, criteria.title_include) is None:
                 continue  # the technical-title include list stays mandatory
-            if rule_block(s.job, criteria):
+            if rule_block(s.job, criteria, rescued=is_resc):
                 continue
         out.append(s)
     out.sort(key=lambda s: order_key(s, _priority_of(db, prio, s.job.company_id)))
@@ -149,6 +151,7 @@ def selection_refusal(db: Database, state: JobState | None, criteria: Criteria |
     rule are asked again at pick time and again when the worker starts it. ``forced``: the owner confirmed a
     Maybe (provisional) role; that one refusal is lifted, every other rule still applies."""
     from .filter import _first_match, exceeds, required_years_info, rule_block
+    from .rescue import is_rescued
 
     if state is None or not state.is_open:
         return "the posting is closed or gone"
@@ -160,9 +163,11 @@ def selection_refusal(db: Database, state: JobState | None, criteria: Criteria |
     if not job.description_text.strip():
         return "no job description yet, so the rules cannot be checked"
     if criteria is not None:
-        if criteria.title_include and _first_match(job.title, criteria.title_include) is None:
+        # A rescued job skips the title gate and the technical rule only; years, student-only and the rest still apply.
+        rescued = is_rescued(db, job.job_id)
+        if not rescued and criteria.title_include and _first_match(job.title, criteria.title_include) is None:
             return "the title has none of the include terms"
-        if block := rule_block(job, criteria):
+        if block := rule_block(job, criteria, rescued=rescued):
             return f"blocked by the rules: {block}"
     if exceeds(*required_years_info(job.description_text)[:2], max_years):
         return "it wants more years of experience than your limit"

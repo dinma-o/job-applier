@@ -141,6 +141,36 @@ def wait_for_network(minutes: float, *, probe: Callable[[str], bool] = probe_hos
     return False
 
 
+# ----------------------------------------------------------------------------- sleep detection
+
+SLEEP_GAP_SECONDS = 60.0  # a wall-clock jump this much bigger than the monotonic one means the Mac slept
+
+
+class SleepMeter:
+    """Tells how long the machine slept. On macOS ``time.monotonic`` does not advance while the Mac sleeps but the
+    wall clock does, so the gap between the two is the sleep. ``poll()`` returns the seconds slept since the last
+    call (0 when none) and adds them to ``total``. Both clocks are injectable for tests. Thread-safe."""
+
+    def __init__(self, *, wall: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic,
+                 threshold: float = SLEEP_GAP_SECONDS) -> None:
+        import threading
+
+        self._wall, self._mono, self.threshold = wall, mono, threshold
+        self._lock = threading.Lock()
+        self._w0, self._m0 = wall(), mono()
+        self.total = 0.0
+
+    def poll(self) -> float:
+        with self._lock:
+            w, m = self._wall(), self._mono()
+            gap = (w - self._w0) - (m - self._m0)
+            self._w0, self._m0 = w, m
+            if gap > self.threshold:
+                self.total += gap
+                return gap
+            return 0.0
+
+
 # ----------------------------------------------------------------------------- run status note
 
 

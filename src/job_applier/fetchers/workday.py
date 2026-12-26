@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from ..models import AtsType, Company, Job
 from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
+from . import hints as _hints
 from ._common import HostPacer, RateLimitedError, as_str, config_value, iso_date
 from .base import FetchError, FetchResult, malformed_partial
 
@@ -92,8 +93,8 @@ class WorkdayFetcher:
         terms = list(search_terms) or [""]
 
         ctx = _Ctx(http, host, tenant)
-        first = _page(ctx, url, {}, terms[0], 0, label=label, retries=FIRST_REQUEST_RETRIES,
-                      budget=FIRST_REQUEST_BUDGET)  # also tells us which facets exist
+        first = _page(ctx, url, {}, terms[0], 0, label=label, retries=_first_retries(),
+                      budget=_first_budget())  # also tells us which facets exist
         facet = _canada_facet(first)
         partial = False
         skipped = 0  # malformed postings dropped
@@ -212,6 +213,16 @@ def _page(ctx: _Ctx, url: str, facets: dict, term: str, page: int, *, label: str
     return data
 
 
+def _first_budget() -> float:
+    h = _hints.current()
+    return h.first_budget if h.first_budget > 0 else FIRST_REQUEST_BUDGET
+
+
+def _first_retries() -> int:
+    h = _hints.current()
+    return h.first_retries if h.first_retries >= 0 else FIRST_REQUEST_RETRIES
+
+
 def _paged(ctx: _Ctx, url: str, facets: dict, term: str, *, label: str, first: dict | None,
            max_pages: int | None = None) -> tuple[list[dict], bool]:
     """Postings for one query, paging until a short page. Returns (postings, partial).
@@ -225,8 +236,8 @@ def _paged(ctx: _Ctx, url: str, facets: dict, term: str, *, label: str, first: d
             if page == 0 and first is not None:
                 data = first
             elif page == 0:  # the first request of this query; the very first of the company got its retries
-                data = _page(ctx, url, facets, term, page, label=label, retries=FIRST_REQUEST_RETRIES if facets else 0,
-                             budget=FIRST_REQUEST_BUDGET)
+                data = _page(ctx, url, facets, term, page, label=label, retries=_first_retries() if facets else 0,
+                             budget=_first_budget())
             else:
                 data = _page(ctx, url, facets, term, page, label=label, retries=LATER_PAGE_RETRIES,
                              budget=LATER_PAGE_BUDGET)
@@ -239,6 +250,13 @@ def _paged(ctx: _Ctx, url: str, facets: dict, term: str, *, label: str, first: d
         out.extend(postings)
         if len(postings) < PAGE_SIZE:
             return out, False
+        h = _hints.current()
+        if (h.stop_at_known and facets and h.known_ids
+                and all(as_str(p.get("externalPath")) in h.known_ids for p in postings)):
+            # D2: the list is newest first, so a whole page of postings we already hold means the rest is old news.
+            # The list is reported partial, so nothing is closed from it (liveness closes what has really gone).
+            log.info("%s: page %d holds only known postings; stopping early", label, page)
+            return out, True
     log.warning("%s: query %r hit the %d-page cap; later results ignored", label, term, cap)
     return out, True
 

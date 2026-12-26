@@ -104,6 +104,24 @@ class IngestSettings:
     wait_for_network_minutes: float = 20.0  # offline at the start: retry every 60 s this long, then skip the run
     outage_ratio: float = 0.5  # more than this share of the first `outage_sample` attempts failing on DNS/connection = outage
     outage_sample: int = 40
+    # --- reliability: the Mac may sleep mid-run (A101). max_run_seconds counts awake time only; this caps real time.
+    max_wall_seconds: int = 21600  # real-time cap for one fetch, sleep included; the rest is "not checked" (0 = none)
+    lanes: bool = True  # fast API boards first, then Workday and browser sites (the two phases of the daily check)
+    # --- speed-ups for the slow lanes (every company is still read every day)
+    slow_first_budget_seconds: int = 60  # a Workday tenant that timed out last run gets this first-request budget ...
+    slow_company_timeout_seconds: int = 150  # ... and this whole-fetch limit (a success brings the full budget back)
+    browser_slow_timeout_ms: int = 20000  # a browser site that timed out last run: page timeout, no retry, no "load more"
+    fast_empty_sites: bool = True  # browser sites that never showed a job skip the long waits ...
+    fast_empty_min_streak: int = 5  # ... after this many empty reads in a row ...
+    fast_full_render_days: int = 7  # ... and get the full render again this often
+    workday_cluster_concurrency: int = 0  # 0 = off: one global Workday limit (workday_concurrency). N>0: N per host cluster
+    workday_total_concurrency: int = 4  # Workday tenants at once across all clusters, only when the cluster limit is on
+    workday_stop_at_known: bool = False  # D2: stop Workday paging at a full page of known postings (off until measured)
+    # --- Maybe backlog: descriptions
+    enrich_budget_minutes: int = 20  # one enrich pass stops cleanly after this long (0 = no limit)
+    enrich_giveup_attempts: int = 4  # unresolved attempts after which a Maybe role is listed as "Gave up" (still pickable)
+    workday_enrich_per_run: int = 200  # Workday detail reads per pass, so one tenant cannot eat the budget
+    enrich_dynamic_cap: bool = True  # raise the browser read cap while the Maybe backlog is large
 
 
 @dataclass

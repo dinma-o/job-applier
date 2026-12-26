@@ -19,9 +19,17 @@
   gate();
   if (ack) ack.addEventListener("change", gate);
   boxes.forEach(function (b) { b.addEventListener("change", gate); });
-  if (sub) sub.addEventListener("click", function () { word.value = ""; go.disabled = true; $("smsg").textContent = ""; sheet.hidden = false; word.focus(); });
+  var reo = $("reopenbtn");
+  if (reo) reo.addEventListener("click", function () {
+    reo.disabled = true;
+    post("/api/review/" + ref + "/reopen", {}).then(function (j) {
+      out.textContent = j.message || (j.ok ? "Reopening..." : "Could not re-open.");
+      if (j.ok) { out.dataset.status = "filling"; setTimeout(poll, 1200); } else { reo.disabled = false; }
+    });
+  });
+  if (sub && word && go) sub.addEventListener("click", function () { word.value = ""; go.disabled = true; $("smsg").textContent = ""; sheet.hidden = false; word.focus(); });
   Array.prototype.forEach.call(document.querySelectorAll(".js-close"), function (b) { b.addEventListener("click", function () { sheet.hidden = true; }); });
-  word.addEventListener("input", function () { go.disabled = word.value.trim() !== "submit"; });
+  if (word && go) word.addEventListener("input", function () { go.disabled = word.value.trim() !== "submit"; });
 
   var timer = null;
   function poll() {
@@ -30,9 +38,10 @@
       out.textContent = j.message ? j.label + ": " + j.message : j.label;
       out.dataset.status = j.status;
       if (j.status === "filling" || j.status === "tailoring") { timer = setTimeout(poll, 2500); }
+      else if (reo && j.status === "ready_to_review" && !j.reopen) { window.location.reload(); }
     }).catch(function () { timer = setTimeout(poll, 4000); });
   }
-  go.addEventListener("click", function () {
+  if (go) go.addEventListener("click", function () {
     go.disabled = true;
     post("/api/review/" + ref + "/submit", {confirm: word.value.trim(), ack: !!(ack && ack.checked), plan: root.dataset.plan || "",
       acks: boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.dataset.ackid; })}).then(function (j) {

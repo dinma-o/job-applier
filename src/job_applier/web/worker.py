@@ -41,6 +41,7 @@ SCROLL = {"ScrollUp": -500, "ScrollDown": 500}
 MAX_TYPE = 500
 FRAME_MIN_INTERVAL = 0.65  # about 1.5 frames a second at most
 FRAME_QUALITY = 60
+CLOSED_MSG = "This posting has closed. It is no longer open on the company's board, so it was removed from your lists."
 LIVE_KINDS = frozenset({"frame", "click", "type", "key"})
 
 
@@ -231,6 +232,10 @@ class Worker:
 
     def run_one(self, db: Database, job_id: str, *, reopen: bool = False) -> None:
         company = self._company(db, job_id)
+        if not guard.posting_open(db, job_id):  # never open a form for a dead posting
+            db.set_selection(job_id, "skipped", "This posting has closed.")
+            db.retire_closed([job_id])
+            return
 
         def report(status: str, message: str = "") -> None:
             db.set_selection(job_id, status, plain.scrub(message, 300))
@@ -417,6 +422,10 @@ class Worker:
             return {"ok": False, "message": "worker not running"}
         if cmd.kind == "recheck":
             return self._refresh(jid)
+        if cmd.kind == "reopen":
+            if jid not in self.parked and not guard.posting_open(db, jid):
+                return self._posting_closed(db, jid)
+            return self._reopen(jid)
         if cmd.kind == "submit":
             ack = bool(cmd.args.get("ack"))
             acks = [str(x) for x in (cmd.args.get("acks") or [])]
@@ -433,7 +442,7 @@ class Worker:
                 return {"ok": False, "message": "Tick 'I checked this' for every answer that is not from your profile or saved answers: "
                         + ", ".join(plain.scrub(x, 60) for x in missing[:6]) + ("..." if len(missing) > 6 else "") + "."}
             if not guard.posting_open(db, jid):
-                return {"ok": False, "message": "This posting is no longer open on the company's board. Skip it, or check the site yourself."}
+                return self._posting_closed(db, jid)
             live = self.parked.get(jid)
             if live is not None:
                 problems = guard.verify(live, self.baselines.get(jid), max_age_hours=self.settings.web.max_review_age_hours)
@@ -444,12 +453,7 @@ class Worker:
             if parked is None:
                 # A closed review: reopen and re-fill it, but do NOT submit in this step. The rebuilt page is not
                 # the one the owner reviewed, so they review it again and type submit again.
-                if db.get_selection(jid) is None:
-                    db.select_job(jid)
-                db.set_selection(jid, "filling", "reopening the form")
-                self.reopen.append(jid)
-                self.commands.put("start")
-                return {"ok": True, "message": "Reopening the form. It will be re-filled; review it again and type submit again."}
+                return self._reopen(jid)
             self.acks[jid] = acks
             self.decisions[jid] = ("submit", ack)  # the server has checked the typed word and the state
             if self.approve(jid) != "submit":
@@ -490,11 +494,38 @@ class Worker:
             return {"ok": True, "message": "Held." if cmd.kind == "hold" else "Skipped."}
         return {"ok": False, "message": "unknown command"}
 
+    def _posting_closed(self, db, jid: str) -> dict:
+        """The posting closed: say so, and take it out of the owner's Review, Queue and Needs you."""
+        db.retire_closed([jid])
+        self._drop_page(jid)
+        return {"ok": False, "gone": True, "message": CLOSED_MSG}
+
+    def _drop_page(self, jid: str) -> None:
+        p = self.parked.pop(jid, None)
+        self.baselines.pop(jid, None)
+        self.acks.pop(jid, None)
+        self.plan_hashes.pop(jid, None)
+        self.frames.pop(jid, None)
+        if p is not None:
+            self._close(p.page)
+
+    def _reopen(self, jid: str) -> dict:
+        db = self.db
+        if jid in self.parked:
+            return {"ok": True, "message": "The form is already open. Review it."}
+        if db.get_selection(jid) is None:
+            db.select_job(jid)
+        db.set_selection(jid, "filling", "reopening the form")
+        if jid not in self.reopen:
+            self.reopen.append(jid)
+        self.commands.put("start")
+        return {"ok": True, "message": "Reopening the form. It will be re-filled; review it again and type submit again."}
+
     def _refresh(self, jid: str) -> dict:
         """Refresh and re-check: re-read the parked page and make it the new baseline, telling the owner what moved."""
         parked = self.parked.get(jid)
         if parked is None:
-            return {"ok": False, "message": "This review is closed. Press Submit to reopen it; it is re-filled and you review it again."}
+            return {"ok": False, "message": "This form isn't open anymore. Re-open it to fill and review it again."}
         base = self.baselines.get(jid)
         cur = guard.capture(parked)
         if base is not None and (cur.url != base.url or (base.title and cur.title != base.title)):

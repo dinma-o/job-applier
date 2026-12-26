@@ -76,6 +76,7 @@ SHEET_NOTE = "Saved in the app. Also update your company sheet, or the next impo
 R_STOPPED = "Check stopped early"
 R_TIME = "Ran out of time"
 R_OFFLINE = "No internet connection"
+R_INTERRUPTED = "The last check stopped early and didn't finish"
 
 
 # ------------------------------------------------------------------------------------------ classification
@@ -211,11 +212,14 @@ def status(db: Database, now: datetime | None = None) -> dict:
     never give us a job); the banner and the run counts only speak about companies that were really not read."""
     now = now or datetime.now(timezone.utc)
     snoozed = db.snoozed_ids(now.replace(microsecond=0).isoformat())
+    # a run still 'running' has no company rows yet, so it never replaces the last result. A run that died
+    # ('abandoned') does: it is shown as "stopped early", never silently replaced by the day before.
     base = db.conn.execute("SELECT * FROM fetch_run_summaries WHERE scope IN ('all','scheduled','aborted') "
-                           "ORDER BY id DESC LIMIT 1").fetchone()
+                           "AND state IN ('done','stopped','abandoned') ORDER BY id DESC LIMIT 1").fetchone()
     out = {"state": "none", "run_id": 0, "scope": "", "finished": None, "checked": 0, "total": 0, "unread": 0,
            "need_link": [], "retry": [], "wait": [], "not_checked": [], "retry_n": 0, "link_n": 0, "stopped": False,
-           "active": 0, "of": 0, "read": 0, "sum_of": 0, "sum_read": 0, "run_link_n": 0, "silent_n": 0, "wait_n": 0, "retry_after": ""}
+           "active": 0, "of": 0, "read": 0, "sum_of": 0, "sum_read": 0, "run_link_n": 0, "silent_n": 0, "wait_n": 0, "retry_after": "",
+           "interrupted": False, "note": ""}
     out["active"] = db.conn.execute("SELECT COUNT(*) FROM companies WHERE active = 1").fetchone()[0]
     ids = {"need_link": [], "retry": [], "wait": [], "not_checked": []}
     seen: set[str] = set()
@@ -224,15 +228,25 @@ def status(db: Database, now: datetime | None = None) -> dict:
             detail = json.loads(base["detail_json"] or "{}")
         except ValueError:
             detail = {}
-        stopped = base["scope"] == "aborted" or bool(detail.get("stopped")) or bool((detail.get("outage") or {}).get("aborted"))
-        out.update(run_id=base["id"], scope=base["scope"], stopped=stopped,
+        interrupted = base["state"] == "abandoned"
+        stopped = (interrupted or base["scope"] == "aborted" or bool(detail.get("stopped"))
+                   or bool((detail.get("outage") or {}).get("aborted")))
+        out.update(run_id=base["id"], scope=base["scope"], stopped=stopped, interrupted=interrupted,
                    finished=base["finished_at"] or base["started_at"])
+        if interrupted:
+            out["note"] = R_INTERRUPTED
         q = ("SELECT r.*, c.name FROM fetch_company_results r JOIN companies c ON c.company_id = r.company_id "
              "WHERE r.run_id = ? AND c.active = 1")
         first = {r["company_id"]: r for r in db.conn.execute(q, (base["id"],))}
         later = {r["company_id"]: r for r in db.conn.execute(
             "SELECT * FROM fetch_company_results WHERE run_id > ? ORDER BY run_id", (base["id"],)) if r["company_id"] in first}
         waits: list[datetime] = []
+        if interrupted:  # nobody wrote a result for the companies it never reached: they were not checked
+            for r in db.conn.execute("SELECT company_id, name FROM companies WHERE active = 1"):
+                if r["company_id"] not in first and r["company_id"] not in snoozed:
+                    ids["not_checked"].append({"id": r["company_id"], "name": r["name"], "reason": R_STOPPED,
+                                               "kind": RETRY, "status": "not_checked"})
+                    seen.add(r["company_id"])
         for cid, r0 in first.items():
             r = later.get(cid, r0)
             if r["status"] not in UNREAD or cid in snoozed:
@@ -277,6 +291,48 @@ def status(db: Database, now: datetime | None = None) -> dict:
     else:
         out["state"] = "red" if out["stopped"] and ids["not_checked"] else "amber" if out["unread"] else "healthy"
     return out
+
+
+def ran_today(db: Database, now: datetime | None = None) -> bool:
+    """True when today's full ('all') run is complete: it finished (or was cut short by the machine and the rest has
+    since been read) and nobody is left unchecked. A run the owner stopped, one still running, and phase rows do not
+    count. Companies a time cap deferred, or a dead run never reached, keep this False until they are read, so
+    ``daily --if-needed`` tries again in a later slot."""
+    now = now or datetime.now(timezone.utc)
+    today = now.astimezone().date()
+    for r in db.conn.execute("SELECT started_at, finished_at, state, detail_json FROM fetch_run_summaries WHERE scope = 'all' "
+                             "AND state IN ('done','abandoned','stopped') AND finished_at != '' ORDER BY id DESC LIMIT 5"):
+        t = _parse(r["started_at"] if r["state"] == "abandoned" else r["finished_at"])  # an abandoned row is closed later
+        if t is None or t.astimezone().date() != today:
+            continue
+        try:
+            detail = json.loads(r["detail_json"] or "{}")
+        except ValueError:
+            detail = {}
+        if r["state"] == "stopped" and not detail.get("wall_capped"):
+            continue  # stopped on purpose
+        return not unreached_ids(db)
+    return False
+
+
+def resume_ids(db: Database, now: datetime | None = None) -> list[str]:
+    """Today's full run was cut short by the machine (died, or hit a time cap) and left companies unread: their ids,
+    so a later slot reads only those. Empty when the run was stopped by the owner, or there is nothing to resume."""
+    now = now or datetime.now(timezone.utc)
+    today = now.astimezone().date()
+    r = db.conn.execute("SELECT * FROM fetch_run_summaries WHERE scope = 'all' AND state IN ('done','stopped','abandoned') "
+                        "ORDER BY id DESC LIMIT 1").fetchone()
+    if r is None:
+        return []
+    t = _parse(r["started_at"])
+    if t is None or t.astimezone().date() != today:
+        return []
+    try:
+        detail = json.loads(r["detail_json"] or "{}")
+    except ValueError:
+        detail = {}
+    cut = r["state"] == "abandoned" or int(r["deferred"] or 0) > 0 or bool(detail.get("wall_capped"))
+    return unreached_ids(db) if cut else []
 
 
 def retry_ids(db: Database) -> list[str]:
@@ -466,17 +522,38 @@ def release_lock(data_dir: Path) -> None:
 
 
 class Heartbeat:
-    """Refreshes this process's lock every few seconds while a check waits for the network or runs."""
+    """Refreshes this process's lock every few seconds while a check waits for the network or runs. It also notices
+    when the Mac slept (the wall clock jumps, the monotonic one does not): ``slept_seconds`` adds it up and
+    ``on_sleep(seconds)`` is called, so the caller can log it and wait for the network before work resumes."""
 
-    def __init__(self, data_dir: Path, every: float = LOCK_BEAT_SECONDS):
+    def __init__(self, data_dir: Path, every: float = LOCK_BEAT_SECONDS, *, meter=None, on_sleep=None):
+        from .netcheck import SleepMeter
+
         self.data_dir, self.every = data_dir, every
+        self.meter = meter or SleepMeter()
+        self.on_sleep = on_sleep
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, name="lock-heartbeat", daemon=True)
+
+    @property
+    def slept_seconds(self) -> int:
+        return int(self.meter.total)
+
+    def beat(self) -> None:
+        gap = self.meter.poll()
+        if gap > 0:
+            log.warning("slept %d min", int(gap // 60))
+            if self.on_sleep is not None:
+                try:
+                    self.on_sleep(gap)
+                except Exception:  # noqa: BLE001
+                    pass
+        touch_lock(self.data_dir)
 
     def _run(self) -> None:
         while not self._stop.wait(self.every):
             try:
-                touch_lock(self.data_dir)
+                self.beat()
             except Exception:  # noqa: BLE001 - never let the heartbeat break a run
                 pass
 
@@ -499,7 +576,7 @@ class Progress:
     def __init__(self, data_dir: Path, scope: str = ""):
         self.path = _path(data_dir, PROGRESS_NAME)
         self.d = {"pid": os.getpid(), "total": 0, "done": 0, "new": 0, "stopping": False, "scope": scope,
-                  "started": time.time()}
+                  "started": time.time(), "phase": 0}
         self._last = 0.0
 
     def update(self, done: int, total: int, new: int, *, force: bool = False) -> None:
@@ -511,6 +588,11 @@ class Progress:
 
     def stopping(self) -> None:
         self.d["stopping"] = True
+        self.flush()
+
+    def set_phase(self, phase: int) -> None:
+        """1 = fast API boards, 2 = Workday and browser sites (0 = a run without phases)."""
+        self.d["phase"] = int(phase)
         self.flush()
 
     def flush(self) -> None:
@@ -533,7 +615,8 @@ def running(data_dir: Path) -> dict | None:
     return {"source": lock.get("source", "cli"), "scope": lock.get("scope", ""), "pid": lock.get("pid"),
             "starting": not mine, "done": int(prog.get("done", 0)) if mine else 0,
             "total": int(prog.get("total", 0)) if mine else 0, "new": int(prog.get("new", 0)) if mine else 0,
-            "stopping": bool(prog.get("stopping")) if mine else False}
+            "stopping": bool(prog.get("stopping")) if mine else False,
+            "phase": int(prog.get("phase", 0) or 0) if mine else 0}
 
 
 def _command_of(pid: int) -> str:

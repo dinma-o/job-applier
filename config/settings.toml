@@ -38,6 +38,22 @@ backoff_max_days = 14         # a site that keeps returning nothing is checked e
 # --- network-outage guard: an offline Mac must never be recorded as hundreds of broken companies
 wait_for_network_minutes = 20 # offline at the start: retry every 60 s for this long, then skip the run
 outage_ratio = 0.5            # more than this share of the first 40 attempts failing with DNS/connection errors = outage, abort
+# --- reliability and speed (A100-A102). Every company is still read every day.
+max_wall_seconds = 21600      # real-time cap for one fetch, sleep included (the awake-time cap is max_run_seconds); 0 = none
+lanes = true                  # fast API boards first (phase 1, Board updated at once), then Workday and browser sites (phase 2)
+slow_first_budget_seconds = 60   # a Workday tenant that timed out last run gets a short first-request budget (a success restores the full one)
+slow_company_timeout_seconds = 150  # ... and a shorter whole-fetch limit
+browser_slow_timeout_ms = 20000  # a browser site that timed out last run: shorter page timeout, no retry, no "load more"
+fast_empty_sites = true       # browser sites that never showed a job skip the long waits, with a full render weekly
+fast_empty_min_streak = 5
+fast_full_render_days = 7
+workday_cluster_concurrency = 0  # 0 = off (the global workday_concurrency applies). N = N tenants per Workday host cluster. Raise only after a spike.
+workday_total_concurrency = 4    # Workday tenants at once across clusters, used only when the cluster limit is on
+workday_stop_at_known = false    # D2: stop Workday paging at a page of known postings. Off until measured.
+enrich_budget_minutes = 20    # one description pass stops cleanly after this long (0 = no limit)
+enrich_giveup_attempts = 4    # unresolved attempts before a Maybe role is listed as "Gave up" (still pickable)
+workday_enrich_per_run = 200  # Workday description reads per pass
+enrich_dynamic_cap = true     # raise the browser description cap while the Maybe backlog is large
 
 [search]
 # Fallback when a careers link is dead. "none" = only free probing of ATS slugs

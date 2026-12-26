@@ -90,6 +90,13 @@ class ReviewBase(WebBase):
         except Exception:  # noqa: BLE001
             return ""
 
+    def reopen(self, job):
+        return self.api(f"/api/review/{board.job_ref(job.job_id)}/reopen", {}, self.token, self.csrf)
+
+    def audit(self):
+        p = self.data / "web_audit.log"
+        return p.read_text() if p.exists() else ""
+
     def submit(self, job, body=None, csrf=True):
         body = dict(body or {"confirm": "submit"})
         body.setdefault("plan", self.plan_token(job))
@@ -321,7 +328,8 @@ class ParkingTests(ReviewBase):
         self.assertNotIn(closed.job_id, self.w.parked)
         self.assertEqual(self.reopened, [])
         st, out = self.submit(closed)
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 409)  # nothing is open: Submit is refused, the owner is told to re-open
+        self.assertEqual(self.reopen(closed)[0], 200)
         self.assertTrue(wait_for(lambda: closed.job_id in self.w.parked))
         self.assertTrue(wait_for(lambda: self.w.idle.is_set()))
         self.assertEqual(self.reopened, [closed.job_id])  # the fill ran again (reuse path) with the reopen flag
@@ -343,7 +351,7 @@ class ParkingTests(ReviewBase):
         self.run_jobs(*jobs)
         closed = jobs[1]
         old = self.plan_token(closed)
-        self.assertEqual(self.submit(closed)[0], 200)  # reopen
+        self.assertEqual(self.reopen(closed)[0], 200)  # reopen
         self.assertTrue(wait_for(lambda: closed.job_id in self.w.parked and self.w.idle.is_set()))
         plan = session.load_plan(self.settings, closed.job_id)
         plan.fills[1].value = "5"  # the refill produced a different answer
@@ -359,7 +367,7 @@ class ParkingTests(ReviewBase):
         for j in jobs:
             st, out = self.submit(j)
             self.assertEqual(st, 409)
-            self.assertIn("could not be read", out["message"])
+            self.assertTrue("could not be read" in out["message"] or "re-open it first" in out["message"])
         self.assertEqual(self.backend.submitted, [])
         self.assertEqual(self.reopened, [])
 
@@ -426,3 +434,152 @@ class HomeScreenTests(WebBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReopenTests(ReviewBase):
+    """A review with nothing parked behind it is not offered as submittable; the owner re-opens it first."""
+
+    def setUp(self):
+        super().setUp()
+        self.required = {}
+        self.parkedobjs = {}
+        self.settings.web = WebSettings(max_open_reviews=1)
+
+    def two(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
+        for j in jobs:
+            self.packet(j)
+        self.run_jobs(*jobs)  # cap 1: the second one is saved but not open
+        return jobs
+
+    def test_review_page_for_unopened_item_has_one_line_one_button_no_submit_box(self):
+        parked, closed = self.two()
+        text = self.request("GET", f"/review/{board.job_ref(closed.job_id)}", cookie=self.token)[2].decode()
+        self.assertIn("This form isn&#x27;t open anymore. Re-open it to fill and review it again.", text)
+        self.assertIn('id="reopenbtn"', text)
+        self.assertNotIn('id="submitbtn"', text)
+        self.assertNotIn('id="submitsheet"', text)
+        self.assertNotIn('id="dosubmit"', text)
+        ok = self.request("GET", f"/review/{board.job_ref(parked.job_id)}", cookie=self.token)[2].decode()
+        self.assertIn('id="submitbtn"', ok)
+        self.assertNotIn('id="reopenbtn"', ok)
+
+    def test_review_list_and_queue_and_state_mark_it_needs_reopen(self):
+        parked, closed = self.two()
+        rows = {r["ref"]: r for r in board.review_rows(self.db, self.w)}
+        self.assertTrue(rows[board.job_ref(closed.job_id)]["needs_reopen"])
+        self.assertFalse(rows[board.job_ref(parked.job_id)]["needs_reopen"])
+        q = {r["ref"]: r for r in board.queue_rows(self.db, self.w)}
+        self.assertTrue(q[board.job_ref(closed.job_id)]["needs_reopen"])
+        self.assertFalse(q[board.job_ref(parked.job_id)]["needs_reopen"])
+        text = self.request("GET", "/review", cookie=self.token)[2].decode()
+        self.assertIn("Re-open", text)
+        st, _, data = self.request("GET", f"/api/review/{board.job_ref(closed.job_id)}/state", cookie=self.token)
+        self.assertTrue(json.loads(data)["reopen"])
+
+    def test_submit_refused_plainly_and_audited_as_refused_not_submit(self):
+        parked, closed = self.two()
+        st, out = self.submit(closed)
+        self.assertEqual(st, 409)
+        self.assertEqual(out["message"], "This form isn't open anymore; re-open it first.")
+        self.assertTrue(out.get("reopen"))
+        ref = board.job_ref(closed.job_id)
+        self.assertIn(f" submit_refused {ref}", self.audit())
+        self.assertNotIn(f" submit {ref}", self.audit())
+        self.assertEqual(self.backend.submitted, [])
+        self.assertEqual(self.db.get_selection(closed.job_id)["status"], "ready_to_review")  # no confusing state
+
+    def test_accepted_submit_is_audited_as_submit(self):
+        parked, closed = self.two()
+        self.assertEqual(self.submit(parked)[0], 200)
+        self.assertIn(f" submit {board.job_ref(parked.job_id)}", self.audit())
+
+    def test_reopen_button_refills_and_parks_without_submitting(self):
+        parked, closed = self.two()
+        st, out = self.reopen(closed)
+        self.assertEqual((st, out["ok"]), (200, True))
+        self.assertTrue(wait_for(lambda: closed.job_id in self.w.parked and self.w.idle.is_set()))
+        self.assertEqual(self.backend.submitted, [])
+        self.assertIn(f" reopen {board.job_ref(closed.job_id)}", self.audit())
+        self.assertFalse(board.needs_reopen("ready_to_review", self.w, closed.job_id))
+
+
+class ClosedPostingTests(ReviewBase):
+    """A posting that is no longer live is never shown for review, and the worker never opens its form."""
+
+    def setUp(self):
+        super().setUp()
+        self.required = {}
+        self.parkedobjs = {}
+        self.settings.web = WebSettings(max_open_reviews=1)
+
+    def close(self, job):
+        self.db.conn.execute("UPDATE jobs SET is_open = 0, closed_at = '2026-12-23T00:00:00+00:00' WHERE job_id = ?", (job.job_id,))
+        self.db.conn.commit()
+
+    def test_retire_closed_moves_queue_and_selection_rows_and_is_reversible(self):
+        a, b = self.add_job("A"), self.add_job("B")
+        self.db.set_queue(a.job_id, "ready_to_review")
+        self.db.set_queue(b.job_id, "needs_human", reason="login")
+        self.db.select_job(a.job_id)
+        self.db.set_selection(a.job_id, "ready_to_review", "filled")
+        self.close(a)
+        self.assertEqual(self.db.retire_closed(), [a.job_id])
+        self.assertEqual(self.db.get_queue(a.job_id)["status"], "skipped")
+        self.assertEqual(self.db.get_queue(a.job_id)["reason"], "posting_closed")
+        self.assertEqual(self.db.get_selection(a.job_id)["status"], "skipped")
+        self.assertEqual(self.db.get_queue(b.job_id)["status"], "needs_human")  # still open: untouched
+        self.assertEqual(board.review_rows(self.db), [])
+        self.db.select_job(a.job_id)  # reversible: pick it again
+        self.assertEqual(self.db.get_selection(a.job_id)["status"], "selected")
+
+    def test_closed_item_not_in_review_or_needs_pages(self):
+        a = self.add_job("Gone Role")
+        self.db.set_queue(a.job_id, "ready_to_review")
+        self.db.set_queue(self.add_job("Stuck Role").job_id, "needs_human", reason="login")
+        gone = self.add_job("Stuck Closed")
+        self.db.set_queue(gone.job_id, "needs_human", reason="login")
+        self.close(a)
+        self.close(gone)
+        self.assertNotIn("Gone Role", self.request("GET", "/review", cookie=self.token)[2].decode())
+        needs = self.request("GET", "/needs", cookie=self.token)[2].decode()
+        self.assertNotIn("Stuck Closed", needs)
+        self.assertIn("Stuck Role", needs)
+        self.assertEqual(self.request("GET", f"/review/{board.job_ref(a.job_id)}", cookie=self.token)[0], 404)
+
+    def test_mark_missing_close_retires_rows(self):
+        a = self.add_job("Vanishing")
+        self.db.set_queue(a.job_id, "ready_to_review")
+        closed = self.db.mark_missing(a.company_id, set(), close_after=1)
+        self.assertEqual(closed, [a.job_id])
+        self.assertEqual(self.db.get_queue(a.job_id)["status"], "skipped")
+
+    def test_worker_refuses_to_open_or_reopen_or_submit_a_closed_posting(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
+        for j in jobs:
+            self.packet(j)
+        self.run_jobs(*jobs)
+        parked, notopen = jobs
+        self.close(parked)
+        self.close(notopen)
+        st, out = self.submit(parked)  # a live page exists, the posting closed
+        self.assertEqual(st, 409)
+        self.assertIn("This posting has closed", out["message"])
+        self.assertNotIn(parked.job_id, self.w.parked)  # the page was dropped
+        self.assertEqual(self.db.get_selection(parked.job_id)["status"], "skipped")
+        st, out = self.reopen(notopen)
+        self.assertEqual(st, 409)
+        self.assertIn("This posting has closed", out["message"])
+        self.assertEqual(self.reopened, [])
+        self.assertEqual(self.backend.submitted, [])
+
+    def test_worker_run_one_never_opens_a_closed_posting(self):
+        j = self.add_job("Dead")
+        self.packet(j)
+        self.close(j)
+        self.db.select_job(j.job_id)
+        self.w.start_batch()
+        self.assertTrue(self.w.idle.wait(10))
+        self.assertNotIn(j.job_id, self.w.parked)
+        sel = self.db.get_selection(j.job_id)
+        self.assertEqual((sel["status"], sel["message"]), ("skipped", "This posting has closed."))

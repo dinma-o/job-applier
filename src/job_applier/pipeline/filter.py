@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import replace
 from datetime import date, datetime, timezone
+import hashlib
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 
 from typing import NamedTuple
@@ -167,11 +171,20 @@ def title_block(job: Job, criteria: Criteria) -> str:
     return ""
 
 
-def rule_block(job: Job, criteria: Criteria) -> str:
+def relaxed_criteria(criteria: Criteria) -> Criteria:
+    """``criteria`` without any title judgement (include, exclude, technical-title rule). What a rescued job is held
+    to: the years, student-only, description-exclude, location and age rules all still apply."""
+    return replace(criteria, title_include=[], title_exclude=[], title_strong=[], title_weak=[], nontech_family=[])
+
+
+def rule_block(job: Job, criteria: Criteria, *, rescued: bool = False) -> str:
     """The seniority rule (title, or required years in title+description), as a reason; '' when the job passes.
+    ``rescued``: the owner rescued this job from a title rejection, so only the non-title rules apply.
 
     Every stage change into scored / shortlisted / tiered / queued re-asks this, so a job the rules now exclude
     cannot reach the apply queue however it got there. It does not look at location, age or excluded phrases."""
+    if rescued:
+        criteria = relaxed_criteria(criteria)
     if reason := title_block(job, criteria):
         return reason
     ok, reason = check_description(job, criteria)
@@ -183,6 +196,44 @@ def rule_block(job: Job, criteria: Criteria) -> str:
     return ""
 
 
+# In-process memo of rule_block, for the web board (hundreds of roles per request). Keyed by a digest of the job
+# fields rule_block reads (title, description, employment type), a digest of the whole Criteria, and ``rescued``,
+# so a job edit or a criteria change is a different key. Bounded LRU, guarded by a lock (threaded server).
+_BLOCK_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_BLOCK_CACHE_MAX = 8192
+_BLOCK_LOCK = threading.Lock()
+
+
+def criteria_fingerprint(criteria: Criteria) -> str:
+    """Stable digest of every Criteria field (the dataclass repr covers them all)."""
+    return hashlib.blake2b(repr(criteria).encode("utf-8", "replace"), digest_size=16).hexdigest()
+
+
+def job_block_fingerprint(job: Job) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    for part in (job.title, job.description_text, job.employment_type):
+        h.update((part or "").encode("utf-8", "replace"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def rule_block_cached(job: Job, criteria: Criteria, *, rescued: bool = False, criteria_key: str | None = None) -> str:
+    """Same result as ``rule_block``, memoised. Pass ``criteria_key`` (from ``criteria_fingerprint``) to avoid
+    re-hashing the criteria for every job in a loop."""
+    key = (job_block_fingerprint(job), criteria_key or criteria_fingerprint(criteria), bool(rescued))
+    with _BLOCK_LOCK:
+        if key in _BLOCK_CACHE:
+            _BLOCK_CACHE.move_to_end(key)
+            return _BLOCK_CACHE[key]
+    value = rule_block(job, criteria, rescued=rescued)
+    with _BLOCK_LOCK:
+        _BLOCK_CACHE[key] = value
+        _BLOCK_CACHE.move_to_end(key)
+        while len(_BLOCK_CACHE) > _BLOCK_CACHE_MAX:
+            _BLOCK_CACHE.popitem(last=False)
+    return value
+
+
 LOCATION_UNCONFIRMED = "location unconfirmed"
 
 
@@ -191,10 +242,12 @@ def check_listing(job: Job, criteria: Criteria, *, now: datetime) -> tuple[bool,
 
     A missing or placeholder location is neither a pass nor a rejection: it returns (False, LOCATION_UNCONFIRMED...)
     and ``listing_stage`` turns that into Stage.PROVISIONAL. Every real rejection wins over it."""
-    if not _title_gate(job.title, criteria):
-        return False, "title has none of the include terms"
+    # Excluded words are judged before the include gate, so "Senior Sales Lead" is TITLE_EXCLUDED, not
+    # TITLE_NOT_INCLUDED (the stored code feeds the reject audit).
     if reason := title_block(job, criteria):
         return False, reason
+    if not _title_gate(job.title, criteria):
+        return False, "title has none of the include terms"
     verdict, tech_detail = technical_verdict(job, criteria)
     if verdict == "no":
         return False, tech_detail
@@ -252,6 +305,19 @@ REJECT_LABELS = {"NOT_TECHNICAL": "Not a technical role", "TECH_PENDING": "Techn
 
 def reject_label(code: str) -> str:
     return REJECT_LABELS.get(code, code)
+
+
+def explain(job: Job, criteria: Criteria, *, now: datetime) -> tuple[Stage, str, str]:
+    """(stage, reason code, matched phrase) for a job under the CURRENT rules; a thin wrapper over ``evaluate``.
+    The phrase is the word or wording that decided ('senior', 'engineer', '5+ years'), '' when none applies."""
+    stage, reason = evaluate(job, criteria, now=now)
+    return stage, reason_code(reason), reason_phrase(reason)
+
+
+def reason_phrase(reason: str) -> str:
+    """The quoted word or wording inside a reason ('title excluded: 'senior'' -> 'senior'); '' when there is none."""
+    m = re.search(r"'([^']+)'", reason or "")
+    return m.group(1) if m else ""
 
 
 def reason_code(reason: str, criteria: Criteria | None = None) -> str:
@@ -349,6 +415,7 @@ def _num(token: str) -> int:
     return int(token) if token.isdigit() else _WORDS[token.lower()]
 
 
+@lru_cache(maxsize=4096)  # pure on the text; the result is an immutable tuple
 def required_years(text: str) -> YearsRequirement:
     """The largest explicit experience requirement in ``text`` (all zero / empty wording when none).
 
@@ -407,17 +474,22 @@ _GLOBAL_REMOTE = re.compile(r"\b(worldwide|global(?:ly)?|anywhere|international|
 
 def stretch_flags(job: Job) -> list[str]:
     """Short notes for the dashboard card: things that make a counted role a stretch, never a rejection."""
+    return list(_stretch_flags(job.title or "", job.description_text or "", job.employment_type or "",
+                               job.remote, job.location or ""))
+
+
+@lru_cache(maxsize=4096)
+def _stretch_flags(title: str, text: str, employment_type: str, remote: Remote, location: str) -> tuple[str, ...]:
     flags: list[str] = []
-    text = job.description_text or ""
-    if _CLEARANCE.search(text) or _CLEARANCE.search(job.title):
+    if _CLEARANCE.search(text) or _CLEARANCE.search(title):
         flags.append("clearance / Controlled Goods")
-    if _TERM.search(job.employment_type or "") or _TERM.search(job.title) or _TERM.search(text[:4000]):
+    if _TERM.search(employment_type) or _TERM.search(title) or _TERM.search(text[:4000]):
         flags.append("term / contract")
-    if job.remote == Remote.REMOTE and _GLOBAL_REMOTE.search(job.location or ""):
+    if remote == Remote.REMOTE and _GLOBAL_REMOTE.search(location):
         flags.append("globally remote, not Canada-specific")
-    if is_internship(job):
+    if _INTERN_WORD.search(title) or _INTERN_WORD.search(employment_type):  # == is_internship
         flags.insert(0, "Internship")
-    return flags
+    return tuple(flags)
 
 
 # Internships / co-ops. They are INCLUDED when open to new grads and EXCLUDED (STUDENT_ONLY) only when the text clearly

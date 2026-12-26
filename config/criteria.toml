@@ -23,6 +23,10 @@ title_include = [
   # families counted case by case (most also contain "engineer", listed so they survive an edit of that word)
   "support engineer", "systems analyst", "test engineer", "verification", "automation",
   "reliability", "solutions engineer", "technical analyst",
+  # Narrow families added in the accuracy pass: all WEAK too, so each needs technical evidence in the description.
+  # No hardware-design words (fpga, asic, vlsi, rtl): owner decision D4 / A102.
+  "quality assurance", "application support", "applications support", "service desk",
+  "soc analyst", "threat analyst", "threat detection", "threat intelligence", "identity and access",
   # French titles common in Canada (A61). Matching ignores accents ("Développeur" = "Developpeur"). "Stagiaire"
   # (intern) and "nouveau diplômé" / "finissant" (new grad) are level words: they never decide on their own.
   "développeur", "développeuse", "ingénieur", "ingénieure", "programmeur", "programmeuse", "analyste", "logiciel",
@@ -72,6 +76,9 @@ title_weak = [
   # "Cyber" alone (Cyber Risk Specialist, Cyber Implementation Specialist) is often a business role: weak (A65).
   # Generic "Carrière en ..." career-page titles are weak too.
   "cyber", "intelligence artificielle",
+  # Spelled-out QA, application / service-desk support, SOC and threat analysts (weak: judged on the description).
+  "quality assurance", "application support", "applications support", "service desk",
+  "soc analyst", "threat analyst", "threat detection", "threat intelligence", "identity and access",
 ]
 nontech_family = [
   "cashier", "checkout", "store", "retail", "teller", "representative", "mortgage", "claims", "guard",

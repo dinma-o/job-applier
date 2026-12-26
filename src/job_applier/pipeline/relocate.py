@@ -25,7 +25,7 @@ from ..fetchers.browser import BrowserFallbackFetcher, EnrichRejected
 from ..fetchers.workday import WorkdayFetcher, detail_location
 from ..models import AtsType, Criteria, Job, JobState, Remote, Stage
 from ..textutil import infer_remote
-from .filter import evaluate, is_placeholder_location, reason_code
+from .filter import evaluate, is_placeholder_location, reason_code, relaxed_criteria
 
 log = logging.getLogger(__name__)
 
@@ -141,6 +141,8 @@ def _apply(db, criteria: Criteria, state: JobState, location: str, now: datetime
     if state.stage not in _REJUDGED:
         rep.kept_stage += 1  # the next fetch's refilter pass (needs_refilter) handles scored / shortlisted jobs
         return
+    if job.job_id in db.rescued_ids():  # the owner rescued it from a title rejection: location and the rest still apply
+        criteria = relaxed_criteria(criteria)
     stage, reason = evaluate(updated, criteria, now=now)
     db.set_stage(job.job_id, stage, filter_reason=reason)
     rep.stages[stage.value] += 1

@@ -127,7 +127,7 @@ def shortlist(db: Database, job_id: str, *, criteria: Criteria | None = None, fo
     state = db.get_job(job_id)
     if state is None:
         raise ValueError(f"unknown job: {job_id}")
-    block = rule_block(state.job, criteria) if criteria is not None else ""
+    block = rule_block(state.job, criteria, rescued=job_id in db.rescued_ids()) if criteria is not None else ""
     if block and not force:
         raise ValueError(f"job {job_id} not shortlisted: {block} (use --force to override)")
     if block:

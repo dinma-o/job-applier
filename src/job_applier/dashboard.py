@@ -10,6 +10,7 @@ never contains secrets, profile contents or full job descriptions.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -23,7 +24,8 @@ from .digest import _score_of
 from .models import Criteria, Stage, Tier
 from .netcheck import SKIPPED_NOTE, is_outage_error, read_run_status
 from .pipeline.filter import (LEVEL_PENDING_PREFIX, TECH_PENDING_PREFIX, display_location, location_status, maybe_reason,
-                              required_years, rule_block, stretch_flags)
+                              required_years, rule_block_cached, criteria_fingerprint, stretch_flags)
+from .pipeline.rank import rank_roles
 from .textutil import clean_title
 from .tracker import due_followups
 
@@ -122,8 +124,12 @@ def _last_batch(db: Database, excluded: set[str] | frozenset[str] = frozenset())
     rows = db.conn.execute(
         "SELECT company_id, started_at, finished_at, ok, job_count, error FROM fetch_runs ORDER BY id DESC LIMIT 5000"
     ).fetchall()
+    running = db.conn.execute("SELECT MIN(started_at) FROM fetch_run_summaries WHERE state = 'running'").fetchone()[0]
+    running_at = _parse(running) if running else None  # a check in progress is not "the last run" yet
     batch, prev = [], None
     for r in rows:
+        if running_at is not None and (_parse(r["started_at"]) or running_at) >= running_at:
+            continue
         if r["company_id"] in excluded or (not r["ok"] and is_outage_error(r["error"])):
             continue
         s = _parse(r["started_at"])
@@ -313,11 +319,31 @@ def _company_names(db: Database):
 def _last_summary(db: Database) -> dict | None:
     """The newest fetch summary of a full or scheduled run (a one-company repair fetch never replaces it)."""
     best = None
-    for sc in ("all", "scheduled"):
-        r = db.last_fetch_summary(scope=sc)
+    for sc in ("all", "scheduled"):  # only runs that ended: one still running (or one that died) has no results to show
+        r = _finished_summary(db, sc)
         if r and (best is None or r["id"] > best["id"]):
             best = r
     return best
+
+
+def _finished_summary(db: Database, scope: str) -> dict | None:
+    r = db.conn.execute("SELECT * FROM fetch_run_summaries WHERE scope = ? AND state IN ('done','stopped') "
+                        "ORDER BY id DESC LIMIT 1", (scope,)).fetchone()
+    if r is None:
+        return None
+    d = dict(r)
+    try:
+        d["detail"] = json.loads(d.pop("detail_json") or "{}")
+    except ValueError:
+        d["detail"] = {}
+    return d
+
+
+def _interrupted(db: Database, sm: dict | None) -> bool:
+    """True when the newest full run died before it finished (state 'abandoned') and nothing finished since."""
+    r = db.conn.execute("SELECT id, state FROM fetch_run_summaries WHERE scope IN ('all','scheduled') "
+                        "AND state IN ('done','stopped','abandoned') ORDER BY id DESC LIMIT 1").fetchone()
+    return bool(r and r["state"] == "abandoned" and (sm is None or r["id"] > sm["id"]))
 
 
 def _run_note(db: Database, start: datetime | None) -> str:
@@ -335,7 +361,8 @@ def _run_note(db: Database, start: datetime | None) -> str:
     return str(st.get("note") or SKIPPED_NOTE)
 
 
-def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start: datetime | None) -> dict:
+def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start: datetime | None, *,
+                   scorer=None, rank_weights: dict | None = None) -> dict:
     """Every open job in passed_filter / scored / shortlisted whose location is confirmed and whose years rule ran
     (it has a description). Plus the provisional jobs and the ones that cannot be counted yet."""
     states = db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.SCORED, Stage.SHORTLISTED])  # open jobs only
@@ -351,6 +378,13 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
     shared = {cid: {u: len(t) for u, t in per.items()} for cid, per in titles_at.items()}
     roles, lacking, unconfirmed = [], 0, []
     today = now.astimezone(timezone.utc).date()
+    rescued = db.rescued_ids()  # rescued from a title rejection: judged on the non-title rules only
+    hidden = db.hidden_ids()
+
+    criteria_key = criteria_fingerprint(criteria)
+
+    def blocked(job) -> str:
+        return rule_block_cached(job, criteria, rescued=job.job_id in rescued, criteria_key=criteria_key)
 
     def role_row(st, maybe: str) -> dict:
         job = st.job
@@ -368,6 +402,7 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
             "pct": st.match_pct if st.tier else None, "rank": _tier_rank(st.tier),
             "flags": stretch_flags(job), "closes": closes, "maybe": maybe,
             "new": bool(start and first and first >= start), "state": st,
+            "rescued": job.job_id in rescued,
         }
 
     for st in states:
@@ -381,11 +416,15 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
         if not job.description_text.strip():
             lacking += 1  # the years rule never ran: not counted until the description loads
             continue
-        if rule_block(job, criteria):
+        if blocked(job):
             continue  # render-time guard: a stale stored stage never shows a job the title/years rule excludes
         roles.append(role_row(st, ""))
     roles = _collapse_duplicates(roles, companies)
-    roles.sort(key=lambda r: (r["rank"], -(r["pct"] or 0), r["company"].lower(), r["title"].lower()))
+    hidden_roles = [r for r in roles if r["job_id"] in hidden]  # the owner's Hide: out of the list and the counts
+    priorities = {cid: (co.priority if co else "") for cid, co in companies.items()}
+    roles = rank_roles(roles, hidden=hidden, now=now, scorer=scorer, priorities=priorities, weights=rank_weights)
+    # Scored tier first (when scoring is on), then the free rank score, then the rank module's own tie-break order.
+    roles.sort(key=lambda r: (r["rank"], -(r["pct"] or 0)))
     provisional = db.list_jobs(stages=[Stage.PROVISIONAL])  # open jobs only
     for st in provisional:
         if st.filter_reason.startswith((TECH_PENDING_PREFIX, LEVEL_PENDING_PREFIX)):
@@ -399,16 +438,18 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
     for st, why in maybe_states:
         co = companies.get(st.job.company_id) or db.get_company(st.job.company_id)
         companies.setdefault(st.job.company_id, co)
-        if st.job.job_id in maybe_seen or (co is not None and not co.active) or rule_block(st.job, criteria):
+        if st.job.job_id in maybe_seen or (co is not None and not co.active) or blocked(st.job):
             continue
         maybe_seen.add(st.job.job_id)
         maybe.append(role_row(st, why))
     maybe = _collapse_duplicates(maybe, companies)
+    hidden_roles += [r for r in maybe if r["job_id"] in hidden]
+    maybe = [r for r in maybe if r["job_id"] not in hidden]
     maybe.sort(key=lambda r: (r["company"].lower(), r["title"].lower()))
     seen: set[str] = set()
     pending = []
     for st in unconfirmed:
-        if st.job.job_id in seen:
+        if st.job.job_id in seen or st.job.job_id in hidden:
             continue
         seen.add(st.job.job_id)
         co = db.get_company(st.job.company_id)
@@ -428,17 +469,20 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
                 deadlines.append(r)
     deadlines.sort(key=lambda r: (r["closes"], r["company"].lower()))
     link_counts = {k: sum(1 for r in roles if r["link"] == k) for k in ("direct", "general", "none")}
-    return {"roles": roles, "maybe": maybe, "lacking": lacking, "unconfirmed": pending, "deadlines": deadlines,
+    hidden_roles.sort(key=lambda r: (r["company"].lower(), r["title"].lower()))
+    return {"roles": roles, "hidden": hidden_roles, "maybe": maybe, "lacking": lacking, "unconfirmed": pending, "deadlines": deadlines,
             "link_counts": link_counts, "no_link_roles": [f'{r["company"]}: {r["title"]}' for r in roles if r["link"] == "none"]}
 
 
-def counted_roles(db: Database, criteria: Criteria | None = None, *, now: datetime | None = None) -> dict:
+def counted_roles(db: Database, criteria: Criteria | None = None, *, now: datetime | None = None, scorer=None,
+                  rank_weights: dict | None = None) -> dict:
     """Read-only: the dashboard's 'All counted live roles' data (keys roles, lacking, unconfirmed, ...), so the
     web board lists exactly the same jobs. Same rules as ``collect``."""
     now = now or datetime.now(timezone.utc)
     inactive = {r["company_id"] for r in db.conn.execute("SELECT company_id FROM companies WHERE active = 0")}
     _batch, start, _finish = _last_batch(db, inactive)
-    return _counted_roles(db, criteria or Criteria(), _company_names(db), now, start)
+    return _counted_roles(db, criteria or Criteria(), _company_names(db), now, start, scorer=scorer,
+                          rank_weights=rank_weights)
 
 
 def collect(db: Database, *, now: datetime | None = None, root: Path | None = None,
@@ -530,6 +574,7 @@ def collect(db: Database, *, now: datetime | None = None, root: Path | None = No
     d["rate_limited"] = sum(1 for r in latest.values() if not r["ok"] and "rate limited" in (r["error"] or "").lower())
     d["summary"] = None
     sm = _last_summary(db)
+    d["interrupted"] = _interrupted(db, sm)
     if sm:
         det = sm["detail"]
         # failures caused by the network being down (older runs recorded them as failures) are not company failures
@@ -692,6 +737,8 @@ def _coverage(d: dict) -> str:
     if d["counted_no_link_roles"]:
         h.append(("Roles with no link", _names(d["counted_no_link_roles"])))
     sm = d["summary"]
+    if d.get("interrupted"):
+        h.append(("Last check", "The last check stopped early and didn't finish; the companies it did not reach are listed as not checked"))
     if sm:
         h.append(("Companies checked ok",
                   f'{sm["ok"]} of {sm["attempted"]} attempted ({sm["active"]} active; {sm["empty"]} returned no roles)'))

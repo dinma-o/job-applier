@@ -54,12 +54,13 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
         return tailor_queue.select(db, settings, limit=limit, criteria=criteria, max_years=max_years).jobs
     auto = settings.auto
     out = []
+    rescued = db.rescued_ids()
     for s in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):
         if not s.job.description_text.strip():
             continue  # never apply on a score made without the posting text
         if db.get_application(s.job.job_id):
             continue
-        if criteria is not None and rule_block(s.job, criteria):
+        if criteria is not None and rule_block(s.job, criteria, rescued=s.job.job_id in rescued):
             continue  # title/years rule: never queued (refilter moves it out of the stage)
         pct = s.match_pct or 0
         if s.tier == Tier.FIT:

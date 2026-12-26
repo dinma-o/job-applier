@@ -53,6 +53,26 @@ def setup_report(port: int, app_url: str, *, runner: Callable = subprocess.run, 
     return out
 
 
+def _warm_board_cache(app: App) -> None:
+    """Build the Board once in the background at start, so the first click after a restart is fast
+    (the rule cache in pipeline/filter.py starts empty). Best effort: a failure here only means a slow first load."""
+    import threading
+
+    def warm() -> None:
+        try:
+            from . import board
+
+            db = app.db()
+            try:
+                board.board_rows(db, app.criteria())
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=warm, name="board-warm", daemon=True).start()
+
+
 def run_command(ctx, *, out: Callable[[str], None] = print) -> int:
     a = ctx.args
     s = ctx.settings
@@ -102,6 +122,7 @@ def run_command(ctx, *, out: Callable[[str], None] = print) -> int:
         return 1
     if worker is not None:
         worker.start()
+    _warm_board_cache(app)
     out(f"Private web app on http://{BIND_HOST}:{port} (this Mac only). "
         + ("Worker on." if worker else "Viewing only (no worker)."))
     out("Phone: `tailscale serve --bg %d` once, then open your ts.net address. `./run web setup` shows the steps." % port)

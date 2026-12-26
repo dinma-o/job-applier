@@ -369,6 +369,7 @@ class Repairer:
         self._clock = clock
         self.started = now_iso()
         self.deadline = clock() + max(0.0, settings.boards.max_minutes) * 60
+        self._wall0, self._wall_limit = time.time(), max(0.0, settings.boards.max_minutes) * 60  # real time, sleep included
         self.search_disabled = False  # set when the LLM budget or rate limit is hit: no more searches this run
         self.search, self._now = search, now
         self.terms = list(search_terms or [])
@@ -379,7 +380,7 @@ class Repairer:
 
     def stop(self) -> bool:
         """Request cap or wall-clock cap reached: finish nothing new."""
-        if self._clock() >= self.deadline:
+        if self._clock() >= self.deadline or time.time() - self._wall0 >= self._wall_limit:
             self.report.timed_out = True
         return self.guard.capped or self.report.timed_out
 

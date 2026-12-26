@@ -305,6 +305,11 @@ class WebChecksBase(WebBase):
         st, _, body = self.request("GET", path, cookie=self.token)
         return st, body.decode()
 
+    def _no_dns(self):
+        p = mock.patch.object(checks, "resolves_public", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
 
 class WebChecksTests(WebChecksBase):
     def test_healthy_has_no_banner(self):
@@ -436,6 +441,7 @@ class WebChecksTests(WebChecksBase):
             self.assertNotIn(mock.call(os.getpid(), signal.SIGTERM), kill.call_args_list)
 
     def test_fix_link_validates_updates_sheet_and_queues_a_retry(self):
+        self._no_dns()  # resolves_public would do a real DNS lookup inside the server thread (10 s client timeout)
         self.settings.paths.companies_source = "data/Companies.csv"
         sheet = self.data / "Companies.csv"
         sheet.write_text("Company,Careers URL\nKinaxis,https://dead.example\n", encoding="utf-8")
@@ -924,6 +930,7 @@ class SheetEditTests(unittest.TestCase):
 
 class XlsxNoteTests(WebChecksBase):
     def test_fix_link_says_to_update_the_sheet_when_it_cannot_be_edited(self):
+        self._no_dns()
         self.settings.paths.companies_source = "data/Companies.xlsx"
         (self.data / "Companies.xlsx").write_bytes(b"PK")
         with mock.patch("job_applier.checks.subprocess.Popen"):

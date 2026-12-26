@@ -84,3 +84,39 @@ class WeakTitleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AccuracyPassTests(unittest.TestCase):
+    """New weak families: judged on description evidence, never admitted on the title alone. No hardware words (D4)."""
+
+    EVID = "Python, SQL, Linux, Docker and git are used daily."
+
+    def stage(self, title, desc=""):
+        return evaluate(mk(title, desc=desc), real(), now=NOW)
+
+    def test_new_families_pass_with_evidence(self):
+        for t in ("Quality Assurance Analyst", "Application Support Analyst", "Service Desk Analyst", "SOC Analyst, Junior",
+                  "Threat Intelligence Analyst", "Identity and Access Management Analyst"):
+            with self.subTest(title=t):
+                self.assertEqual(self.stage(t, self.EVID)[0], Stage.PASSED_FILTER)
+
+    def test_new_families_rejected_without_evidence_and_provisional_without_text(self):
+        for t in ("Quality Assurance Analyst", "Service Desk Analyst"):
+            with self.subTest(title=t):
+                s, r = self.stage(t, "Greet guests and answer phones all day.")
+                self.assertEqual((s, reason_code(r)), (Stage.FILTERED_OUT, "NOT_TECHNICAL"))
+                self.assertEqual(self.stage(t)[0], Stage.PROVISIONAL)
+
+    def test_qa_specialist_stays_excluded_and_hardware_not_added(self):
+        s, r = self.stage("Quality Assurance Specialist, Nuclear", self.EVID)
+        self.assertEqual(reason_code(r), "TITLE_EXCLUDED")
+        for t in ("FPGA Design Engineer New Grad", "VLSI Physical Design", "ASIC Verification"):
+            c = real()
+            for word in ("fpga", "asic", "vlsi", "rtl"):
+                self.assertNotIn(word, [x.lower() for x in c.title_include + c.title_weak + c.title_strong])
+
+    def test_excluded_title_is_labelled_excluded_not_not_included(self):
+        s, r = self.stage("Senior Account Representative")
+        self.assertEqual(reason_code(r), "TITLE_EXCLUDED")
+        s, r = self.stage("Warehouse Associate")
+        self.assertEqual(reason_code(r), "TITLE_NOT_INCLUDED")

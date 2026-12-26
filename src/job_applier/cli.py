@@ -389,6 +389,8 @@ def _fetch_ids(ctx) -> list[str] | None:
     return list(dict.fromkeys(ids)) or None
 
 
+LAUNCHD_LABEL = "com.local.job-applier.daily"  # the Label in scripts/com.local.job-applier.daily.plist.example.xml
+LIVENESS_MAX_SECONDS = 1800  # one liveness pass stops after this long (awake or real time); the rest waits a day
 _HELD_LOCKS: set = set()  # data dirs whose fetch lock this process holds through _held_lock
 
 
@@ -431,6 +433,7 @@ def _run_fetch(ctx):
     force = bool(getattr(ctx.args, "force", False))
     scope = "subset" if ids else "full" if force else "quick"
     stop = threading.Event()
+    phased = bool(getattr(ctx, "phased", False)) and not ids
     progress = checks.Progress(data_dir or Path("."), scope)
     progress.flush = (lambda: None) if data_dir is None else progress.flush
     previous = None
@@ -445,8 +448,23 @@ def _run_fetch(ctx):
             except ValueError:  # not the main thread (tests): no handler
                 previous = None
             progress.flush()
+            try:  # a run that died earlier left a 'running' row; its lock is gone, so close it
+                n = ctx.db.abandon_running_summaries()
+                if n:
+                    print(f"Closed {n} earlier check(s) that never finished (marked abandoned).")
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not close old running rows: %s", type(e).__name__)
+            minutes = float(getattr(ctx.settings.ingest, "wait_for_network_minutes", 0) or 0)
+
+            def on_wake(gap: float) -> None:  # the Mac slept: wait for the network before work resumes
+                print(f"The Mac slept for about {int(gap // 60)} min; waiting for the network before going on.")
+                netcheck.wait_for_network(minutes, probe=getattr(ctx, "network_probe", None) or netcheck.probe_host,
+                                          sleep=getattr(ctx, "sleep", None) or time.sleep)
+
             return ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest, company_ids=ids, force=force,
-                              skip_ids=_skip_ids(ctx), stop=stop.is_set, progress=progress.update)
+                              skip_ids=_skip_ids(ctx), stop=stop.is_set, progress=progress.update,
+                              trigger=_trigger(), phased=phased, on_phase1=getattr(ctx, "on_phase1", None),
+                              on_phase=progress.set_phase, on_wake=on_wake)
         finally:
             if previous is not None:
                 try:
@@ -455,6 +473,54 @@ def _run_fetch(ctx):
                     pass
             if data_dir is not None:
                 progress.clear()
+
+
+def _trigger() -> str:
+    """Who started this process: the web app (it passes a lock nonce), launchd, or someone at the command line."""
+    if os.environ.get("JOB_APPLIER_LOCK_NONCE"):
+        return "web"
+    return "launchd" if _launched_by_launchd() else "cli"
+
+
+def _launched_by_launchd() -> bool:
+    return os.environ.get("XPC_SERVICE_NAME", "") == LAUNCHD_LABEL
+
+
+def _crumb(ctx, outcome: str, note: str = "", crumb_id: int = 0) -> int:
+    """One row per launch of ``daily`` in daily_runs, so a missed day can be told from a skipped one. With
+    ``crumb_id`` the row is updated instead. Never raises (a context with no database just gets 0)."""
+    try:
+        db = ctx.db
+        if crumb_id:
+            with db.transaction() as tx:
+                tx.execute("UPDATE daily_runs SET outcome = ?, note = ? WHERE id = ?", (outcome[:200], note[:500], crumb_id))
+            return crumb_id
+        return db.add_daily_run(trigger=_trigger(), outcome=outcome, pid=os.getpid(), note=note)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+class _Stamped:
+    """stdout wrapper for the unattended run: every line gets a time, so daily.log shows when things happened."""
+
+    def __init__(self, inner):
+        self._inner, self._start = inner, True
+
+    def write(self, text: str) -> int:
+        out = []
+        for part in text.splitlines(keepends=True):
+            if self._start:
+                out.append(datetime.now().strftime("[%H:%M:%S] "))
+            out.append(part)
+            self._start = part.endswith("\n")
+        self._inner.write("".join(out))
+        return len(text)
+
+    def flush(self) -> None:
+        self._inner.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 def _notify_unchecked(ctx, report) -> None:
@@ -487,7 +553,8 @@ def _note_outage(ctx, report) -> bool:
 def _run_liveness(ctx: Context, company_ids: list[str] | None = None):
     from .pipeline.liveness import verify_live
 
-    report = verify_live(ctx.db, ctx.http(), company_ids=company_ids, skip_ids=_skip_ids(ctx))
+    report = verify_live(ctx.db, ctx.http(), company_ids=company_ids, skip_ids=_skip_ids(ctx),
+                         max_seconds=LIVENESS_MAX_SECONDS)
     for line in report.summary_lines():
         print(line)
     return report
@@ -498,11 +565,27 @@ def cmd_verify_live(ctx: Context) -> int:
     return 0
 
 
+def retry_locked(fn, *, tries: int = 4, pause: float = 5.0, sleep=time.sleep):
+    """Run ``fn``; if the database is still locked after SQLite's own 30 s busy wait (the web app is mid-write),
+    wait and try again a few times before giving up. ``fn`` must be safe to repeat (refilter is)."""
+    import sqlite3
+
+    for attempt in range(tries):
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or attempt == tries - 1:
+                raise
+            print(f"The database is busy (the web app is writing); trying again in {int(pause)} s.")
+            sleep(pause)
+
+
 def cmd_refilter(ctx: Context) -> int:
     from .pipeline.ingest import RULE_NOTE, refilter_detail
 
     dry = getattr(ctx.args, "dry_run", False)
-    res = refilter_detail(ctx.db, ctx.criteria(), dry_run=dry)
+    crit = ctx.criteria()
+    res = retry_locked(lambda: refilter_detail(ctx.db, crit, dry_run=dry))
     print(f"{'Would re-filter' if dry else 'Re-filtered'}: {res.passed} pass, {res.provisional} location unconfirmed, "
           f"{res.filtered} filtered out")
     for code, n in sorted(res.newly_by_code.items()):
@@ -807,17 +890,79 @@ def _run_digest(ctx: Context, *, since: str | None, extra, email: bool) -> None:
         print("Digest emailed" if sent else "Digest NOT emailed (check [email] settings and env vars)")
 
 
+def _after_phase1(ctx, report) -> None:
+    """The fast API boards are done and their roles are stored and filtered: refresh the dashboard now, so the Board
+    shows them while Workday and the browser sites are still being read."""
+    print(f"Phase 1 done: {getattr(report, 'attempted', 0)} fast boards read, {getattr(report, 'new_jobs', 0)} new roles. "
+          "Workday and browser sites continue.")
+    _run_dashboard(ctx, notify=False)
+
+
+def _notify_finished(ctx, report) -> bool:
+    """The slow phase ended: one local notification (and the phone reminder if that is already on). True = sent."""
+    try:
+        from . import notify
+
+        res = notify.check_finished_alert(ctx.settings, ctx.db, report)
+        if res is not None:
+            print(f"Check-finished alert: {res.status}")
+        return res is not None and res.ok
+    except Exception as e:  # noqa: BLE001
+        log.warning("check-finished alert failed: %s", type(e).__name__)
+        return False
+
+
 def cmd_daily(ctx: Context) -> int:
-    """fetch -> score -> sync -> digest. Designed for a daily launchd/cron run."""
+    """fetch -> score -> sync -> digest. Designed for a daily launchd/cron run. ``--if-needed`` makes it a no-op when
+    a full check already finished today (launchd calls it three times a day so one missed slot is not a missed day).
+    Every launch leaves a row in daily_runs, whatever happens."""
     from . import checks
 
+    real_stdout = None
+    if _launched_by_launchd() or os.environ.get("JOB_APPLIER_LOG_STAMPS"):
+        real_stdout, sys.stdout = sys.stdout, _Stamped(sys.stdout)
+    try:
+        print(f"=== daily start {datetime.now().astimezone().isoformat(timespec='seconds')} "
+              f"trigger={_trigger()} pid={os.getpid()}")
+        return _daily(ctx, checks)
+    finally:
+        if real_stdout is not None:
+            sys.stdout = real_stdout
+
+
+def _nothing_needed(ctx, checks) -> bool:
+    """``--if-needed``, with the lock held: True when today's full check is complete. A row still 'running' belongs
+    to a process that is gone (we hold the lock), so it is closed as abandoned first. When today's run was cut short,
+    only the companies it did not reach are read."""
+    try:
+        ctx.db.abandon_running_summaries()
+        if checks.ran_today(ctx.db):
+            return True
+        resume = checks.resume_ids(ctx.db)
+        if resume:
+            ctx.args.unreached = True
+            print(f"Today's check did not reach {len(resume)} companies; reading only those.")
+    except Exception:  # noqa: BLE001 - when in doubt, run
+        pass
+    return False
+
+
+def _daily(ctx, checks) -> int:
     started = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     ctx.args.force = True  # the daily run attempts every active company, whatever [ingest] scheduled says
+    ctx.phased = True
+    ctx.on_phase1 = lambda rep: _after_phase1(ctx, rep)
+    crumb = _crumb(ctx, "started")
     outcome, report = "ok", None
     extra: list[tuple[str, list[str]]] = []
+    finished_local = False
     try:
         # One lock covers the wait for the network, the fetch and the board-repair fetch.
         with _held_lock(ctx):
+            if getattr(ctx.args, "if_needed", False) and _nothing_needed(ctx, checks):
+                _crumb(ctx, "skipped: already ran today", crumb_id=crumb)
+                print("A full check already finished today, so this slot did nothing (daily --if-needed).")
+                return 0
             if not _network_ok(ctx):
                 outcome = "offline"
             else:
@@ -830,23 +975,31 @@ def cmd_daily(ctx: Context) -> int:
                 elif getattr(report, "stopped", False):
                     outcome = "stopped"
                 else:
+                    finished_local = _notify_finished(ctx, report)
                     extra.append(("Fetch run", report.summary_lines()))
                     _run_board_repair(ctx, extra)
     except checks.AlreadyRunning:
+        _crumb(ctx, "skipped: already running", crumb_id=crumb)
         print("A check is already running, so the daily fetch was skipped (nothing was changed).")
         return 0
+    except BaseException as e:
+        _crumb(ctx, f"failed: {type(e).__name__}", str(e)[:200], crumb_id=crumb)
+        raise
     if outcome == "offline":
         # Offline: do nothing that could look like a company problem, send no notification; the dashboard says why.
+        _crumb(ctx, "skipped: offline", crumb_id=crumb)
         print(f"{netcheck.SKIPPED_NOTE}: the daily run was skipped; nothing was fetched, marked or closed.")
         netcheck.write_run_status(ctx.settings.data_dir, "skipped", netcheck.SKIPPED_NOTE)
         _run_dashboard(ctx, notify=False)
         return 0
     if outcome == "outage":
+        _crumb(ctx, "stopped: network outage", crumb_id=crumb)
         print("The network went down during the run: board repair, liveness and the rest of the daily steps are "
               "skipped; no failure, link status or board status was changed for the unreached companies.")
         _run_dashboard(ctx, notify=False)
         return 0
     if outcome == "stopped":
+        _crumb(ctx, "stopped", crumb_id=crumb)
         print("The fetch was stopped before it finished, so the rest of the daily run (board repair, liveness, scoring, "
               "sync, digest) was skipped. Nothing was marked failed; run it again when you are ready.")
         return 1
@@ -865,8 +1018,9 @@ def cmd_daily(ctx: Context) -> int:
     _run_daily_score(ctx, extra)
     _run_sync(ctx)
     _run_digest(ctx, since=started, extra=extra, email=False)
-    _run_dashboard(ctx, notify=True)
+    _run_dashboard(ctx, notify=not finished_local)  # the finish alert already said it, locally
     _notify_iphone(ctx)
+    _crumb(ctx, "ran", crumb_id=crumb)
     return 0
 
 
@@ -879,6 +1033,39 @@ def _criteria_or_none(ctx):
         return None
 
 
+def _enrich_kwargs(ctx, minutes: float | None = None) -> dict:
+    """The Maybe-backlog settings for one description pass: a time budget, the dynamic browser cap, the Workday read
+    cap and the give-up count (all from [ingest])."""
+    st = ctx.settings.ingest
+    m = float(st.enrich_budget_minutes if minutes is None else minutes)
+    return dict(browser_limit=st.browser_enrich_per_run, criteria=_criteria_or_none(ctx), budget_seconds=m * 60,
+                dynamic_cap=st.enrich_dynamic_cap, workday_limit=st.workday_enrich_per_run,
+                giveup_attempts=st.enrich_giveup_attempts, browser_workers=max(1, st.browser_workers))
+
+
+def cmd_enrich(ctx: Context) -> int:
+    """Read the descriptions that are missing (the Maybe backlog first), within a time budget, then stop cleanly."""
+    from . import checks
+    from .pipeline import ingest as _ing
+
+    if not _network_ok(ctx, wait=False):
+        return 1
+    rep = _ing.EnrichReport()
+    try:
+        with _held_lock(ctx):
+            got, still = _ing.enrich_missing(ctx.db, ctx.http(), report=rep,
+                                             **_enrich_kwargs(ctx, getattr(ctx.args, "budget_minutes", None)))
+    except checks.AlreadyRunning:
+        print("A check is already running. Try again when it has finished.")
+        return 1
+    print(f"Descriptions: fetched {got}, {still} still missing. {rep.summary()}")
+    if rep.out_of_time:
+        print("Stopped at the time budget; run `./run enrich` again to carry on.")
+    if rep.gave_up:
+        print(f"{rep.gave_up} roles are listed as gave up (still pickable): {_ing.gave_up_reason(ctx.settings.ingest.enrich_giveup_attempts)}")
+    return 0
+
+
 def _run_daily_score(ctx: Context, extra: list[tuple[str, list[str]]]) -> None:
     """The daily scoring step. With [scoring] enabled = false it makes no model call (it only reads descriptions)."""
     if not ctx.settings.scoring.enabled:
@@ -886,7 +1073,7 @@ def _run_daily_score(ctx: Context, extra: list[tuple[str, list[str]]]) -> None:
         try:
             from .pipeline.ingest import enrich_missing
 
-            got, still = enrich_missing(ctx.db, ctx.http(), browser_limit=ctx.settings.ingest.browser_enrich_per_run, criteria=_criteria_or_none(ctx))
+            got, still = enrich_missing(ctx.db, ctx.http(), **_enrich_kwargs(ctx))
             extra.append(("Job descriptions", [f"fetched {got} that were missing",
                                                f"{still} still unavailable: these are not tailored until they load"]))
         except Exception as e:  # noqa: BLE001 - never stop the digest
@@ -1132,7 +1319,7 @@ def _select_for_apply(ctx: Context):
         states = []
         for r in ctx.args.refs:
             st = ctx.require_job(r)
-            block = rule_block(st.job, ctx.criteria())
+            block = rule_block(st.job, ctx.criteria(), rescued=st.job.job_id in ctx.db.rescued_ids())
             if block and not getattr(ctx.args, "force", False):
                 print(f"  skipped {r}: {block} (pass --force to override)")
                 continue
@@ -1975,7 +2162,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("daily", cmd_daily, "fetch, score, sync and digest in one go (for launchd/cron)")
     sp.add_argument("--score-limit", type=int, default=None)
+    sp.add_argument("--if-needed", action="store_true",
+                    help="do nothing when a full check already finished today (what the launchd slots run)")
     add_provider(sp)
+
+    sp = add("enrich", cmd_enrich, "read missing job descriptions (Maybe roles first) within a time budget, then stop cleanly")
+    sp.add_argument("--budget-minutes", type=float, default=None, help="stop after this long (default [ingest] enrich_budget_minutes)")
 
     sp = add("probe", cmd_probe, "read-only check of how many open jobs' application forms the automation can handle")
     sp.add_argument("--limit", type=int, default=30, help="jobs to visit (default 30, hard max 60)")
@@ -2009,7 +2201,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(levelname)s %(name)s: %(message)s")
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     ctx: Context | None = None
     try:
         ctx = Context(args)

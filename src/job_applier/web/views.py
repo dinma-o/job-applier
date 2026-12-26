@@ -471,6 +471,9 @@ def queue_card(r: dict) -> str:
     cancel = (f'<button type="button" class="ghost js-cancel" data-ref="{escape(r["ref"])}">Cancel</button>'
               if r["status"] == "selected" else "")
     extra = f'<a class="btn primary" href="/live/{escape(r["ref"])}">Open</a>' if r["status"] == "needs_you" else ""
+    if r.get("needs_reopen"):
+        extra = f'<a class="btn primary" href="/review/{escape(r["ref"])}">Re-open</a>'
+        r = {**r, "message": review_mod.REOPEN_LINE}
     return (f'<li class="card qrow" data-ref="{escape(r["ref"])}">{avatar(r["company"])}<div class="qb"><div class="l1"><span class="co">{escape(r["company"])}</span> '
             f'{pill(r["status"])}</div><b>{escape(r["title"])}</b>{_steps(r["status"])}'
             f'<span class="mut small">{escape(r["message"])}</span><div class="btnrow">{extra} {cancel}</div></div></li>')
@@ -590,7 +593,8 @@ def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> st
 
 def review_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:
     li = "".join(f'<li class="card qrow">{avatar(r["company"])}<div class="qb"><span class="co">{escape(r["company"])}</span><b>{escape(r["title"])}</b>'
-                 f'<div class="btnrow"><a class="btn primary" href="/review/{escape(r["ref"])}">Review</a></div></div></li>' for r in rows)
+                 f'{"<span class='mut small'>Form closed; re-open it first.</span>" if r.get("needs_reopen") else ""}'
+                 f'<div class="btnrow"><a class="btn primary" href="/review/{escape(r["ref"])}">{"Re-open" if r.get("needs_reopen") else "Review"}</a></div></div></li>' for r in rows)
     body = ('<h1 class="ph">Review</h1><p class="mut">Filled applications waiting for you. Nothing is sent until you type submit.</p>'
             '<p class="small"><a href="/applied">Applied</a> · <a href="/devices">Devices</a></p>'
             + (f'<ul class="cards">{li}</ul>' if rows else '<p class="mut">Nothing to review yet.</p>'))
@@ -622,7 +626,7 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
 
 
 def review_detail_page(ref: str, company: str, title: str, view: dict, *, status: str, message: str, can_act: bool,
-                       csrf: str, counts: dict | None = None) -> str:
+                       csrf: str, counts: dict | None = None, reopen: bool = False) -> str:
     ref_e = escape(ref)
     files = view["files"]
     q = quote
@@ -655,20 +659,25 @@ def review_detail_page(ref: str, company: str, title: str, view: dict, *, status
     note = "" if can_act else '<p class="warn">Viewing only: the worker is off, so nothing can be submitted from here.</p>'
     if can_act and not has_plan:
         note = f'<p class="warn">{escape(review_mod.PLAN_UNAVAILABLE)}</p>'
+    if reopen and can_act:  # nothing is open behind this review: one line and one button, no submit box
+        note = (f'<p class="warn" id="reopennote">{escape(review_mod.REOPEN_LINE)}</p>'
+                '<p><button type="button" id="reopenbtn" class="primary">Re-open</button></p>')
     body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p>'
             f'<p id="outcome" role="status" class="outcome" data-status="{escape(status)}">{escape(message)}</p>{note}'
             f'<div id="rv" data-ref="{ref_e}" data-plan="{escape(view.get("plan_hash") or "")}" data-blocked="{1 if empty else 0}">'
             f'<h2>The filled form</h2><div class="shots panelbox">{shots}</div>'
             f'<h2>What was filled</h2>{table}'
             f'<h2>Left for you</h2>' + (f'<ul>{manual}</ul>' if manual else '<p class="mut">Nothing left for you.</p>')
-            + f'<p class="btnrow">{" ".join(links)}</p>{gate}{acks}'
+            + f'<p class="btnrow">{" ".join(links)}</p>' + ("" if reopen and can_act else f"{gate}{acks}")
+            + ('<div class="actions"><button type="button" id="holdbtn" class="ghost">Hold</button> <button type="button" id="skipbtn" class="ghost">Skip</button></div></div>'
+               if reopen and can_act else
             '<div class="actions"><button type="button" id="submitbtn" class="primary"' + off + '>Submit</button> '
-            f'<button type="button" id="holdbtn" class="ghost"{off}>Hold</button> <button type="button" id="skipbtn" class="ghost"{off}>Skip</button></div></div>'
-            '<div class="sheet" id="submitsheet" hidden role="dialog" aria-label="Confirm submit"><div class="panel">'
+            f'<button type="button" id="holdbtn" class="ghost"{off}>Hold</button> <button type="button" id="skipbtn" class="ghost"{off}>Skip</button></div></div>')
+            + ('' if reopen and can_act else '<div class="sheet" id="submitsheet" hidden role="dialog" aria-label="Confirm submit"><div class="panel">'
             f'<h2>Submit to {escape(company)}?</h2><p>This sends the application. Type <b>submit</b> to confirm.</p>'
             '<input id="word" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" aria-label="Type submit">'
             '<p class="btnrow"><button type="button" class="ghost js-close">Cancel</button> <button type="button" id="dosubmit" class="primary" disabled>Submit</button></p>'
-            '<p id="smsg" role="status" class="mut"></p></div></div>')
+            '<p id="smsg" role="status" class="mut"></p></div></div>'))
     return layout("Review", body, csrf=csrf, active="/review", counts=counts, scripts=("review.js",))
 
 

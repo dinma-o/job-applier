@@ -196,9 +196,10 @@ def score_pending(
 
     from ..pipeline.filter import rule_block
 
+    rescued = db.rescued_ids()
     for state in pending:
         job = state.job
-        if reason := rule_block(job, criteria):  # never tier a job the title/years rule excludes
+        if reason := rule_block(job, criteria, rescued=job.job_id in rescued):  # never tier a job the title/years rule excludes
             db.set_stage(job.job_id, Stage.FILTERED_OUT, filter_reason=reason)
             continue
         try:
@@ -314,9 +315,10 @@ def rescore_stale(
         return report
     from ..pipeline.filter import rule_block
 
+    rescued = db.rescued_ids()
     for state in stale:
         job = state.job
-        if rule_block(job, criteria):
+        if rule_block(job, criteria, rescued=job.job_id in rescued):
             continue  # excluded by the title/years rule: `refilter` moves it out, no point paying to rescore
         old_tier = state.tier.value if hasattr(state.tier, "value") else str(state.tier)
         try:
@@ -351,8 +353,9 @@ def retier(db: Database, profile: Profile, criteria: Criteria) -> list[tuple[str
     changes = []
     from ..pipeline.filter import rule_block
 
+    rescued = db.rescued_ids()
     for state in db.list_jobs(stages=[Stage.SCORED, Stage.SHORTLISTED]):
-        if not state.score_json or rule_block(state.job, criteria):
+        if not state.score_json or rule_block(state.job, criteria, rescued=state.job.job_id in rescued):
             continue
         try:
             old = from_dict(ScoreResult, json.loads(state.score_json))

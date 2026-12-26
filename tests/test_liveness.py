@@ -58,6 +58,19 @@ class LivenessTest(unittest.TestCase):
         self.assertFalse(self.is_open(ids[0]))
         self.assertTrue(self.is_open(ids[1]))
 
+    def test_closing_a_job_moves_its_queue_and_pick_out_of_the_owners_lists(self):
+        ids = self.add(2)
+        for i in ids:
+            self.db.set_queue(i, "ready_to_review")
+            self.db.select_job(i)
+            self.db.set_selection(i, "ready_to_review", "filled")
+        verify_live(self.db, FakeHttp(lambda u: 404 if u.endswith("/100") else 200))
+        self.assertEqual(self.db.get_queue(ids[0])["status"], "skipped")
+        self.assertEqual(self.db.get_queue(ids[0])["reason"], "posting_closed")
+        self.assertEqual(self.db.get_selection(ids[0])["status"], "skipped")
+        self.assertEqual(self.db.get_queue(ids[1])["status"], "ready_to_review")  # still live: untouched
+        self.assertEqual(self.db.get_selection(ids[1])["status"], "ready_to_review")
+
     def test_errors_and_5xx_leave_jobs_open(self):
         for code in (None, 500, 429):
             ids = self.add(1)

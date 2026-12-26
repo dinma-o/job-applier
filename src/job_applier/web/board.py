@@ -132,7 +132,12 @@ def unselect_refs(db: Database, refs: list[str]) -> tuple[list[str], list[dict]]
     return done, refused
 
 
-def queue_rows(db: Database) -> list[dict]:
+def needs_reopen(status: str, worker, job_id: str) -> bool:
+    """A review with no parked page behind it: nothing is open, so it cannot be submitted until it is re-opened."""
+    return status == "ready_to_review" and worker is not None and not worker.has_parked(job_id)
+
+
+def queue_rows(db: Database, worker=None) -> list[dict]:
     """Every pick with its job, newest activity last in the worker's order (oldest pick first)."""
     out = []
     names: dict[str, str] = {}
@@ -147,7 +152,8 @@ def queue_rows(db: Database) -> list[dict]:
         out.append({"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": names[cid],
                     "title": st.job.title if st else r["job_id"], "status": r["status"],
                     "message": plain.fix_pronoun(r["message"], names[cid]),
-                    "updated": r["updated_at"]})
+                    "updated": r["updated_at"],
+                    "needs_reopen": needs_reopen(r["status"], worker, r["job_id"])})
     return out
 
 
@@ -203,7 +209,7 @@ def no_check_today(db: Database, now: datetime | None = None) -> bool:
     now = (now or datetime.now(timezone.utc)).astimezone()
     marks = ",".join("?" for _ in DAILY_SCOPES)
     rows = db.conn.execute(f"SELECT started_at, finished_at FROM fetch_run_summaries WHERE scope IN ({marks}) "
-                           "ORDER BY id DESC LIMIT 10", DAILY_SCOPES).fetchall()
+                           "AND state IN ('done','stopped') ORDER BY id DESC LIMIT 10", DAILY_SCOPES).fetchall()
     runs = []
     for r in rows:
         ts = [t.astimezone() for t in (_utc(r["started_at"]), _utc(r["finished_at"])) if t is not None]
@@ -242,7 +248,7 @@ def _utc(iso: str) -> datetime | None:
 def last_full_run(db: Database, now: datetime | None = None) -> dict | None:
     """The newest fetch run whose scope is 'all' or 'scheduled' (a subset run says nothing about coverage)."""
     r = db.conn.execute("SELECT * FROM fetch_run_summaries WHERE scope IN ('all','scheduled') "
-                        "ORDER BY id DESC LIMIT 1").fetchone()
+                        "AND state IN ('done','stopped') ORDER BY id DESC LIMIT 1").fetchone()
     if not r:
         return None
     t = _utc(r["finished_at"]) or _utc(r["started_at"])
@@ -349,7 +355,7 @@ def timeline(db: Database, now: datetime | None = None, limit: int = 6) -> list[
     return (head + rest + nxt[:2])[-limit:]
 
 
-def review_rows(db: Database) -> list[dict]:
+def review_rows(db: Database, worker=None) -> list[dict]:
     ids = [r["job_id"] for r in db.list_queue(["ready_to_review"])]
     ids += [r["job_id"] for r in db.list_selections(["ready_to_review"]) if r["job_id"] not in ids]
     out = []
@@ -358,5 +364,6 @@ def review_rows(db: Database) -> list[dict]:
         if st is None:
             continue
         c = db.get_company(st.job.company_id)
-        out.append({"ref": job_ref(jid), "company": c.name if c else st.job.company_id, "title": st.job.title})
+        out.append({"ref": job_ref(jid), "company": c.name if c else st.job.company_id, "title": st.job.title,
+                    "needs_reopen": needs_reopen("ready_to_review", worker, jid)})
     return out

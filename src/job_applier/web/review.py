@@ -109,6 +109,9 @@ class PlanUnavailable(Exception):
     """The saved fill plan cannot be loaded or parsed: nothing can be checked, so nothing is submitted."""
 
 
+NOT_OPEN = "This form isn't open anymore; re-open it first."
+REOPEN_LINE = "This form isn't open anymore. Re-open it to fill and review it again."
+
 PLAN_UNAVAILABLE = "The saved answers for this form could not be read, so nothing can be submitted. Hold this job and finish it yourself."
 
 

@@ -271,7 +271,8 @@ def clear_cookie_header(*, secure: bool) -> str:
 
 _ACTIONS = frozenset({"pair", "pair_fail", "pair_locked", "select", "select_forced", "unselect", "start", "continue", "skip", "submit",
                       "hold", "revoke", "cancel", "live_click", "live_type", "live_key", "check_start", "check_stop",
-                      "check_fixlink", "check_exit", "recheck", "revoke_all", "stage"})
+                      "check_fixlink", "check_exit", "recheck", "revoke_all", "stage",
+                      "submit_refused", "reopen"})
 _SAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 

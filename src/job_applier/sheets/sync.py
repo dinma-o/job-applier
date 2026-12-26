@@ -551,7 +551,7 @@ def _apply_decision(
     if stage == Stage.SHORTLISTED and changed and criteria is not None:
         from ..pipeline.filter import rule_block
 
-        if block := rule_block(job, criteria):  # a sheet decision cannot bring back a rule-excluded job
+        if block := rule_block(job, criteria, rescued=job.job_id in db.rescued_ids()):  # a sheet decision cannot bring back a rule-excluded job
             report.unknown.append(f"job {job.job_id}: not shortlisted, {block} (`./run shortlist --force <ref>` overrides)")
             return
     if changed:

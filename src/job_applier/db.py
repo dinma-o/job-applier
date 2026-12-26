@@ -181,6 +181,50 @@ CREATE TABLE IF NOT EXISTS enrich_attempts (
 );
 """
 
+# Round 0 tables (eng-plan sections 1-5). Created idempotently by _migrate.
+_EXTRA_SCHEMA = """
+CREATE TABLE IF NOT EXISTS daily_runs (          -- one breadcrumb per daily launch, whatever happened
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT '',            -- launchd | web | cli
+    pid     INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL DEFAULT '',            -- ran | skipped: already running | skipped: offline | ...
+    note    TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS hidden_jobs (         -- owner's persistent Hide, keyed by job
+    job_id    TEXT PRIMARY KEY,
+    hidden_at TEXT NOT NULL,
+    reason    TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS rescues (             -- owner rescued a rejected role
+    job_id      TEXT PRIMARY KEY,
+    rescued_at  TEXT NOT NULL,
+    code        TEXT NOT NULL DEFAULT '',
+    phrase      TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    title       TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS lead_suggestions (    -- suggested companies from public lead lists (never auto-added)
+    name_key    TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    ats         TEXT NOT NULL DEFAULT '',
+    apply_url   TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT '',
+    role_count  INTEGER NOT NULL DEFAULT 0,
+    sample_json TEXT NOT NULL DEFAULT '[]',
+    suggested_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lead_dismissed (
+    name_key     TEXT PRIMARY KEY,
+    dismissed_at TEXT NOT NULL
+);
+"""
+
 # Jobs the owner picked in the web app. selected = waiting for the worker; the rest follow the work.
 SELECTION_STATUSES = ("selected", "tailoring", "filling", "needs_you", "ready_to_review", "submitted", "held",
                       "skipped", "failed", "cancelled")
@@ -203,8 +247,12 @@ class Database:
         self.path = Path(path)
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        # A103: wait up to 30 s for a competing writer instead of failing with "database is locked"; WAL lets
+        # readers and one writer work at once (a no-op on :memory:).
+        self.conn = sqlite3.connect(str(path), timeout=30)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout = 30000")
+        self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
         self._migrate()
@@ -228,6 +276,17 @@ class Database:
         scols = {r["name"] for r in self.conn.execute("PRAGMA table_info(selections)")}
         if "forced_reason" not in scols:
             self.conn.execute("ALTER TABLE selections ADD COLUMN forced_reason TEXT NOT NULL DEFAULT ''")
+        self.conn.executescript(_EXTRA_SCHEMA)
+        fcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(fetch_run_summaries)")}
+        for name, ddl in (("trigger", "TEXT NOT NULL DEFAULT ''"), ("phase", "INTEGER NOT NULL DEFAULT 0"),
+                          ("slept_seconds", "INTEGER NOT NULL DEFAULT 0"), ("state", "TEXT NOT NULL DEFAULT 'done'")):
+            if name not in fcols:
+                self.conn.execute(f"ALTER TABLE fetch_run_summaries ADD COLUMN {name} {ddl}")
+        ecols = {r["name"] for r in self.conn.execute("PRAGMA table_info(enrich_attempts)")}
+        if "reason" not in ecols:
+            self.conn.execute("ALTER TABLE enrich_attempts ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+        if "first_attempt_at" not in ecols:
+            self.conn.execute("ALTER TABLE enrich_attempts ADD COLUMN first_attempt_at TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -349,7 +408,38 @@ class Database:
                 )
                 if not is_open:
                     closed.append(r["job_id"])
+        if closed:
+            self.retire_closed(closed)
         return closed
+
+    CLOSED_NOTE = "This posting has closed."
+
+    def retire_closed(self, job_ids: list[str] | None = None) -> list[str]:
+        """Move closed postings out of the owner's queues: an apply_queue row waiting on the owner (needs_human,
+        ready_to_review) or a pick not yet running becomes 'skipped' with reason 'posting_closed'. Rows are kept, so
+        it is reversible: pick the job again if it reopens. A job the worker is running right now is left to the
+        worker's own check. ``job_ids`` limits it to those jobs; None checks every closed job. Returns the ids moved."""
+        ids = list(job_ids) if job_ids is not None else None
+        scope = ""
+        args: list = []
+        if ids is not None:
+            if not ids:
+                return []
+            scope = f" AND job_id IN ({','.join('?' * len(ids))})"
+            args = ids
+        moved: set[str] = set()
+        closed = "job_id IN (SELECT job_id FROM jobs WHERE is_open = 0)"
+        now = now_iso()
+        with self.transaction() as tx:
+            for r in tx.execute(f"SELECT job_id FROM apply_queue WHERE status IN ('needs_human','ready_to_review') AND {closed}{scope}", args).fetchall():
+                tx.execute("UPDATE apply_queue SET status='skipped', reason='posting_closed', detail=?, updated_at=? WHERE job_id=?",
+                           (self.CLOSED_NOTE, now, r["job_id"]))
+                moved.add(r["job_id"])
+            for r in tx.execute(f"SELECT job_id FROM selections WHERE status IN ('selected','needs_you','ready_to_review') AND {closed}{scope}", args).fetchall():
+                tx.execute("UPDATE selections SET status='skipped', message=?, updated_at=? WHERE job_id=?",
+                           (self.CLOSED_NOTE, now, r["job_id"]))
+                moved.add(r["job_id"])
+        return sorted(moved)
 
     def get_job(self, job_id: str) -> JobState | None:
         r = self.conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -444,6 +534,124 @@ class Database:
                 (started_at, now_iso(), scope, active, attempted, ok, empty, failed, skipped_no_source, deferred,
                  json.dumps(detail)))
             return int(cur.lastrowid or 0)
+
+    def start_fetch_summary(self, *, started_at: str, scope: str, trigger: str = "", phase: int = 0,
+                            active: int = 0) -> int:
+        """Insert a 'running' summary row at the start of a run (finished_at stays '') and return its id."""
+        with self.transaction() as tx:
+            cur = tx.execute(
+                "INSERT INTO fetch_run_summaries (started_at, finished_at, scope, active, trigger, phase, state)"
+                " VALUES (?, '', ?, ?, ?, ?, 'running')", (started_at, scope, active, trigger, int(phase)))
+            return int(cur.lastrowid or 0)
+
+    def finish_fetch_summary(self, run_id: int, *, state: str = "done", attempted: int = 0, ok: int = 0,
+                             empty: int = 0, failed: int = 0, skipped_no_source: int = 0, deferred: int = 0,
+                             slept_seconds: int = 0, detail: dict | None = None) -> None:
+        with self.transaction() as tx:
+            tx.execute(
+                "UPDATE fetch_run_summaries SET finished_at = ?, state = ?, attempted = ?, ok = ?, empty = ?,"
+                " failed = ?, skipped_no_source = ?, deferred = ?, slept_seconds = ?, detail_json = ? WHERE id = ?",
+                (now_iso(), state, attempted, ok, empty, failed, skipped_no_source, deferred, int(slept_seconds),
+                 json.dumps(detail or {}), run_id))
+
+    def add_slept_seconds(self, run_id: int, seconds: int) -> None:
+        with self.transaction() as tx:
+            tx.execute("UPDATE fetch_run_summaries SET slept_seconds = slept_seconds + ? WHERE id = ?",
+                       (int(seconds), run_id))
+
+    def abandon_running_summaries(self, *, except_id: int | None = None) -> int:
+        """Close rows still 'running' (their process is gone) as 'abandoned'; returns how many."""
+        with self.transaction() as tx:
+            cur = tx.execute(
+                "UPDATE fetch_run_summaries SET state = 'abandoned', finished_at = ? WHERE state = 'running'"
+                " AND id != ?", (now_iso(), except_id or 0))
+            return cur.rowcount
+
+    # ---- daily launch breadcrumbs
+
+    def add_daily_run(self, *, trigger: str, outcome: str, pid: int = 0, note: str = "", at: str | None = None) -> int:
+        with self.transaction() as tx:
+            cur = tx.execute("INSERT INTO daily_runs (at, trigger, pid, outcome, note) VALUES (?,?,?,?,?)",
+                             (at or now_iso(), trigger, int(pid), outcome[:200], note[:500]))
+            return int(cur.lastrowid or 0)
+
+    def recent_daily_runs(self, limit: int = 20) -> list[dict]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM daily_runs ORDER BY id DESC LIMIT ?", (limit,))]
+
+    # ---- hide (persistent, keyed by job)
+
+    def hide_job(self, job_id: str, reason: str = "") -> None:
+        with self.transaction() as tx:
+            tx.execute("INSERT OR IGNORE INTO hidden_jobs (job_id, hidden_at, reason) VALUES (?,?,?)",
+                       (job_id, now_iso(), reason[:200]))
+
+    def unhide_job(self, job_id: str) -> None:
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM hidden_jobs WHERE job_id = ?", (job_id,))
+
+    def hidden_ids(self) -> set[str]:
+        return {r["job_id"] for r in self.conn.execute("SELECT job_id FROM hidden_jobs")}
+
+    # ---- rescue (owner overrides a rejection)
+
+    def add_rescue(self, job_id: str, *, code: str = "", phrase: str = "", note: str = "", title: str = "") -> None:
+        with self.transaction() as tx:
+            tx.execute("INSERT OR IGNORE INTO rescues (job_id, rescued_at, code, phrase, note, title) "
+                       "VALUES (?,?,?,?,?,?)", (job_id, now_iso(), code, phrase[:200], note[:300], title[:300]))
+
+    def rescued_ids(self) -> set[str]:
+        return {r["job_id"] for r in self.conn.execute("SELECT job_id FROM rescues")}
+
+    def list_rescues(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM rescues ORDER BY rescued_at, job_id")]
+
+    # ---- meta key/value (e.g. criteria fingerprint)
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        r = self.conn.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+        return r["v"] if r else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.transaction() as tx:
+            tx.execute("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                       (key, value))
+
+    # ---- lead suggestions (suggest only; never adds a company)
+
+    def upsert_lead_suggestion(self, name_key: str, name: str, *, reason: str = "", ats: str = "",
+                               apply_url: str = "", source: str = "", role_count: int = 0,
+                               sample: list | None = None) -> None:
+        with self.transaction() as tx:
+            tx.execute(
+                "INSERT INTO lead_suggestions (name_key, name, reason, ats, apply_url, source, role_count,"
+                " sample_json, suggested_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(name_key) DO UPDATE SET"
+                " name = excluded.name, reason = excluded.reason, ats = excluded.ats, apply_url = excluded.apply_url,"
+                " source = excluded.source, role_count = excluded.role_count, sample_json = excluded.sample_json",
+                (name_key, name[:200], reason[:300], ats[:40], apply_url[:500], source[:200], int(role_count),
+                 json.dumps(sample or []), now_iso()))
+
+    def lead_suggestions(self) -> list[dict]:
+        """Open suggestions (not dismissed), most roles first. ``sample`` is the parsed sample list."""
+        out = []
+        for r in self.conn.execute(
+                "SELECT * FROM lead_suggestions WHERE name_key NOT IN (SELECT name_key FROM lead_dismissed)"
+                " ORDER BY role_count DESC, name"):
+            d = dict(r)
+            d["sample"] = json.loads(d.pop("sample_json") or "[]")
+            out.append(d)
+        return out
+
+    def dismiss_lead(self, name_key: str) -> None:
+        with self.transaction() as tx:
+            tx.execute("INSERT OR IGNORE INTO lead_dismissed (name_key, dismissed_at) VALUES (?,?)",
+                       (name_key, now_iso()))
+
+    def dismissed_leads(self) -> set[str]:
+        return {r["name_key"] for r in self.conn.execute("SELECT name_key FROM lead_dismissed")}
+
+    def clear_lead_suggestions(self) -> None:
+        with self.transaction() as tx:
+            tx.execute("DELETE FROM lead_suggestions")
 
     def record_company_results(self, run_id: int, rows: list[tuple]) -> None:
         """rows: (company_id, status, kind, message, seconds, detail). Replaces any earlier row of the same run."""
@@ -620,11 +828,22 @@ class Database:
 
     # ---- enrich backoff: a provisional role whose last description read did not resolve it waits before the next try
 
-    def record_enrich_attempt(self, job_id: str, when: str | None = None) -> None:
+    def record_enrich_attempt(self, job_id: str, when: str | None = None, reason: str = "") -> None:
+        at = when or now_iso()
         with self.transaction() as tx:
-            tx.execute("""INSERT INTO enrich_attempts (job_id, attempts, last_attempt_at) VALUES (?, 1, ?)
-                          ON CONFLICT(job_id) DO UPDATE SET attempts = attempts + 1, last_attempt_at = excluded.last_attempt_at""",
-                       (job_id, when or now_iso()))
+            tx.execute("""INSERT INTO enrich_attempts (job_id, attempts, last_attempt_at, reason, first_attempt_at)
+                          VALUES (?, 1, ?, ?, ?)
+                          ON CONFLICT(job_id) DO UPDATE SET attempts = attempts + 1,
+                              last_attempt_at = excluded.last_attempt_at, reason = excluded.reason,
+                              first_attempt_at = CASE WHEN first_attempt_at = '' THEN excluded.first_attempt_at
+                                                      ELSE first_attempt_at END""",
+                       (job_id, at, reason, at))
+
+    def enrich_attempt_info(self, job_id: str) -> dict | None:
+        """{attempts, last_attempt_at, first_attempt_at, reason} for the job, or None if never attempted."""
+        r = self.conn.execute("SELECT attempts, last_attempt_at, first_attempt_at, reason FROM enrich_attempts "
+                              "WHERE job_id = ?", (job_id,)).fetchone()
+        return dict(r) if r else None
 
     def recent_enrich_attempts(self, since_iso: str) -> set[str]:
         """Job ids whose last enrich attempt was at or after ``since_iso``."""

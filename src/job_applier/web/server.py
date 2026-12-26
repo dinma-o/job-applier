@@ -300,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/queue":
             db = app.db()
             try:
-                rows = board.queue_rows(db)
+                rows = board.queue_rows(db, app.worker)
             finally:
                 db.close()
             return self._json(200, {"rows": rows}, self.cookie)
@@ -323,6 +323,10 @@ class Handler(BaseHTTPRequestHandler):
                 db.close()
         db = app.db()
         try:
+            try:
+                db.retire_closed()  # closed postings never show as work for the owner (A-closed)
+            except Exception:  # noqa: BLE001 - a busy database must not break the page
+                pass
             needs = self._needs(db)
             ch = board.checks_view(db, app.data_dir)
             cn = board.counts(db, len(needs) + ch["link_n"])  # applications waiting on you + companies needing a new link
@@ -345,7 +349,7 @@ class Handler(BaseHTTPRequestHandler):
                 from .. import dashboard
                 return page(views.unconfirmed_page(dashboard.counted_roles(db, app.criteria()), csrf=csrf, counts=cn))
             if path == "/queue":
-                return page(views.queue_page(board.queue_rows(db), csrf=csrf, worker=worker, counts=cn))
+                return page(views.queue_page(board.queue_rows(db, app.worker), csrf=csrf, worker=worker, counts=cn))
             if path == "/needs":
                 return page(views.needs_page(needs, csrf=csrf, counts=cn))
             if path == "/applied":
@@ -354,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/devices":
                 return page(views.devices_page(app.devices.list(), dev.id, csrf=csrf, counts=cn))
             if path == "/review":
-                return page(views.review_page(board.review_rows(db), csrf=csrf, counts=cn))
+                return page(views.review_page(board.review_rows(db, app.worker), csrf=csrf, counts=cn))
             m = re.fullmatch(r"/live/([0-9a-f]{8})", path)
             if m:
                 st = board.resolve_ref(db, m.group(1))
@@ -384,7 +388,8 @@ class Handler(BaseHTTPRequestHandler):
                 if st is None:
                     return self._json(404, {"error": "no such job"}, self.cookie)
                 key, msg = board.status_map(db).get(st.job.job_id, (board.NEW, ""))
-                return self._json(200, {"status": key, "label": board.label(key), "message": plain.scrub(msg, 300)}, self.cookie)
+                return self._json(200, {"status": key, "label": board.label(key), "message": plain.scrub(msg, 300),
+                                        "reopen": board.needs_reopen(key, app.worker, st.job.job_id)}, self.cookie)
             if path == "/manual":
                 s = app.settings
                 try:
@@ -432,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def add(job_id: str, text: str, **extra) -> None:
             st = db.get_job(job_id)
-            if st is None or job_id in seen:
+            if st is None or job_id in seen or not st.is_open:  # a closed posting is never work for the owner
                 return
             seen[job_id] = {"ref": board.job_ref(job_id), "company": plain.clean_company(self._company_name(db, st)),
                             "title": st.job.title, "text": text, **extra}
@@ -479,12 +484,15 @@ class Handler(BaseHTTPRequestHandler):
         jid = st.job.job_id
         key, msg = board.status_map(db).get(jid, (board.NEW, ""))
         parked = app.worker is not None and app.worker.has_parked(jid)  # type: ignore[attr-defined]
+        if not st.is_open and key != "submitted":  # a closed posting is never shown for review
+            return self._send(404, views.error_page("Nothing to review", "This posting has closed."), cookie=self.cookie)
         if key not in ("ready_to_review", "submitted", "held", "skipped", "failed") and not (key in ("needs_you", "filling") and parked):
             return self._send(404, views.error_page("Nothing to review", "This job is not waiting for review."), cookie=self.cookie)
         company = self._company_name(db, st)
         view = review.load_view(app.settings, st, company)
         html = views.review_detail_page(ref, plain.clean_company(company), st.job.title, view, status=key,
                                         message=plain.scrub(msg, 300), can_act=app.worker is not None and key in ("ready_to_review", "needs_you"),
+                                        reopen=board.needs_reopen(key, app.worker, jid),
                                         csrf=self.dev.csrf, counts=counts)
         self._send(200, html, cookie=self.cookie)
 
@@ -538,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/live/([0-9a-f]{8})/(click|type|key)", path)
             if m:
                 return self._live_post(db, m.group(1), m.group(2), body)
-            m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip|recheck)", path)
+            m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip|recheck|reopen)", path)
             if m:
                 return self._review_post(db, m.group(1), m.group(2), body)
             if path in ("/api/continue", "/api/skip"):
@@ -696,8 +704,13 @@ class Handler(BaseHTTPRequestHandler):
         key, _ = board.status_map(db).get(jid, (board.NEW, ""))
         parked = worker.has_parked(jid)  # type: ignore[attr-defined]
         if not (key == "ready_to_review" or (key == "needs_you" and parked) or (action not in ("submit", "recheck") and key == "held")):
+            if action == "submit":
+                app.audit.write(dev.id, "submit_refused", ref + ":not_waiting")
             return self._json(409, {"ok": False, "message": "this job is not waiting for review"}, self.cookie)
         ack = False
+        if action == "submit" and not parked:  # nothing is open behind this review: refuse here, say what to do, log it honestly
+            app.audit.write(dev.id, "submit_refused", ref + ":not_open")
+            return self._json(409, {"ok": False, "reopen": True, "message": review.NOT_OPEN}, self.cookie)
         if action == "submit":
             if body.get("confirm") != "submit":  # exactly the word the owner typed; the sheet sends it verbatim
                 return self._json(400, {"ok": False, "message": "Type the word submit to confirm."}, self.cookie)
@@ -706,14 +719,18 @@ class Handler(BaseHTTPRequestHandler):
             empty = review.read_state(review.packet_folder(app.settings, st, company)).get("required_empty") or []
             if empty and not ack:
                 return self._json(409, {"ok": False, "message": "Required fields are still empty. Fill them in the live view and tick the box, or hold this job."}, self.cookie)
-        app.audit.write(dev.id, action, ref + (":ack" if ack else ""))
+        if action != "submit":  # a submit is logged only once the worker has let it through (below)
+            app.audit.write(dev.id, action, ref + (":ack" if ack else ""))
         extra: dict = {}
         if action == "submit":
             raw = body.get("acks")
             extra = {"ack": ack, "acks": [x for x in raw if isinstance(x, str)][:200] if isinstance(raw, list) else [],
                      "plan": body.get("plan") if isinstance(body.get("plan"), str) else ""}
         res = worker.request(action, jid, wait=4.0, **extra)  # type: ignore[attr-defined]
+        if action == "submit":
+            took = bool(res.get("ok")) or bool(res.get("busy"))  # busy = queued, it will still run
+            app.audit.write(dev.id, "submit" if took else "submit_refused", ref + (":ack" if ack else "") + ("" if took else ":reopen" if res.get("reopen") else ":refused"))
         if res.get("busy"):  # queued behind another step: it will run, and the page shows the outcome
             return self._json(202, {"ok": True, "queued": True, "message": "Queued. The Mac will do it as soon as it is free."}, self.cookie)
         return self._json(200 if res.get("ok") else 409, {"ok": bool(res.get("ok")), "message": plain.scrub(res.get("message", ""), 300),
-                                                          "status": res.get("status", "")}, self.cookie)
+                                                          "status": res.get("status", ""), **({"reopen": True} if res.get("reopen") else {})}, self.cookie)

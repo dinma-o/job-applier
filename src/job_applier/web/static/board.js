@@ -261,4 +261,18 @@
       post("/api/" + t.dataset.act, {ref: t.dataset.ref}).then(function (j) { say(j.message || (j.ok ? "Sent." : "Failed.")); if (j.go) location.href = j.go; });
     }
   });
+
+  /* Navigation feedback: a click on a nav/tab link shows a top bar and dims <main> at once (a slow page gives no
+     other sign in the standalone app). Cleared on pageshow so a bfcache back navigation never sticks. */
+  function navBusy(on) {
+    document.documentElement.classList.toggle("navbusy", on);
+  }
+  document.addEventListener("click", function (e) {
+    if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var t = e.target instanceof Element ? e.target.closest("a.nav, a.tab") : null;
+    if (!t || t.target === "_blank" || t.getAttribute("aria-current") === "page") return;
+    navBusy(true);
+    setTimeout(function () { navBusy(false); }, 15000);  // never stick if the navigation was cancelled
+  });
+  window.addEventListener("pageshow", function () { navBusy(false); });
 })();

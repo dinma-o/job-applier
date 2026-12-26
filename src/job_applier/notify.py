@@ -369,3 +369,54 @@ def unchecked_alert(settings, db, *, runner: Callable[..., Any] = subprocess.run
     except Exception as e:  # noqa: BLE001
         log.warning("unchecked-companies alert failed: %s", type(e).__name__)
         return None
+
+
+# ---------------------------------------------------------------- the daily check finished
+
+
+def finished_text(report) -> str:
+    """Plain, company-free text: how many new roles and how many problems. No names, no links."""
+    new = int(getattr(report, "new_jobs", 0) or 0)
+    problems = (len(getattr(report, "companies_failed", []) or []) + len(getattr(report, "deferred", []) or [])
+                + len(getattr(report, "stopped_ids", []) or []))
+    head = f"Daily check finished: {new} new role{'s' if new != 1 else ''}"
+    return head + (f", {problems} site{'s' if problems != 1 else ''} not read" if problems else ", no problems")
+
+
+def check_finished_alert(settings, db, report, *, runner: Callable[..., Any] = subprocess.run,
+                         now: datetime | None = None) -> Result | None:
+    """Once per run, when the slow phase ends: a local macOS notification (when [notify] enabled and
+    macos_notification) and, when ``iphone = "reminders"`` is already on, one reminder for the phone. Both stay
+    silent in quiet hours. Nothing is switched on by this. Never raises; None = nothing sent."""
+    try:
+        cfg = settings.notify
+        if not cfg.enabled:
+            return None
+        if getattr(report, "stopped", False) or getattr(report, "outage_aborted", False):
+            return None  # the owner stopped it, or the network was down: nothing worth announcing
+        now = now or datetime.now(timezone.utc)
+        local = now.astimezone() if now.tzinfo else now
+        if in_quiet_hours(cfg.quiet_hours, local):
+            return None
+        key = f"finished-{getattr(report, 'summary_id', 0) or now.date().isoformat()}"
+        state = load_state(settings)
+        if key in state["sent"]:
+            return None
+        text = clean(finished_text(report), 100)
+        res: Result | None = None
+        if cfg.macos_notification:
+            script = f"display notification {json.dumps(text)} with title {json.dumps('Job applier')}"
+            try:
+                runner(["osascript", "-e", script], capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+                res = Result("ok", "local")
+            except Exception as e:  # noqa: BLE001
+                res = Result("error", type(e).__name__)
+        if cfg.iphone == "reminders":
+            res = reminders("Job applier: check finished", text, list_name=cfg.reminders_list, runner=runner)
+        if res is not None and res.ok:
+            state["sent"][key] = now.replace(microsecond=0).isoformat()
+            save_state(settings, state)
+        return res
+    except Exception as e:  # noqa: BLE001
+        log.warning("check-finished alert failed: %s", type(e).__name__)
+        return None
