@@ -360,7 +360,7 @@ class VaultAccountTests(unittest.TestCase):
 class SettingsTests(unittest.TestCase):
     def test_defaults(self):
         a = AccountsSettings()
-        self.assertEqual((a.allowed, a.auto_create, a.max_new_per_day), (True, True, 10))
+        self.assertEqual((a.allowed, a.auto_create, a.max_new_per_day, a.keychain_signin), (True, True, 10, True))
 
     def test_login_config_follows_settings(self):
         prof = SimpleNamespace(email=EMAIL, name="Alex Rivera", phone=PHONE)

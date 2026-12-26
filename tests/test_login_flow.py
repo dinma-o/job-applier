@@ -187,11 +187,21 @@ class LoginFlowTests(unittest.TestCase):
         self._no_secret_leak(res, OTP)
 
     # c
-    def test_no_consent_types_nothing(self):
+    def test_saved_login_signs_in_without_account_consent(self):
+        # A112: consent is only for creating an account; a login the owner saved is used on that exact host
         self._cred(GOOD, consent=False)
         res = self._run()
+        self.assertNotEqual(res.status, "needs_human", res.summary.notes)
+        self._no_secret_leak(res, GOOD)
+
+    def test_keychain_signin_off_types_nothing(self):
+        self._cred(GOOD, consent=False)
+        cfg = browser.LoginConfig(vault=self.vault, email=EMAIL, name="Alex Rivera", keychain_signin=False)
+        res = browser.run_application(
+            URL, self.root / "prof", lambda snap: FillPlan(job_id="x", page_url=snap.page_url), resume_pdf="",
+            screenshot_path=self.root / "s.png", approve=lambda s: "skip", hold=lambda: None,
+            headless=True, unattended=True, login=cfg)
         self.assertEqual((res.status, res.reason), ("needs_human", "login"))
-        self.assertTrue(self.probes)
         self.assertEqual(self.probes[0]["pws"], [""])
         self.assertEqual((self.probes[0]["email"], self.probes[0]["signins"]), ("", 0))
         self.assertFalse(any(a[1] in ("find-generic-password",) for a, _ in self.sec.calls))

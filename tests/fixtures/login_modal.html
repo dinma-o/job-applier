@@ -1,0 +1,17 @@
+<!doctype html><html><head><title>Apply - Careers</title></head><body>
+<h1>Senior Analyst</h1>
+<p>Apply for this role. Sign in to continue your application.</p>
+<div id="modal" role="dialog" aria-modal="true" style="position:fixed;top:40px;left:40px;background:#fff;border:1px solid #000;padding:16px;z-index:9">
+  <h2>Sign In</h2>
+  <label for="em">Email</label><input id="em" type="email" autocomplete="username">
+  <label for="pw">Password</label><input id="pw" type="password">
+  <button type="button" id="go">Sign In</button>
+  <div id="msg" role="alert"></div>
+</div>
+<script>
+document.getElementById("go").addEventListener("click", function () {
+  window.__signins = (window.__signins || 0) + 1;
+  if (document.getElementById("pw").value === "pw-fake-123") { document.cookie = "sid=ok; path=/"; document.getElementById("modal").remove(); setTimeout(function () { location.href = "/job"; }, 100); }
+  else document.getElementById("msg").textContent = "Invalid username or password.";
+});
+</script></body></html>

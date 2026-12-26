@@ -23,7 +23,10 @@ from typing import Callable
 log = logging.getLogger("job_applier")
 
 POLL_SECONDS = 2.0
-HANDOFF_REASONS = frozenset({"login", "captcha", "consent", "needs_input", "verify"})  # human steps worth waiting for; verify = emailed link/code (D44 reversed)
+# Keychain sign-in kinds (A112). Each is a needs-you "kind" the UI shows; the queue still files them as login/consent.
+SIGN_IN_KINDS = frozenset({"sign_in_needed", "sign_in_failed"})
+ACCOUNT_KINDS = frozenset({"create_account_confirm", "consent_boxes", "email_code"})
+HANDOFF_REASONS = frozenset({"login", "captcha", "consent", "needs_input", "verify"}) | SIGN_IN_KINDS | ACCOUNT_KINDS  # human steps worth waiting for; verify = emailed link/code (D44 reversed)
 STATUSES = ("waiting", "resumed", "expired", "skipped")
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -63,6 +66,8 @@ def _connect(data_dir) -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS handoff (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, "
         "company TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL, page_kind TEXT NOT NULL DEFAULT '', "
         "started_at TEXT NOT NULL, expires_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting')")
+    if "host" not in {r[1] for r in conn.execute("PRAGMA table_info(handoff)")}:
+        conn.execute("ALTER TABLE handoff ADD COLUMN host TEXT NOT NULL DEFAULT ''")
     try:
         path.chmod(0o600)
     except OSError:
@@ -92,6 +97,46 @@ def signal_skip(job_id: str, data_dir: Path | str | None = None) -> Path:
     return p
 
 
+class HandoffError(Exception):
+    """The owner's action does not fit the step the job is waiting at. The text is safe to show."""
+
+
+def _waiting_row(job_id: str, kinds: frozenset, data_dir) -> dict:
+    for w in list_waiting(data_dir):
+        if w["id"] == job_id and w["reason"] in kinds and w["host"]:
+            return w
+    raise HandoffError("This job is not waiting for a sign-in right now.")
+
+
+def save_login(job_id: str, email: str, password: str, data_dir: Path | str | None = None, *, vault=None) -> str:
+    """The owner typed the login for the host the job is waiting at (sign_in_needed / sign_in_failed). It goes to
+    the Keychain through the vault (the password travels on stdin, never argv), the parked page is told to carry
+    on, and the browser flow signs in with it. The host comes from the waiting row, never from the caller, so a
+    lookalike host cannot be injected. The password is not logged and not part of any message. Returns the host."""
+    from .vault import Vault, VaultError
+    row = _waiting_row(job_id, SIGN_IN_KINDS, data_dir)
+    if not isinstance(password, str) or not password or len(password) > 256 or any(ord(c) < 32 for c in password):
+        raise HandoffError("Enter the password for this site.")
+    v = vault or Vault(Path(data_dir) if data_dir is not None else default_data_dir())
+    try:
+        v.save_credential(row["host"], (email or "").strip(), password)
+    except VaultError:
+        raise HandoffError("That login could not be saved. Check the email address and try again.") from None
+    signal_resume(job_id, data_dir)
+    return row["host"]
+
+
+def allow_account(job_id: str, data_dir: Path | str | None = None, *, vault=None) -> str:
+    """The owner said yes to "Create an account on <host>?": consent is recorded for that exact host and the page
+    carries on to the create form. Returns the host."""
+    from .vault import Vault
+    row = _waiting_row(job_id, SIGN_IN_KINDS | {"create_account_confirm"}, data_dir)
+    v = vault or Vault(Path(data_dir) if data_dir is not None else default_data_dir())
+    v.record_consent(row["host"])
+    signal_resume(job_id, data_dir)
+    return row["host"]
+
+
 def expire_waiting(job_ids: list[str], data_dir: Path | str | None = None) -> int:
     """End 'waiting' rows whose browser page no longer exists (the app that held it was restarted). Returns how many."""
     if not job_ids:
@@ -117,7 +162,7 @@ def list_waiting(data_dir: Path | str | None = None, now: datetime | None = None
             if left <= 0:
                 continue
             out.append({"id": r["job_id"], "company": r["company"], "reason": r["reason"],
-                        "page_kind": r["page_kind"], "minutes_left": round(left, 1),
+                        "page_kind": r["page_kind"], "host": r["host"], "minutes_left": round(left, 1),
                         "minutes_waiting": round(max(0.0, (now - datetime.fromisoformat(r["started_at"])).total_seconds() / 60), 1)})
     finally:
         conn.close()
@@ -170,6 +215,7 @@ class Handoff:
     runner: Callable[..., object] = subprocess.Popen  # starts caffeinate; tests inject a fake
     poll: float = POLL_SECONDS
     page: object = None  # set by the browser while a wait is open (web app live view)
+    host: str = ""  # exact employer host of a sign-in / account step (never an email or password)
     message: str = ""  # the internal text of the step; for the log and the plain-words mapping only
 
     def wait(self, reason: str, check: Callable[[], bool], *, page_kind: str = "") -> str:
@@ -183,9 +229,9 @@ class Handoff:
         _consume(resume), _consume(skip)  # a stale signal from an earlier attempt must not end this wait
         conn = _connect(self.data_dir)
         cur = conn.execute(
-            "INSERT INTO handoff (job_id, company, reason, page_kind, started_at, expires_at, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'waiting')",
-            (self.job_id, self.company, reason, page_kind, _iso(start), _iso(expires)))
+            "INSERT INTO handoff (job_id, company, reason, page_kind, started_at, expires_at, status, host) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?)",
+            (self.job_id, self.company, reason, page_kind, _iso(start), _iso(expires), self.host))
         conn.commit()
         row = cur.lastrowid
         caf = _caffeinate(self.wait_minutes * 60 + 60, self.runner)

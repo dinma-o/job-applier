@@ -263,7 +263,7 @@ class Worker:
                           company=company, job_id=job_id, sleep=self.pump, poll=1.0)
 
         def on_wait(who: str, reason: str) -> None:
-            words = plain.plain_reason(reason, company, hand.message, getattr(hand, "page_kind", ""))
+            words = plain.plain_reason(reason, company, hand.message, getattr(hand, "page_kind", ""), hand.host)
             log.info("hand-off: reason=%s detail=%s", reason, hand.message[:200])  # raw text stays in the server log
             self.waiting[job_id] = hand
             report("needs_you", words)

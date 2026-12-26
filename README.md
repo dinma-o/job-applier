@@ -6,6 +6,8 @@ Sign-in, account creation, CAPTCHAs and emailed codes always stay with you. Ever
 
 Employer account passwords the tool generates are saved only in the macOS Keychain (never in files or the database). Turning on iCloud Keychain backup is a good idea so you can still sign in if this Mac is lost.
 
+**Keychain sign-in (`[accounts] keychain_signin = true`, on by default).** At a sign-in page or modal the tool looks up the login for that exact employer host in the macOS Keychain (lookalike hosts never match), fills it, presses Sign In and carries on, and reuses the saved browser session for that host until the site rejects it. With no saved login the job waits in Needs you ("Save your login for <host>") and you type it once. A rejected login is never retried: the saved session and login are deleted and the job waits ("<host> rejected the saved login"). Creating an account (`[accounts] auto_create`, on by default) saves a generated password to the Keychain before filling the form, ticks only the required terms/privacy boxes, presses Create, never ticks marketing or data-sharing boxes, never solves a CAPTCHA, and hands emailed codes to you. With `auto_create = false` it asks first ("Create an account on <host>?", or `./run accounts allow <host>`) and stops at the consent boxes. `[accounts] max_new_per_day` (default 10) caps new accounts per 24 hours. Passwords never reach a log, a note, the audit file or any model. Set `keychain_signin = false` to switch all of it off.
+
 ```text
 companies sheet ──► validate ──► fetch ──► rule filter ──► score (Fit / Stretch / Skip)
                                                               │

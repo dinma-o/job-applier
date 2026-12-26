@@ -273,6 +273,11 @@ _HANDOFF_ACTIONS = {
     "consent": "tick the consent boxes",
     "needs_input": "answer the open questions",
     "verify": "verify your email",
+    "sign_in_needed": "save your login",
+    "sign_in_failed": "the saved login was rejected",
+    "create_account_confirm": "confirm creating an account",
+    "consent_boxes": "tick the consent boxes",
+    "email_code": "enter the emailed code",
 }
 
 

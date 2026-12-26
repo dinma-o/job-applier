@@ -99,9 +99,28 @@ def question_count(message: str) -> int:
     return 0
 
 
-def plain_reason(reason: str, company: str, message: str = "", page_kind: str = "") -> str:
+_HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
+
+
+def kind_words(kind: str, host: str) -> str:
+    """Owner-facing sentence for a Keychain sign-in / account needs-you kind, or "" for any other kind. The host is
+    the exact employer host (never an email, password or URL)."""
+    h = host if _HOST.fullmatch(host or "") else "this site"
+    return {
+        "sign_in_needed": f"Save your login for {h}",
+        "sign_in_failed": f"{h} rejected the saved login",
+        "create_account_confirm": f"Create an account on {h}?",
+        "consent_boxes": f"Tick the consent boxes on {h}",
+        "email_code": f"Enter the emailed code for {h}",
+    }.get(kind, "")
+
+
+def plain_reason(reason: str, company: str, message: str = "", page_kind: str = "", host: str = "") -> str:
     c = clean_company(company)
     r = (reason or "").lower()
+    words = kind_words(r, host)
+    if words:
+        return words
     if r in ("login", "verify_login") or r == "needs_login":
         if page_kind == "create-account" or _CREATE.search(message or ""):
             return f"Create your {c} account"

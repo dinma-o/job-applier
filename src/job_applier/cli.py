@@ -1797,6 +1797,7 @@ def _login_config(ctx: Context):
         return LoginConfig(vault=Vault(ctx.settings.data_dir), email=prof.email or "", name=prof.name or "",
                            phone=getattr(prof, "phone", "") or "",
                            auto_create=bool(acct and acct.auto_create), allowed=bool(acct.allowed) if acct else True,
+                           keychain_signin=bool(acct.keychain_signin) if acct else True,
                            max_new_per_day=int(acct.max_new_per_day) if acct else 10)
     except Exception:  # noqa: BLE001 - no profile: no saved-login help, the plain hand-off still works
         return None
@@ -1822,6 +1823,15 @@ def _account_host(raw: str) -> tuple[str, bool]:
 
 def cmd_accounts(ctx: Context) -> int:
     from .apply.vault import Vault
+    if getattr(ctx.args, "action", None) == "allow":  # typing this IS the consent for that one exact host (D44)
+        try:
+            host, _ = _account_host(getattr(ctx.args, "host", "") or "")
+        except ValueError as e:
+            log.error("%s", e)
+            return 1
+        Vault(ctx.settings.data_dir).record_consent(host)
+        print(f"{host}: account creation allowed for this exact host only (not its parent or sibling hosts)")
+        return 0
     st = Vault(ctx.settings.data_dir).status()
     creds = {c["domain"]: c for c in st["credentials"]}
     hosts = sorted(set(st["consent"]) | set(creds) | set(st["sessions"]))
@@ -2024,7 +2034,10 @@ def build_parser() -> argparse.ArgumentParser:
     def add_provider(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--provider", help="override [llm] provider for this run (fake, ollama, gemini, ...)")
 
-    add("accounts", cmd_accounts, "list employer hosts with consent / saved login / session status (never shows secrets)")
+    sp = add("accounts", cmd_accounts, "list employer hosts with consent / saved login / session status (never shows secrets); "
+             "`accounts allow <host>` records consent to create an account on that one exact host")
+    sp.add_argument("action", nargs="?", choices=["allow"], help="allow: record consent for one exact host")
+    sp.add_argument("host", nargs="?", help="exact host, e.g. acme.wd5.myworkdayjobs.com")
     sp = add("account-consent", cmd_account_consent,
              "allow the tool to fill sign-in and create-account forms on ONE exact host, using the profile email and a "
              "generated password kept in your macOS Keychain (asks y/N; no wildcards)")
