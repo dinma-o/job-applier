@@ -30,7 +30,7 @@ class RankAndHideTests(WebBase):
         self.assertIn("New-grad or entry-level title", html)
         self.assertRegex(html, r'class="band b-(strong|ok)"')
         self.assertNotRegex(html, r'class="why">[^<]*\d{2,3}/100')  # a band, never a fake-precise number
-        self.assertIn('id="sortpill" aria-label="Change sort order">Best match', html)
+        self.assertIn('<select id="f-sort" aria-label="Sort roles"><option value="rank">Best fit first</option>', html)
 
     def test_why_line_is_escaped(self):
         self.add_job("<script>alert(1)</script> Engineer")
@@ -46,8 +46,8 @@ class RankAndHideTests(WebBase):
         self.assertEqual([r["job_id"] for r in d["hidden_rows"]], [self.newgrad.job_id])
         html = self.page()
         self.assertIn('data-chip="all"', html)
-        self.assertRegex(html, r'data-chip="all"[^>]*>All · <span data-n="all">1</span>')
-        self.assertRegex(html, r'data-chip="hidden"[^>]*>Hidden · <span data-n="hidden">1</span>')
+        self.assertRegex(html, r'data-chip="all"[^>]*>All <span class="n" data-n="all">1</span>')
+        self.assertRegex(html, r'data-chip="hidden"[^>]*>Hidden <span class="n" data-n="hidden">1</span>')
         self.assertRegex(html, r'data-ref="%s"[^>]*data-hidden="1"' % ref)
         # it survives a re-fetch of the same posting, and a hidden role cannot be picked
         self.db.upsert_seen_jobs([self.newgrad])
@@ -82,7 +82,7 @@ class RankAndHideTests(WebBase):
         html = self.page()
         self.assertIn('id="gavewrap"', html)
         self.assertIn("Couldn&#x27;t confirm in 4 tries", html)
-        self.assertRegex(html, r'data-chip="maybe"[^>]*>Maybe · <span data-n="maybe">1</span>')
+        self.assertRegex(html, r'data-chip="maybe"[^>]*>Maybe <span class="n" data-n="maybe">1</span>')
         self.assertRegex(html, r'data-ref="%s"[^>]*data-gaveup="1"' % board.job_ref(b.job_id))
 
 
@@ -94,7 +94,7 @@ class UnifiedNeedsTests(unittest.TestCase):
         self.assertEqual(views.need_phrase(0, 0), "")
 
     def test_board_says_one_needs_number_and_hides_empty_cards(self):
-        counts = {"needs": 5, "review": 0, "queue": 0, "worker": True, "checks": {"state": "healthy", "link_n": 2, "running": None,
+        counts = {"needs": 5, "review": 0, "queue": 0, "worker": True, "checks": {"state": "healthy", "link_n": 2, "run_link_n": 2, "running": None,
                   "nocheck": False, "unread": 0, "retry_n": 0, "took": "2 h 31 min", "when": "11:17", "of": 3, "read": 3,
                   "sum_of": 3, "sum_read": 3, "active": 3}}
         needs = [{"text": "t", "company": "Acme", "ref": "0" * 8, "title": "x"} for _ in range(3)]
@@ -102,7 +102,7 @@ class UnifiedNeedsTests(unittest.TestCase):
                                 ov={"total": 0, "new": 0, "week": 0, "days": [("Dec 1", 0)], "pipe": {"picked_week": 0, "selected": 0,
                                     "tailoring": 0, "needs": 0, "review": 0, "sent": 0}, "rules": {"pass": 0, "senior": 0, "tech": 0}},
                                 needs=needs)
-        self.assertIn("5 need you: 3 applications, 2 companies", html)
+        self.assertIn("3 applications, 2 companies", html)
         self.assertNotIn('class="pc ', html)  # every card was all zeros
         self.assertIn("Nothing here yet. Run a check to find roles.", html)
         self.assertIn("took 2 h 31 min", html)
@@ -128,9 +128,9 @@ class MoreTabTests(WebBase):
         token, _ = self.pair()
         html = self.request("GET", "/", cookie=token)[2].decode()
         bar = re.search(r'<nav class="tabs".*?</nav>', html, re.S).group(0)
-        self.assertEqual(re.findall(r'<span class="nl">([^<]+)</span>', bar), ["Board", "Needs you", "Queue", "More"])
+        self.assertEqual(re.findall(r'<span class="nl">([^<]+)</span>', bar), ["Board", "Applications", "Needs you", "More"])
         menu = re.search(r'id="moremenu".*?</nav>', html, re.S).group(0)
-        for href in ("/applied", "/rejected", "/companies/add", "/suggestions", "/manual", "/devices"):
+        for href in ("/history", "/rejected", "/companies/add", "/suggestions", "/manual", "/devices"):
             self.assertIn(f'href="{href}"', menu)
         self.assertIn('class="skip"', html)
         self.assertIn('id="toast"', html)

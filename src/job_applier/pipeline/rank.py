@@ -166,9 +166,9 @@ def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags:
 
     kind = _PRIORITY.get((priority or "").strip().upper())
     if kind == "high":
-        pos.append(("priority", int(w["priority_high"]), "a top-priority company"))
+        pos.append(("priority", int(w["priority_high"]), "a marked company"))
     elif kind == "mid":
-        pos.append(("priority", int(w["priority_mid"]), "a priority company"))
+        pos.append(("priority", int(w["priority_mid"]), "a marked company"))
 
     to_close = _days_to_close(job.closes_at, now)
     closing = to_close is not None and 0 <= to_close <= w["closing_days"]
@@ -189,7 +189,7 @@ def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags:
         note = "a note lowers it" if len(penalties) == 1 else "notes lower it"
         why = f"{why}; {note}" if why else note[0].upper() + note[1:]
     distinct = [x for x in (_skill_phrase(matched), _closes_phrase(to_close) if closing else "",
-                            "priority company" if kind else "", "posted today" if age == 0 else "") if x]
+                            "marked company" if kind else "", "posted today" if age == 0 else "") if x]
     lim = int(w["why_max_chars"])
     room = lim - (len(note) + 2 if penalties else 0)  # keep room for "a note lowers it" when there is one
     short = _distinct_why(distinct, room)
@@ -203,6 +203,9 @@ def rank_job(job: Job, *, first_seen: str = "", years: int | None = None, flags:
     return RankResult(score=score, band=band, why=short, why_full=full, parts=parts, closing_soon=closing)
 
 
+_RANK_MEMO: dict = {}
+
+
 def rank_roles(roles: list[dict], *, hidden: set[str] | frozenset[str] = frozenset(), now: datetime | None = None,
                scorer: Callable[[Job], int] | None = None, priorities: dict[str, str] | None = None,
                weights: dict[str, float] | None = None) -> list[dict]:
@@ -211,13 +214,26 @@ def rank_roles(roles: list[dict], *, hidden: set[str] | frozenset[str] = frozens
     ``rank_band``, ``why_rank`` and ``closing_soon``. Ties: newer first, then company, title, job id, so the order
     never depends on input order."""
     now = now or datetime.now(timezone.utc)
+    skey = getattr(scorer, "cache_key", None) if scorer is not None else ""
+    wkey = tuple(sorted((weights or {}).items()))
     out = []
     for r in roles:
         if r["job_id"] in hidden:
             continue
         st = r["state"]
-        res = rank_job(st.job, first_seen=st.first_seen, years=r.get("years_n"), flags=r.get("flags") or (),
-                       priority=(priorities or {}).get(r.get("company_id", ""), ""), scorer=scorer, now=now, weights=weights)
+        j = st.job
+        # Memo: a role's rank depends only on these inputs (criteria shows up through years and flags), so an
+        # unchanged role costs nothing on the next Board load. Any edit to the job, criteria or profile changes the key.
+        key = (j.job_id, j.title, j.location, j.posted_at, j.closes_at, hash(j.description_text), st.first_seen, r.get("years_n"),
+               tuple(r.get("flags") or ()), (priorities or {}).get(r.get("company_id", ""), ""), wkey, now.date(), skey)
+        res = _RANK_MEMO.get(key) if skey is not None else None
+        if res is None:
+            res = rank_job(j, first_seen=st.first_seen, years=r.get("years_n"), flags=r.get("flags") or (),
+                           priority=(priorities or {}).get(r.get("company_id", ""), ""), scorer=scorer, now=now, weights=weights)
+            if skey is not None:
+                if len(_RANK_MEMO) > 20000:
+                    _RANK_MEMO.clear()
+                _RANK_MEMO[key] = res
         r["rank_score"], r["rank_band"], r["why_rank"], r["closing_soon"] = res.score, res.band, res.why, res.closing_soon
         r["why_rank_full"] = res.why_full
         out.append(r)

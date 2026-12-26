@@ -28,13 +28,13 @@ class AppliedRouteTests(WebBase):
         html = body.decode()
         self.assertEqual(st, 200)
         self.assertIn("Acme", html)
-        self.assertIn('class="stagesel"', html)
+        self.assertIn('class="stagesel st-applied"', html)
         self.assertIn("applied.js", html)
-        self.assertIn('href="/applied"', html)  # sidebar item
+        self.assertIn('href="/history"', html)  # sidebar item (History; /applied still works)
 
     def test_board_shows_followups_due_only_when_positive(self):
         html = self.request("GET", "/", cookie=self.token)[2].decode()
-        self.assertIn("1 follow-up due", html)
+        self.assertIn("Follow-ups due <span class=\"cnt\">1</span>", html)
         self.db.conn.execute("UPDATE applications SET next_action_date='2999-01-01'")
         self.db.conn.commit()
         html = self.request("GET", "/", cookie=self.token)[2].decode()
@@ -65,7 +65,8 @@ class AppliedFeedbackTests(AppliedRouteTests):
 
     def test_page_has_a_visible_stage_label_and_a_follow_up_slot(self):
         html = self.request("GET", "/applied", cookie=self.token)[2].decode()
-        self.assertIn('<label class="small mut" for="st-' + self.ref + '">Stage</label>', html)
+        self.assertIn('aria-label="Stage for Acme"', html)  # one control per row, no repeated "Update stage" label
+        self.assertNotIn("Update stage", html)
         self.assertIn("data-fu", html)
         self.assertIn("Follow up Jan 1, 2000 (due)", html)
         js = self.request("GET", "/static/applied.js")[2].decode()

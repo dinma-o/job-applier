@@ -11,7 +11,10 @@ import hashlib
 from dataclasses import dataclass
 from datetime import date
 from html import escape
+from urllib.parse import quote
 
+from .. import dashboard
+from ..packet import export
 from ..db import Database
 from ..models import AppStatus
 from ..tracker import update_status
@@ -37,8 +40,12 @@ def stage_status(text: str) -> AppStatus:
     for name, st in STAGES:
         if key in (name.lower(), st.value):
             return st
-    if key in ("assessment", "oa"):
+    if key in ("assessment", "oa", "online test"):
         return AppStatus.ASSESSMENT
+    if key == "sent":
+        return AppStatus.APPLIED
+    if key in ("employer said no", "no"):
+        return AppStatus.REJECTED
     raise OutcomeError("Stage must be one of: " + ", ".join(n for n, _ in STAGES))
 
 
@@ -55,8 +62,9 @@ def list_applications(db: Database, today: str | None = None) -> list[dict]:
             continue  # a packet that was never submitted is not an outcome
         due = bool(a.status not in _CLOSED and a.next_action_date and a.next_action_date <= today)
         out.append({"id": a.application_id, "ref": app_ref(a.application_id), "job_id": a.job_id, "company": a.company,
-                    "title": a.role, "submitted_at": a.date_applied, "stage": stage_label(a.status),
-                    "next_follow_up": "" if a.status in _CLOSED else a.next_action_date, "due": due, "notes": a.notes})
+                    "title": a.role, "submitted_at": a.date_applied, "stage": stage_label(a.status), "key": a.status.value,
+                    "url": a.url, "next_follow_up": "" if a.status in _CLOSED else a.next_action_date, "due": due,
+                    "notes": a.notes})
     return out
 
 
@@ -103,24 +111,137 @@ def followup_text(iso: str, due: bool) -> str:
     return f"Follow up {short_date(iso)}" + (" (due)" if due else "") if iso else ""
 
 
-def applied_fragment(rows: list[dict]) -> str:
-    """The body of an 'Applied' page (put it inside views.layout). The stage <select> is wired by static/applied.js,
-    which posts {"stage": ...} to /api/applied/<ref>/stage."""
-    if not rows:
-        return '<h1 class="ph">Applied</h1><p class="mut">Nothing submitted yet.</p>'
-    items = []
+# History page: the six stages the owner moves an application through. The key is the stored status; the label is
+# what the page says ("Sent" for Applied, "Employer said no" for Rejected). The API still takes the older names.
+HISTORY_STAGES = (("applied", "Sent"), ("assessment", "Online test"), ("interview", "Interview"), ("offer", "Offer"),
+                  ("rejected", "Employer said no"), ("withdrawn", "Withdrawn"))
+_HIST_LABEL = dict(HISTORY_STAGES)
+_HIST_GROUP = {"screen": "interview", "ghosted": "rejected"}  # filter chips fold these two into their neighbour
+_API_NAME = {"applied": "Applied", "assessment": "Online assessment", "interview": "Interview", "offer": "Offer",
+             "rejected": "Rejected", "withdrawn": "Withdrawn"}
+
+
+def stage_chip_label(key: str) -> str:
+    return _HIST_LABEL.get(key) or key.capitalize()
+
+
+def chip_key(key: str) -> str:
+    """The filter chip a stored status belongs to."""
+    return _HIST_GROUP.get(key, key)
+
+
+def history_summary(rows: list[dict]) -> dict:
+    """Totals for the History header. ``rate`` is the share of applications (withdrawn ones left out) that got any
+    reply (online test, screen, interview, offer or a no); None when there is nothing to divide by."""
+    total = len(rows)
+    by = {}
     for r in rows:
-        opts = "".join(f'<option{" selected" if n == r["stage"] else ""}>{escape(n)}</option>' for n, _ in STAGES)
-        if r["stage"] not in dict(STAGES):
-            opts = f'<option selected>{escape(r["stage"])}</option>' + opts
-        nudge = (f'<span class="fu {"warn" if r["due"] else "mut"} small" data-fu>{escape(followup_text(r["next_follow_up"], r["due"]))}</span>'
-                 if r["next_follow_up"] else '<span class="fu mut small" data-fu></span>')
-        items.append(f'<li class="card"><div class="qb"><b>{escape(r["company"])}</b><span>{escape(r["title"])}</span>'
-                     f'<span class="mut small">Applied {escape(short_date(r["submitted_at"]))}</span>{nudge}</div>'
-                     f'<div class="stagebox"><label class="small mut" for="st-{escape(r["ref"])}">Stage</label>'
-                     f'<select class="stagesel" id="st-{escape(r["ref"])}" data-ref="{escape(r["ref"])}" aria-label="Stage for {escape(r["company"])}">{opts}</select>'
-                     '<span class="actmsg stagemsg" role="status" aria-live="polite"></span></div></li>')
-    return f'<h1 class="ph">Applied <small>{len(rows)}</small></h1><ul class="cards" id="applied">{"".join(items)}</ul>'
+        by[chip_key(r["key"])] = by.get(chip_key(r["key"]), 0) + 1
+    base = total - by.get("withdrawn", 0)
+    replied = sum(1 for r in rows if r["key"] not in ("applied", "withdrawn", "ghosted"))
+    return {"total": total, "interviews": by.get("interview", 0), "offers": by.get("offer", 0), "by": by,
+            "rate": round(100 * replied / base) if base > 0 else None}
+
+
+def month_key(iso: str) -> str:
+    return (iso or "")[:7]
+
+
+def month_title(key: str) -> str:
+    try:
+        d = date.fromisoformat(key + "-01")
+    except ValueError:
+        return "Date not recorded"
+    return f"{d:%B %Y}"
+
+
+def sent_files(db: Database, settings, rows: list[dict]) -> None:
+    """Add ``files`` ([(label, href)]) to each row: the resume and cover note kept in the application's packet
+    folder, served by the existing /review/<ref>/file route. A row with no packet or no file gets no links."""
+    from . import board, review
+    for r in rows:
+        r["files"] = []
+        try:
+            st = db.get_job(r["job_id"])
+            if st is None:
+                continue
+            c = db.get_company(st.job.company_id)
+            folder = review.packet_folder(settings, st, c.name if c else st.job.company_id)
+            if not folder.is_dir():
+                continue
+            ref = board.job_ref(r["job_id"])
+            resume = cover = ""
+            for p in sorted(folder.iterdir()):
+                if review.safe_file(folder, p.name) is None:
+                    continue
+                low = p.name.lower()
+                if low.endswith(".pdf") and ".prev" not in low and not resume:
+                    resume = p.name
+                elif low == export.COVER_NAME:
+                    cover = p.name
+            for label, name in (("Resume", resume), ("Cover note", cover)):
+                if name:
+                    r["files"].append((label, f"/review/{ref}/file/{quote(name)}"))
+        except Exception:  # noqa: BLE001 - a missing packet never breaks the page
+            r["files"] = []
+
+
+def _row_html(r: dict) -> str:
+    key = r["key"]
+    opts = "".join(f'<option value="{escape(_API_NAME[k])}"{" selected" if k == key else ""}>{escape(lbl)}</option>'
+                   for k, lbl in HISTORY_STAGES)
+    if key not in _API_NAME:
+        opts = f'<option selected>{escape(stage_chip_label(key))}</option>' + opts
+    nudge = (f'<span class="fu {"warn" if r["due"] else "mut"} small" data-fu>{escape(followup_text(r["next_follow_up"], r["due"]))}</span>'
+             if r["next_follow_up"] else '<span class="fu mut small" data-fu></span>')
+    url = dashboard.safe_url(r.get("url") or "") if r.get("url") else ""
+    links = ([f'<a class="hl" href="{escape(url)}" target="_blank" rel="noopener noreferrer">Posting<span class="sr"> for {escape(r["company"])}</span> &#8599;</a>'] if url else [])
+    links += [f'<a class="hl" href="{escape(h)}" target="_blank" rel="noopener noreferrer">{escape(lbl)}<span class="sr"> for {escape(r["company"])}</span></a>'
+              for lbl, h in r.get("files", [])]
+    text = " ".join((r["company"], r["title"])).lower()
+    return (f'<li class="hrow card" data-stage="{escape(chip_key(key))}" data-text="{escape(text)}">'
+            f'<div class="hmain"><div class="h1l"><b class="hco">{escape(r["company"])}</b><span class="hrole">{escape(r["title"])}</span></div>'
+            f'<div class="h2l small"><span class="hmeta mut">Sent {escape(short_date(r["submitted_at"]))}</span>{nudge}'
+            f'{"".join(links)}</div></div>'
+            f'<div class="stagebox"><select class="stagesel st-{escape(chip_key(key))}" id="st-{escape(r["ref"])}" data-ref="{escape(r["ref"])}" '
+            f'aria-label="Stage for {escape(r["company"])}">{opts}</select>'
+            '<span class="actmsg stagemsg" role="status" aria-live="polite"></span></div></li>')
+
+
+def applied_fragment(rows: list[dict], *, stage: str = "", q: str = "") -> str:
+    """The body of the History page (put it inside views.layout): title, counts, search, stage chips with counts and
+    the rows grouped by month, newest first. Filtering is done in static/applied.js (the same ``stage`` and ``q``
+    come in from the URL so a link from the Board opens already filtered). The stage <select> in each row is wired
+    by applied.js, which posts {"stage": ...} to /api/applied/<ref>/stage."""
+    if not rows:
+        return '<h1 class="ph">History</h1><p class="mut empty">Nothing sent yet. Every application you send will be listed here.</p>'
+    sm = history_summary(rows)
+    rate = f'<div class="hstat b2"><b>{sm["rate"]}%</b><span>heard back</span></div>' if sm["rate"] is not None else ""
+    stats = (f'<div class="hstats"><div class="hstat"><b>{sm["total"]}</b><span>sent</span></div>'
+             f'<div class="hstat g2"><b data-hn="interview">{sm["interviews"]}</b><span>{"interview" if sm["interviews"] == 1 else "interviews"}</span></div>'
+             f'<div class="hstat g2"><b data-hn="offer">{sm["offers"]}</b><span>{"offer" if sm["offers"] == 1 else "offers"}</span></div>{rate}</div>')
+    stage = stage if stage in _HIST_LABEL else ""
+    chips = (f'<button type="button" class="chip{" on" if not stage else ""}" data-hstage="" aria-pressed="{"false" if stage else "true"}">All · <span data-hn="all">{sm["total"]}</span></button>'
+             + "".join(f'<button type="button" class="chip hs-{k}{" on" if k == stage else ""}" data-hstage="{k}" aria-pressed="{"true" if k == stage else "false"}">'
+                       f'{escape(lbl)} · <span data-hn="{k}">{sm["by"].get(k, 0)}</span></button>' for k, lbl in HISTORY_STAGES))
+    groups, cur, items = [], None, []
+    ordered = sorted(rows, key=lambda r: r["submitted_at"] or "", reverse=True)
+    for r in ordered:
+        mk = month_key(r["submitted_at"])
+        if mk != cur and items:
+            groups.append((cur, items))
+            items = []
+        cur = mk
+        items.append(_row_html(r))
+    if items:
+        groups.append((cur, items))
+    body = "".join(f'<section class="hmonth" data-month="{escape(mk or "")}"><h2>{escape(month_title(mk or ""))} <span class="mut small" data-mn></span></h2>'
+                   f'<ul class="cards" id="hm-{escape(mk or "none")}">{"".join(its)}</ul></section>' for mk, its in groups)
+    return (f'<h1 class="ph">History <small>every application you have sent</small></h1>{stats}'
+            f'<label class="search hsearch"><span class="sr">Search history</span><input type="search" id="hsearch" value="{escape(q)}" placeholder="Search company or role" aria-label="Search history"></label>'
+            f'<div class="chips hchips" role="group" aria-label="Filter by stage">{chips}</div>'
+            f'<p class="mut empty" id="hnone" hidden>Nothing matches. Clear the search or pick All.</p>'
+            f'<div id="applied" data-stage="{escape(stage)}">{body}</div>')
 
 
 def handle_stage_post(db: Database, ref: str, body: dict, *, followup_days: int = 7) -> tuple[int, dict]:

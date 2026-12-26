@@ -17,7 +17,7 @@ from .. import bulk_add, checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
-from . import auth, board, staticfiles, outcomes, pages_add, pages_rejected, plain, review, views
+from . import auth, board, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
 
 log = logging.getLogger("job_applier.web")
 
@@ -344,7 +344,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             needs = self._needs(db)
             ch = board.checks_view(db, app.data_dir)
-            cn = board.counts(db, len(needs) + ch["link_n"])  # applications waiting on you + companies needing a new link
+            nc = board.needs_counts(needs, ch)
+            cn = board.counts(db, nc["total"])  # applications waiting on you + companies needing a new link
+            cn["needs_apps"], cn["needs_cos"] = nc["apps"], nc["companies"]
             cn["worker"] = worker
             cn["checks"] = ch
             try:
@@ -361,20 +363,30 @@ class Handler(BaseHTTPRequestHandler):
                     manual_n = len(manual_only.load_manual_only(s.path(s.paths.manual_only)))
                 except Exception:  # noqa: BLE001
                     manual_n = None
-                return page(views.board_page(rows, d, csrf=csrf, worker=worker, counts=cn,
-                                             ov=board.overview(db, rows, d, manual_n), needs=needs, tl=board.timeline(db),
+                ov = board.overview(db, rows, d, manual_n)
+                qrows = board.queue_rows(db, app.worker)
+                return page(views.board_page(rows, d, csrf=csrf, worker=worker, counts=cn, week=board.week_panel(db, d),
+                                             progress=board.progress_counts(qrows),
+                                             ov=ov, needs=needs, tl=board.timeline(db, new_n=ov.get("new")),
                                              max_years=getattr(crit, "max_required_years", 0),
                                              name=getattr(app.settings.web, "greeting_name", ""), giveup_attempts=gu))
             if path == "/unconfirmed":
                 from .. import dashboard
                 return page(views.unconfirmed_page(dashboard.counted_roles(db, app.criteria()), csrf=csrf, counts=cn))
             if path == "/queue":
-                return page(views.queue_page(board.queue_rows(db, app.worker), csrf=csrf, worker=worker, counts=cn))
+                qrows = board.queue_rows(db, app.worker)
+                apps_rows = outcomes.list_applications(db)
+                if "fragment=1" in (urlsplit(self.path).query or ""):
+                    return page(pages_apps.body(qrows, needs, apps_rows))
+                return page(pages_apps.queue_page(qrows, needs, apps_rows, csrf=csrf, worker=worker, counts=cn))
             if path == "/needs":
                 return page(views.needs_page(needs, csrf=csrf, counts=cn))
-            if path == "/applied":
-                return page(views.layout("Applied", outcomes.applied_fragment(outcomes.list_applications(db)), csrf=csrf, counts=cn,
-                                         scripts=("ui.js", "applied.js"), active="/applied"))
+            if path in ("/history", "/applied"):  # /applied is the old address; both show the History page
+                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                hist = outcomes.list_applications(db)
+                outcomes.sent_files(db, app.settings, hist)
+                return page(views.layout("History", outcomes.applied_fragment(hist, stage=q.get("stage", ""), q=q.get("q", "")[:80]),
+                                         csrf=csrf, counts=cn, scripts=("ui.js", "applied.js"), active="/history", page="history"))
             if path == "/devices":
                 return page(views.devices_page(app.devices.list(), dev.id, csrf=csrf, counts=cn, local=self._is_local()))
             if path == "/rejected":
@@ -508,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
         for w in self._live_waiting(db):
             hst = db.get_job(w["id"])
             hname = (self._company_name(db, hst) if hst else "") or w["company"]
-            add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"]), waiting=True,
+            add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"]), waiting=True, reason=w["reason"],
                 waited=w["minutes_waiting"], expires=w["minutes_left"])
         for r in db.list_selections(["needs_you", "interrupted"]):
             st = db.get_job(r["job_id"])
@@ -529,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
             kind = board.lost_kind(db, q["job_id"], "needs_human") if lost else ""
             words = review.NO_FORM_LINE if kind == "noform" else board.lost_line("needs_human")
             add(q["job_id"], words if lost else plain.plain_reason(q["reason"] or "", name, q["detail"] or ""),
-                waited=self._minutes_since(q["updated_at"]), **({"lost": True, "kind": kind, "url": self._posting_url(st)} if lost else {}))
+                reason=q["reason"] or "", waited=self._minutes_since(q["updated_at"]), **({"lost": True, "kind": kind, "url": self._posting_url(st)} if lost else {}))
         return list(seen.values())
 
     # ------------------------------------------------------------ live view and review

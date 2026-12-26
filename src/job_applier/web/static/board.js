@@ -47,7 +47,7 @@
   function say(t) { var m = $("msg"); if (m) m.textContent = t; }
   function show(el, on) { el.hidden = !on; }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
-  var LABEL = {needs_you: "needs you", needs_human: "needs you", interrupted: "stopped", ready_to_review: "ready to review", cancelled: "new"};
+  var LABEL = {selected: "picked", filling: "filling the form", needs_you: "needs you", needs_human: "needs you", interrupted: "stopped", ready_to_review: "ready to check", submitted: "sent", cancelled: "new"};
   function pillInto(cell, key, msg) {
     cell.textContent = "";
     var s = el("span", "st st-" + key, LABEL[key] || key.replace(/_/g, " ")); cell.appendChild(s);
@@ -71,10 +71,14 @@
     var desk = window.matchMedia("(min-width:900px)");
     function rows() { return Array.prototype.slice.call(list.querySelectorAll("li.job")); }
     function picked() { return rows().filter(function (r) { var c = r.querySelector(".pick"); return c && c.checked; }); }
-    var gaveOpen = false;
+    var gaveOpen = false, dayKey = "";
+    var AVAIL = ["new", "failed", "cancelled", "skipped"];  // a role in any other state is already in Applications
     function isHidden(r) { return r.dataset.hidden === "1"; }
+    function avail(r) { return AVAIL.indexOf(r.dataset.status) >= 0; }
     function passes(r) {
       if (chip === "hidden" ? !isHidden(r) : isHidden(r)) return false;
+      if (chip !== "selected" && chip !== "hidden" && !avail(r)) return false;
+      if (dayKey && r.dataset.seen !== dayKey) return false;
       if (chip === "maybe" && r.dataset.gaveup === "1" && !gaveOpen) return false;
       var q = (filter.value || "").toLowerCase().trim();
       var hay = scope === "roles" ? r.dataset.title.toLowerCase() : scope === "companies" ? r.dataset.company
@@ -86,8 +90,7 @@
       if (chip === "new" && r.dataset.new !== "1") return false;
       if (chip === "intern" && r.dataset.intern !== "1") return false;
       if (chip === "stretch" && r.dataset.flags === "0") return false;
-      if (chip === "unselected" && (st !== "new" || (c && c.checked))) return false;
-      if (chip === "selected" && !(c && c.checked) && st !== "selected") return false;
+      if (chip === "selected" && !(c && c.checked) && avail(r)) return false;
       var co = $("f-company").value; if (co && r.dataset.company !== co) return false;
       var loc = $("f-loc").value.toLowerCase().trim(); if (loc && r.dataset.loc.indexOf(loc) < 0) return false;
       var days = parseInt($("f-posted").value, 10);
@@ -106,74 +109,92 @@
       x = (a.dataset[f] || "").toLowerCase(); y = (b.dataset[f] || "").toLowerCase();
       return (x < y ? -1 : x > y ? 1 : byOrd(a, b)) * sortDir;
     }
+    var GROUPS = [["Strong", "Best matches", "Strong, score 50 and up"], ["OK", "Worth a look", "OK, score 34 to 49"], ["", "More roles", "Lower score"]];
+    var GROUP_N = 3, groupMax = {};
     function render() {
-      Array.prototype.forEach.call(list.querySelectorAll("li.group"), function (g) { g.remove(); });
+      Array.prototype.forEach.call(list.querySelectorAll("li.group, li.ghead"), function (g) { g.remove(); });
       var all = rows().sort(function (a, b) {
         if ($("group").checked && a.dataset.company !== b.dataset.company) return a.dataset.company < b.dataset.company ? -1 : 1;
         return cmp(a, b);
       });
       var ok = all.filter(passes), n = 0, last = null, counts = {};
-      // "of N in total" counts only the roles in the same pool as the chip (Maybe, Hidden or the live roles), never a mix
       var base = all.filter(function (r) {
         var h = isHidden(r), mb = r.dataset.maybe === "1";
-        return chip === "hidden" ? h : chip === "maybe" ? (mb && !h && (gaveOpen || r.dataset.gaveup !== "1")) : (!h && !mb);
+        return chip === "hidden" ? h : chip === "maybe" ? (mb && !h && (gaveOpen || r.dataset.gaveup !== "1")) : chip === "selected" ? !h : (!h && !mb && avail(r));
       }).length;
       chipCounts(all);
       ok.forEach(function (r) { counts[r.dataset.company] = (counts[r.dataset.company] || 0) + 1; });
       all.forEach(function (r) { list.appendChild(r); r.hidden = true; r.classList.toggle("picked", !!(r.querySelector(".pick") || {}).checked); });
-      ok.forEach(function (r) {
-        if (n >= shown) return;
-        if ($("group").checked && r.dataset.company !== last) {
-          last = r.dataset.company;
-          var g = el("li", "group", r.dataset.cname + " (" + counts[last] + ")");
-          g.dataset.company = last; list.insertBefore(g, r);
-        }
-        r.hidden = false; n++;
-      });
-      $("total").textContent = "Showing " + n + " of " + ok.length + (ok.length !== base ? " matching (" + base + " in this list)" : "");
+      var grouped = sortKey === "rank" && !$("group").checked && chip !== "hidden" && chip !== "maybe" && chip !== "selected";
+      var hiddenByLimit = 0;
+      if (grouped) {
+        GROUPS.forEach(function (g, gi) {
+          var mine = ok.filter(function (r) { return (r.dataset.band || "") === g[0] || (g[0] === "" && r.dataset.band !== "Strong" && r.dataset.band !== "OK"); });
+          if (!mine.length) return;
+          var lim = groupMax[gi] === undefined ? GROUP_N : groupMax[gi];
+          var h = el("li", "ghead"); var t = el("b", "", g[1]); h.appendChild(t); h.appendChild(el("span", "gnote", g[2]));
+          if (mine.length > lim) { var b = el("button", "textbtn gall", "Show all " + mine.length); b.type = "button"; b.dataset.g = gi; h.appendChild(b); }
+          list.insertBefore(h, mine[0]);
+          mine.forEach(function (r, i) { if (i < lim) { r.hidden = false; n++; } else hiddenByLimit++; });
+        });
+      } else {
+        ok.forEach(function (r) {
+          if (n >= shown) { hiddenByLimit++; return; }
+          if ($("group").checked && r.dataset.company !== last) {
+            last = r.dataset.company;
+            var g = el("li", "group", r.dataset.cname + " (" + counts[last] + ")");
+            g.dataset.company = last; list.insertBefore(g, r);
+          }
+          r.hidden = false; n++;
+        });
+      }
+      $("total").textContent = ok.length ? "Showing " + n + " of " + ok.length + (ok.length !== base ? " matching (" + base + " in this list)" : "") : "";
       var gw = $("gavewrap");
       if (gw) { var gn = all.filter(function (r) { return r.dataset.gaveup === "1" && !isHidden(r); }).length; gw.hidden = chip !== "maybe" || gn === 0; $("gaven").textContent = gn; }
-      show($("showmore"), ok.length > n); show($("empty"), ok.length === 0);
+      var sm = $("showmore"); show(sm, hiddenByLimit > 0); sm.textContent = "Show " + hiddenByLimit + " more";
+      show($("empty"), ok.length === 0);
       var p = picked().length;
       show(bar, p > 0);
-      var empty = $("empty"); if (empty && empty.dataset.none !== "1") empty.textContent = "No roles match."; $("selcount").textContent = p + " selected"; go.textContent = "Tailor & apply " + p;
-      if (go2) { go2.textContent = "Tailor & apply " + p + " selected"; go2.disabled = p === 0; }
+      var empty = $("empty"); if (empty && empty.dataset.none !== "1") empty.textContent = dayKey ? "No roles were first seen that day." : "No roles match."; $("selcount").textContent = p + " picked"; go.textContent = "Tailor & apply " + p + " picked";
       syncDetail(ok);
     }
     function setN(k, n) { var e = document.querySelector('[data-n="' + k + '"]'); if (e) e.textContent = n; }
     function chipCounts(all) {
-      var live = all.filter(function (r) { return !isHidden(r) && r.dataset.maybe !== "1"; });
+      var live = all.filter(function (r) { return !isHidden(r) && r.dataset.maybe !== "1" && avail(r); });
       setN("all", live.length); setN("new", live.filter(function (r) { return r.dataset.new === "1"; }).length);
       setN("intern", live.filter(function (r) { return r.dataset.intern === "1"; }).length);
-      setN("selected", all.filter(function (r) { var c = r.querySelector(".pick"); return c && c.checked; }).length);
+      setN("selected", all.filter(function (r) { return !isHidden(r) && !avail(r); }).length);
       setN("maybe", all.filter(function (r) { return r.dataset.maybe === "1" && r.dataset.gaveup !== "1" && !isHidden(r); }).length);
       var hn = all.filter(isHidden).length; setN("hidden", hn);
       var hc = document.querySelector('.chip[data-chip="hidden"]'); if (hc) { hc.hidden = hn === 0; if (hn === 0 && chip === "hidden") { chip = "all"; setChip("all"); } }
-      $("rolecount").textContent = live.length;
+      var rc = $("rolecount"); if (rc) rc.textContent = live.length;
     }
     function fill(id, t) { $(id).textContent = t; }
     function showDetail(r) {
       current = r;
       rows().forEach(function (x) { x.classList.toggle("cur", x === r && desk.matches); });
-      if (!r) { fill("d-title", "Nothing to show"); fill("d-co", ""); $("d-tags").textContent = ""; ["d-posted", "d-exp", "d-why", "d-rank", "d-apply", "d-status"].forEach(function (i) { fill(i, ""); });
+      if (!r) { fill("d-title", "Nothing to show"); fill("d-co", ""); $("d-tags").textContent = ""; ["d-why", "d-rank", "d-score", "d-apply", "d-status"].forEach(function (i) { fill(i, ""); });
         $("d-open").hidden = true; $("d-select").hidden = true; $("d-hide").hidden = true; return; }
-      fill("d-title", r.dataset.title); fill("d-co", r.dataset.cname);
+      fill("d-title", r.dataset.title); fill("d-co", r.dataset.cname + " \u00b7 " + (r.dataset.place || ""));
       var t = $("d-tags"); t.textContent = "";
-      if (r.dataset.intern === "1") t.appendChild(el("span", "tag", "Internship"));  // flaglist never repeats it
+      var sc = parseInt(r.dataset.rank, 10);
+      if (r.dataset.band && sc >= 0) { var bt = el("span", "bandtag b-" + r.dataset.band.toLowerCase()); bt.appendChild(el("i")); bt.appendChild(document.createTextNode(r.dataset.band + " \u00b7 " + sc)); t.appendChild(bt); }
       if (r.dataset.years) t.appendChild(el("span", "tag", r.dataset.years));
-      if (r.dataset.flaglist) r.dataset.flaglist.split(" · ").forEach(function (f) { t.appendChild(el("span", "tag", f)); });
-      t.appendChild(el("span", "tag o", r.dataset.place));
-      fill("d-posted", r.dataset.posted || "Not stated"); fill("d-exp", r.dataset.years || "Not stated");
+      if (r.dataset.posted) t.appendChild(el("span", "tag", "Posted " + r.dataset.posted));
+      if (r.dataset.marked === "1") t.appendChild(el("span", "tag", "Marked company"));
+      if (r.dataset.intern === "1") t.appendChild(el("span", "tag", "Internship"));
+      if (r.dataset.flaglist) r.dataset.flaglist.split(" \u00b7 ").forEach(function (f) { t.appendChild(el("span", "tag", f)); });
       fill("d-why", r.dataset.why);
       var rk = r.dataset.whyfull || r.dataset.whyrank;
-      fill("d-rank", rk ? (r.dataset.band ? r.dataset.band + ": " : "") + (r.dataset.whyrank && r.dataset.whyrank !== rk ? r.dataset.whyrank + ". " : "") + rk : "");
+      fill("d-rank", rk ? (r.dataset.whyrank && r.dataset.whyrank !== rk ? r.dataset.whyrank + ". " : "") + rk : "");
+      fill("d-score", r.dataset.band && sc >= 0 ? "Score " + sc + " out of 100. Strong is 50 and up. OK is 34 to 49." : "");
       $("d-rank-t").hidden = $("d-rank").hidden = !rk;
       var hb = $("d-hide"), hid = isHidden(r); hb.hidden = !hid && r.dataset.pickable !== "1";
       hb.textContent = hid ? "Unhide" : "Hide"; hb.dataset.busy = hid ? "Unhiding..." : "Hiding..."; fill("d-apply", r.dataset.apply || "Not stated");
-      fill("d-status", r.dataset.status !== "new" ? "Status: " + (LABEL[r.dataset.status] || r.dataset.status) : "");
+      fill("d-status", !avail(r) ? "Already in Applications: " + (LABEL[r.dataset.status] || r.dataset.status) : "");
       var a = $("d-open"); a.hidden = !r.dataset.url; if (r.dataset.url) a.href = r.dataset.url;
       var c = r.querySelector(".pick"), sb = $("d-select"); sb.hidden = !c || c.disabled || hid;
-      var on = !!(c && c.checked); sb.textContent = on ? "\u2713 Selected" : "Select"; sb.setAttribute("aria-pressed", on ? "true" : "false");
+      var on = !!(c && c.checked); sb.textContent = on ? "\u2713 Picked" : "Pick this role"; sb.setAttribute("aria-pressed", on ? "true" : "false");
     }
     function syncDetail(ok) {
       if (!desk.matches) { if (current) showDetail(current); return; }
@@ -184,7 +205,7 @@
       Array.prototype.forEach.call(document.querySelectorAll(".sheet"), function (s) { if (s === ds) s.classList.remove("open"); else show(s, false); });
     }
     desk.addEventListener("change", function () { closeSheets(); render(); });
-    function reset() { shown = PAGE; render(); }
+    function reset() { shown = PAGE; groupMax = {}; render(); }
     filter.addEventListener("input", reset);
     function setChip(k) {
       chip = k;
@@ -193,10 +214,10 @@
       reset();
     }
     Array.prototype.forEach.call(document.querySelectorAll(".chip[data-chip]"), function (c) {
-      c.addEventListener("click", function () { setChip(c.dataset.chip); });
+      c.addEventListener("click", function () { setChip(c.dataset.chip); if (c.closest("#moresheet")) show($("moresheet"), false); });
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-chip-link]"), function (a) {
-      a.addEventListener("click", function () { setChip(a.dataset.chipLink); });
+      a.addEventListener("click", function (e) { e.preventDefault(); setChip(a.dataset.chipLink); var sec = $("roles"); if (sec && sec.scrollIntoView) sec.scrollIntoView({behavior: "smooth", block: "start"}); });
     });
     Array.prototype.forEach.call(document.querySelectorAll(".chip[data-scope]"), function (c) {
       c.addEventListener("click", function () {
@@ -206,18 +227,32 @@
         reset();
       });
     });
-    var SORTS = [["rank", "Best match"], ["newest", "Newest first"], ["company", "Company A\u2013Z"]];
-    function setSort(k) {
-      sortKey = k; sortDir = 1; $("f-sort").value = k;
-      var n = SORTS.filter(function (x) { return x[0] === k; })[0];
-      $("sortpill").firstChild.textContent = (n ? n[1] : "Sorted") + " "; reset();
-    }
-    $("sortpill").addEventListener("click", function () {
-      var i = SORTS.map(function (x) { return x[0]; }).indexOf(sortKey); setSort(SORTS[(i + 1) % SORTS.length][0]);
-    });
+    function setSort(k) { sortKey = k; sortDir = 1; groupMax = {}; $("f-sort").value = k; reset(); }
     ["f-company", "f-loc", "f-posted", "f-flags", "group"].forEach(function (id) { $(id).addEventListener("change", reset); });
     $("f-loc").addEventListener("input", reset);
     $("f-sort").addEventListener("change", function () { setSort($("f-sort").value); });
+    list.addEventListener("click", function (e) {
+      var b = e.target.closest(".gall"); if (!b) return;
+      groupMax[b.dataset.g] = Infinity; render();
+    });
+    // the day filter: a bar or a calendar cell lists the roles first seen that day
+    var dayline = $("dayline");
+    function setDay(k) {
+      dayKey = k || ""; shown = PAGE; groupMax = {};
+      Array.prototype.forEach.call(document.querySelectorAll("[data-day]"), function (b) { b.classList.toggle("sel", !!k && b.dataset.day === k); b.setAttribute("aria-pressed", !!k && b.dataset.day === k ? "true" : "false"); });
+      render();
+      if (!dayline) return;
+      dayline.hidden = !k;
+      if (k) {
+        var d = new Date(k + "T12:00:00"), n = rows().filter(function (r) { return passes(r); }).length;
+        $("daytext").textContent = "Showing " + d.toLocaleDateString("en-CA", {month: "short", day: "numeric"}) + " \u00b7 " + n + " new " + (n === 1 ? "role" : "roles");
+        var sec = $("roles"); if (sec && sec.scrollIntoView) sec.scrollIntoView({behavior: "smooth", block: "start"});
+      }
+    }
+    Array.prototype.forEach.call(document.querySelectorAll("[data-day]"), function (b) {
+      b.addEventListener("click", function () { setDay(dayKey === b.dataset.day ? "" : b.dataset.day); });
+    });
+    if ($("dayclear")) $("dayclear").addEventListener("click", function () { setDay(""); });
     $("sortrow").addEventListener("click", function (e) {
       var k = e.target.dataset && e.target.dataset.sort; if (!k) return;
       sortDir = (sortKey === k) ? -sortDir : 1; sortKey = k; reset();
@@ -252,7 +287,9 @@
       var b = e.target.closest(".unhide"); if (!b) return;
       e.stopPropagation(); hideRole(b.closest("li.job"), false);
     }, true);
-    $("showmore").addEventListener("click", function () { shown += PAGE; render(); });
+    $("showmore").addEventListener("click", function () {
+      shown += PAGE; [0, 1, 2].forEach(function (i) { groupMax[i] = (groupMax[i] === undefined ? GROUP_N : groupMax[i]) + PAGE; }); render();
+    });
     $("openmore").addEventListener("click", function () { show($("moresheet"), true); });
     list.addEventListener("change", function (e) {
       if (!e.target.classList.contains("pick")) return;
@@ -282,7 +319,7 @@
     function confirmStart() {
       var ul = $("c-list"); ul.textContent = "";
       picked().forEach(function (r) { ul.appendChild(el("li", "", r.dataset.cname + ": " + r.dataset.title)); });
-      $("c-head").textContent = "Tailor & apply " + picked().length;
+      $("c-head").textContent = "Tailor & apply " + picked().length + " picked";
       say(""); show($("confirmsheet"), true);
     }
     go.addEventListener("click", confirmStart);
@@ -303,6 +340,7 @@
         if (!(j.refused || []).length) setTimeout(function () { show($("confirmsheet"), false); }, 1200);
       });
     });
+    window.jaRender = render;
     render();
   }
 
@@ -311,60 +349,28 @@
     if (list) {
       fetch("/api/status", {credentials: "same-origin"}).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
         if (!j) return;
+        var changed = false;
         Array.prototype.forEach.call(list.querySelectorAll("li.job"), function (li) {
           var s = j.status[li.dataset.ref], key = s ? s[0] : "new";
+          if (li.dataset.status !== key) changed = true;
           li.dataset.status = key;
           var c = li.querySelector(".pick");
           if (c) { var ok = ["new", "failed", "skipped", "needs_you", "interrupted", "cancelled"].indexOf(key) >= 0; c.disabled = !ok; if (!ok) c.checked = false; }
           pillInto(li.querySelector(".stcell"), key, s ? s[1] : "");
         });
-      }).catch(function () {});
-    }
-    var q = $("queue");
-    if (q) {
-      fetch("/api/queue", {credentials: "same-origin"}).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
-        if (!j) return;
-        var AT = {selected: 0, tailoring: 1, filling: 2, needs_you: 3, needs_human: 3, interrupted: 3, ready_to_review: 3, submitted: 4};
-        q.textContent = "";
-        show($("qempty"), j.rows.length === 0);
-        var rank = {needs_you: 0, needs_human: 0, interrupted: 0, ready_to_review: 0, submitted: 2};
-        j.rows.sort(function (a, b) { return (rank[a.status] === undefined ? 1 : rank[a.status]) - (rank[b.status] === undefined ? 1 : rank[b.status]); });
-        j.rows.forEach(function (r) {
-          var li = el("li", "card qrow"); li.dataset.ref = r.ref;
-          li.appendChild(avatar(r.company));
-          var qb = el("div", "qb"), top = el("div", "l1"); top.appendChild(el("span", "co", r.company + " ")); pillInto(top.appendChild(el("span")), r.status, "");
-          qb.appendChild(top); qb.appendChild(el("b", "", r.title));
-          var ol = el("ol", "steps"), at = AT[r.status] === undefined ? -1 : AT[r.status];
-          var wait = r.status === "needs_you" || r.status === "needs_human" || r.status === "interrupted", fin = r.status === "ready_to_review" || r.status === "submitted";
-          var names = ["Selected", "Tailoring", "Filling", r.status === "interrupted" ? "Stopped" : wait ? "Waiting for you" : r.status === "ready_to_review" ? "Ready to review" : "Review", "Sent"];
-          names.forEach(function (n, i) {
-            var l = el("li", i < at ? "done" : i === at ? "now" + (wait ? " wait" : fin ? " ok" : "") : "", n);
-            if (i === at) l.setAttribute("aria-current", "step");
-            ol.appendChild(l);
-          });
-          var lost = r.needs_reopen && r.status !== "ready_to_review";  // a hand-off with no page: one line, Start again (A110)
-          var line = lost ? (r.status === "interrupted" && r.message ? r.message : "The form isn't open anymore. Start it again to pick up where it left off.") : (r.message || "");
-          qb.appendChild(ol); qb.appendChild(el("span", "mut small", line));
-          var d = el("div", "btnrow");
-          if (lost) {
-            var sa = el("button", "primary js-again", "Start again"); sa.type = "button"; sa.dataset.ref = r.ref; d.appendChild(sa);
-            var sk = el("button", "ghost js-skipjob", "Skip"); sk.type = "button"; sk.dataset.ref = r.ref; d.appendChild(sk);
-          } else if (r.status === "needs_you") { var a = el("a", "btn primary", "Open"); a.href = "/live/" + r.ref; d.appendChild(a); }
-          if (!lost && r.status === "ready_to_review") { var rv = el("a", "btn primary", r.needs_reopen ? "Re-open" : "Review"); rv.href = "/review/" + r.ref; d.appendChild(rv); }
-          if (r.status === "selected") { var b = el("button", "ghost js-cancel", "Cancel"); b.type = "button"; b.dataset.ref = r.ref; d.appendChild(b); }
-          qb.appendChild(d); li.appendChild(qb); q.appendChild(li);
-        });
+        if (changed && window.jaRender) window.jaRender();
       }).catch(function () {});
     }
   }
-  if (list || $("queue")) setInterval(poll, 5000);
+  if (list) setInterval(poll, 5000);
+  document.addEventListener("ja:refresh", poll);
 
   /* ------------------------------ queue cancel, needs-you signals ------------------------------ */
   document.addEventListener("click", function (e) {
     var t = e.target;
     if (!(t instanceof HTMLElement)) return;
     if (t.classList.contains("js-cancel")) {
-      post("/api/unselect", {refs: [t.dataset.ref]}).then(poll);
+      post("/api/unselect", {refs: [t.dataset.ref]}).then(function () { poll(); document.dispatchEvent(new Event("ja:apps")); });
     } else if (t.classList.contains("js-signal")) {
       post("/api/" + t.dataset.act, {ref: t.dataset.ref}).then(function (j) { say(j.message || (j.ok ? "Sent." : "Failed.")); if (j.go) location.href = j.go; });
     }

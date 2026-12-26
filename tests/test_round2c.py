@@ -60,7 +60,7 @@ class WhyLineTests(unittest.TestCase):
         self.assertEqual(a.why, "Go matches your resume")
         self.assertIn("closes in 3 days", b.why)
         p = rank_job(job("Engineer"), years=0, scorer=Matcher(["Go"]), priority="P1", now=NOW)
-        self.assertIn("priority company", p.why)
+        self.assertIn("marked company", p.why)
         self.assertEqual(c.why, "Posted today")
         self.assertEqual(len({a.why, b.why, c.why}), 3)
 

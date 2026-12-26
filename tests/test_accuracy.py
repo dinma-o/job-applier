@@ -279,8 +279,8 @@ class MaybeChipTests(unittest.TestCase):
     def test_page_shows_chip_count_lead_and_selectable_rows(self):
         rows, d = board.board_rows(self.db, CRIT)
         html = views.board_page(rows, d, csrf="t", worker=True)
-        self.assertRegex(html, r'data-chip="maybe"[^>]*>Maybe · <span data-n="maybe">3</span>')
-        self.assertIn('All · <span data-n="all">1</span>', html)
+        self.assertRegex(html, r'data-chip="maybe"[^>]*>Maybe <span class="n" data-n="maybe">3</span>')
+        self.assertIn('All <span class="n" data-n="all">1</span>', html)
         self.assertNotIn("pass your rules", html)  # roles first: no count sentence, the Roles header has the number
         self.assertEqual(len(re.findall(r'data-maybe="1"', html)), 3)
         self.assertIn("Location not confirmed yet", html)
@@ -292,7 +292,7 @@ class MaybeChipTests(unittest.TestCase):
         rows, d = board.board_rows(self.db, CRIT)
         d["maybe_rows"] = []
         html = views.board_page(rows, d, csrf="t", worker=True)
-        self.assertIn('Maybe · <span data-n="maybe">0</span>', html)
+        self.assertIn('Maybe <span class="n" data-n="maybe">0</span>', html)
         self.assertNotIn("plus 0 maybe", html)
 
     def test_picking_a_maybe_role_is_refused_with_a_plain_reason(self):

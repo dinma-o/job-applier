@@ -114,9 +114,9 @@ def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None 
             '<span class="rj-done" hidden><span class="rj-rule-msg"></span> <button type="button" class="rj-undo" data-rule-undo>Undo</button></span>'
             '<span class="rj-err" role="status"></span></span></li>' for x in sugg)
         hint = f'<section class="rj-hint" id="rj-rules"><h2>Rules you keep rescuing</h2><ul class="rj-rules">{items}</ul></section>'
-    body = (f'<h1 class="ph">Rejected roles</h1><div class="rj-switch" role="group" aria-label="Time window">{switch}</div>'
+    body = (f'<h1 class="ph">Filtered out roles</h1><div class="rj-switch" role="group" aria-label="Time window">{switch}</div>'
             f'{lead}<div id="rj" data-csrf="1">{groups}</div>{tail}{hint}')
-    return views.layout("Rejected roles", body, csrf=csrf, active="/rejected", counts=counts, scripts=("ui.js", "rejected.js"))
+    return views.layout("Filtered out roles", body, csrf=csrf, active="/rejected", counts=counts, scripts=("ui.js", "rejected.js"))
 
 
 def rescue_post(db: Database, criteria, ref: str) -> tuple[int, dict]:

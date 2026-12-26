@@ -64,7 +64,7 @@ def _warm_board_cache(app: App) -> None:
 
             db = app.db()
             try:
-                board.board_rows(db, app.criteria())
+                board.board_rows(db, app.criteria(), scorer=board.profile_scorer(app.settings))
             finally:
                 db.close()
         except Exception:  # noqa: BLE001

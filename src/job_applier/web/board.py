@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timedelta, timezone
 
 from .. import dashboard
+from . import stats
 from ..config import Settings
 from ..db import SELECTION_ACTIVE, Database
 from ..models import JobState, Stage
@@ -17,8 +19,8 @@ REF_LEN = 8
 NEW = "new"
 # a job in one of these states can be picked (again); everything else is already on its way
 PICKABLE = frozenset({NEW, "failed", "cancelled", "skipped", "needs_you", "interrupted"})
-LABELS = {"selected": "selected", "tailoring": "tailoring", "filling": "filling", "needs_you": "needs you",
-          "needs_human": "needs you", "interrupted": "stopped", "ready_to_review": "ready to review", "submitted": "submitted",
+LABELS = {"selected": "picked", "tailoring": "tailoring", "filling": "filling the form", "needs_you": "needs you",
+          "needs_human": "needs you", "interrupted": "stopped", "ready_to_review": "ready to check", "submitted": "sent",
           "held": "held", "skipped": "skipped", "failed": "failed", "cancelled": NEW, NEW: NEW}
 
 
@@ -50,12 +52,18 @@ def _board_row(r: dict, status: dict) -> dict:
     return {"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": r["company"], "title": r["title"],
             "location": r["location"], "posted": r["posted"], "years": r["years"], "years_n": r["years_n"],
             "tier": r["tier"], "pct": r["pct"], "url": r["url"], "flags": list(r["flags"] or []),
-            "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "status": key,
+            "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "seen": _seen_day(r["state"]), "status": key,
             "message": plain.fix_pronoun(msg, r["company"]),
             "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
             "intern": is_internship(r["state"].job), "maybe": r.get("maybe", ""),
             "rank": r.get("rank_score", -1), "band": BAND_WORDS.get(r.get("rank_band", ""), ""),
-            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "gave_up": bool(r.get("gave_up"))}
+            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "marked": bool(r.get("marked")), "gave_up": bool(r.get("gave_up"))}
+
+
+def _seen_day(state) -> str:
+    """The local date a role was first seen, 'YYYY-MM-DD' (the Board's day filter keys on it)."""
+    t = dashboard._parse(getattr(state, "first_seen", "") or "")
+    return t.astimezone().date().isoformat() if t is not None else ""
 
 
 BAND_WORDS = {"High": "Strong", "Medium": "OK"}  # Low shows nothing: a guide, never a verdict
@@ -228,7 +236,7 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
         out.append({"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": names[cid],
                     "title": st.job.title if st else r["job_id"], "status": r["status"],
                     "message": plain.fix_pronoun(r["message"], names[cid]),
-                    "updated": r["updated_at"],
+                    "updated": r["updated_at"], "minutes": minutes_since(r["updated_at"]),
                     "needs_reopen": needs_reopen(r["status"], worker, r["job_id"]),
                     "kind": lost_kind(db, r["job_id"], r["status"]) if r["status"] in HANDOFF_STATES else "",
                     "url": (st.job.url if st else "") or ""})
@@ -237,10 +245,98 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
 
 STEPS = ("selected", "tailoring", "filling", "needs_you", "ready_to_review", "submitted")
 
+# The five steps of an application, and where each status sits (1 based). One place, used by the page and the poll.
+STEP_NAMES = ("Picked", "Tailoring", "Filling", "Check", "Sent")
+STEP_AT = {"selected": 1, "tailoring": 2, "filling": 3, "needs_you": 4, "needs_human": 4, "interrupted": 4,
+           "ready_to_review": 4, "submitted": 5}
+NEEDS_STATES = frozenset({"needs_you", "needs_human", "interrupted"})
+
+
+def minutes_since(iso: str, now: datetime | None = None) -> float | None:
+    t = _utc(iso)
+    if t is None:
+        return None
+    return max(0.0, ((now or datetime.now(timezone.utc)) - t).total_seconds() / 60)
+
+
+def span_words(minutes: float | None) -> str:
+    """'just now', '22 min', '1 h', '3 h', '1 day'."""
+    if minutes is None:
+        return ""
+    if minutes < 1:
+        return "just now"
+    if minutes < 90:
+        return f"{minutes:.0f} min"
+    if minutes < 36 * 60:
+        return f"{minutes / 60:.0f} h"
+    d = round(minutes / 1440)
+    return f"{d} day" + ("" if d == 1 else "s")
+
+
+_Q = re.compile(r"(\d+) questions? only you can answer")
+
+
+def needs_kind(r: dict) -> dict:
+    """What kind of help a Needs-you row is, as {chip, action, kind}. ``chip`` is the small label, ``action`` the
+    words on its one main button. Rows with no page behind them (``lost``) are Stopped or No form found."""
+    text, reason = r.get("text", ""), (r.get("reason") or "").lower()
+    if r.get("lost"):
+        return ({"kind": "noform", "chip": "No form found", "action": "Open the posting"} if r.get("kind") == "noform"
+                else {"kind": "stopped", "chip": "Stopped", "action": "Start again"})
+    if reason in ("login", "verify_login", "needs_login") or text.startswith(("Create your", "Sign in to")):
+        return {"kind": "account", "chip": "Account", "action": "Create account" if text.startswith("Create your") else "Sign in"}
+    if reason == "needs_input" or "question" in text.lower():
+        m = _Q.search(text)
+        n = int(m.group(1)) if m else 0
+        return {"kind": "question", "chip": "Question", "action": "Answer 1 question" if n == 1 else f"Answer {n} questions" if n else "Answer questions"}
+    if reason == "verify":
+        return {"kind": "account", "chip": "Email", "action": "Open"}
+    if reason == "captcha":
+        return {"kind": "captcha", "chip": "Captcha", "action": "Open"}
+    if reason == "consent":
+        return {"kind": "consent", "chip": "Consent", "action": "Open"}
+    return {"kind": "other", "chip": "Needs you", "action": "Open"}
+
+
+def progress_counts(rows: list[dict]) -> dict:
+    """Counts for the 'In progress' line and the Applications chips. Needs-you picks are counted separately."""
+    n = {"filling": 0, "tailoring": 0, "queued": 0, "ready": 0, "needs": 0}
+    for r in rows:
+        st = r["status"]
+        if st in NEEDS_STATES:
+            n["needs"] += 1
+        elif st == "ready_to_review":
+            n["ready"] += 1
+        elif st == "filling":
+            n["filling"] += 1
+        elif st == "tailoring":
+            n["tailoring"] += 1
+        elif st == "selected":
+            n["queued"] += 1
+    n["working"] = n["filling"] + n["tailoring"] + n["queued"]
+    return n
+
+
+def progress_line(n: dict) -> str:
+    bits = [f'{n["filling"]} filling'] if n["filling"] else []
+    bits += [f'{n["tailoring"]} tailoring'] if n["tailoring"] else []
+    bits += [f'{n["queued"]} waiting to start'] if n["queued"] else []
+    bits += [f'{n["ready"]} ready to check'] if n["ready"] else []
+    return " · ".join(bits)
+
 
 def reason_text(reason: str, company: str, message: str = "") -> str:
     from .plain import plain_reason
     return plain_reason(reason, company, message)
+
+
+def needs_counts(needs: list, ch: dict | None) -> dict:
+    """(Applications + companies the check could not read.) The ONE place that says how many things need the owner: applications (the Needs-you list) and companies (the
+    check's ``link_n``). The sidebar badge, the phone tab, the bell, the Board block and the Needs-you page all read
+    this, so they cannot disagree."""
+    apps = len(needs)
+    cos = int((ch or {}).get("run_link_n", 0) or 0)  # companies the last check could not read; the quiet "never shown a job" ones stay out of the badge
+    return {"apps": apps, "companies": cos, "total": apps + cos}
 
 
 def counts(db: Database, needs: int) -> dict:
@@ -409,12 +505,12 @@ def overview(db: Database, rows: list[dict], d: dict, manual_n: int | None = Non
 
 
 _TL = {"selected": ("", "In queue"), "tailoring": ("now", "Tailoring resume and cover note"),
-       "filling": ("now", "Filling the form"), "needs_you": ("wait", "Waiting for you"), "interrupted": ("wait", "Stopped; start it again"),
-       "ready_to_review": ("ok", "Filled, ready to review"), "submitted": ("ok", "Submitted"),
+       "filling": ("now", "Filling the form"), "needs_you": ("wait", "Waiting for you"), "interrupted": ("wait", "The form closed"),
+       "ready_to_review": ("ok", "Filled, ready to check"), "submitted": ("ok", "Sent"),
        "held": ("", "On hold"), "failed": ("", "Did not finish"), "skipped": ("", "Skipped")}
 
 
-def timeline(db: Database, now: datetime | None = None, limit: int = 6) -> list[dict]:
+def timeline(db: Database, now: datetime | None = None, limit: int = 6, new_n: int | None = None) -> list[dict]:
     """Today's events: the daily run, then picks changed today (local time), then what is next in the queue."""
     now = now or datetime.now(timezone.utc)
     today = now.astimezone().date()
@@ -423,7 +519,8 @@ def timeline(db: Database, now: datetime | None = None, limit: int = 6) -> list[
         run = last_full_run(db, now)
         if run and run["today"]:
             out.append({"t": run["finished"].astimezone().strftime("%H:%M"), "kind": "" if run["bad"] else "ok",
-                        "head": "Full check", "sub": f"{run['ok']} of {run['attempted']} boards read"})
+                        "head": "Full check done", "status": "run",
+                        "sub": f"{run['ok']} of {run['attempted']} boards read" + (f". {new_n} new roles" if new_n else "")})
     except Exception:  # noqa: BLE001
         pass
     nxt = []
@@ -436,12 +533,14 @@ def timeline(db: Database, now: datetime | None = None, limit: int = 6) -> list[
         c = db.get_company(st.job.company_id)
         name = f'{c.name if c else st.job.company_id} · {st.job.title}'
         kind, text = _TL.get(r["status"], ("", label(r["status"])))
+        ref = job_ref(r["job_id"])
         if r["status"] == "selected":
-            nxt.append({"t": "next", "kind": "", "head": name, "sub": text})
+            nxt.append({"t": "next", "kind": "", "head": name, "sub": text, "status": "selected", "ref": ref})
             continue
         u = dashboard._parse(r["updated_at"])
         if u is not None and u.astimezone().date() == today:
-            out.append({"t": u.astimezone().strftime("%H:%M"), "kind": kind, "head": name, "sub": text, "_u": u})
+            out.append({"t": u.astimezone().strftime("%H:%M"), "kind": kind, "head": name, "sub": text, "_u": u,
+                        "status": r["status"], "ref": ref})
     head, rest = out[:1], sorted(out[1:], key=lambda e: e["_u"])
     for e in rest:
         e.pop("_u", None)
@@ -460,3 +559,16 @@ def review_rows(db: Database, worker=None) -> list[dict]:
         out.append({"ref": job_ref(jid), "company": c.name if c else st.job.company_id, "title": st.job.title,
                     "needs_reopen": needs_reopen("ready_to_review", worker, jid)})
     return out
+
+
+def week_panel(db: Database, d: dict, now: datetime | None = None) -> dict:
+    """Everything the Board's 'This week' section shows, from real data: new roles per day (first-seen dates of the
+    counted roles), the 5-week grid with the days an application was sent, the stage counts after you apply, the
+    follow-ups due and how many roles were filtered out today."""
+    now = now or datetime.now(timezone.utc)
+    today = now.astimezone().date()
+    per_day = stats.first_seen_counts(d["roles"])
+    apps = db.list_applications()
+    return {"today": today.isoformat(), "compare": stats.week_compare(per_day, today),
+            "grid": stats.heat_grid(per_day, stats.applied_days(db), today), "after": stats.after_apply_counts(apps),
+            "followups": stats.followups_due(apps, today), "filtered": stats.filtered_out_today(db, now)}

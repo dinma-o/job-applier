@@ -423,6 +423,8 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
     hidden_roles = [r for r in roles if r["job_id"] in hidden]  # the owner's Hide: out of the list and the counts
     priorities = {cid: (co.priority if co else "") for cid, co in companies.items()}
     roles = rank_roles(roles, hidden=hidden, now=now, scorer=scorer, priorities=priorities, weights=rank_weights)
+    for r in roles:  # the owner marked this company (P1/P2 or A/B): the Board says "Marked company"
+        r["marked"] = (priorities.get(r.get("company_id", ""), "") or "").strip().upper() in ("P1", "P2", "A", "B")
     # Scored tier first (when scoring is on), then the free rank score, then the rank module's own tie-break order.
     roles.sort(key=lambda r: (r["rank"], -(r["pct"] or 0)))
     provisional = db.list_jobs(stages=[Stage.PROVISIONAL])  # open jobs only

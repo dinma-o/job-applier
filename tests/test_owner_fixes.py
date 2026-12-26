@@ -302,7 +302,7 @@ class MaybePicks(unittest.TestCase):
         rows, d = board.board_rows(self.db, CRIT)
         self.assertEqual([r["title"] for r in rows], ["Software Engineer"])
         html = views.board_page(rows, d, csrf="t", worker=True)
-        self.assertIn('All · <span data-n="all">1</span>', html)
+        self.assertIn('All <span class="n" data-n="all">1</span>', html)
         self.assertIn('data-maybewhy="Location not confirmed yet"', html)
         js = (ROOT / "src/job_applier/web/static/board.js").read_text()
         self.assertIn("Tailor and apply anyway?", js)

@@ -236,8 +236,9 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(outcomes.handle_stage_post(self.db, "nothing", {"stage": "Offer"})[0], 400)
         html = outcomes.applied_fragment(outcomes.list_applications(self.db))
         self.assertIn(f'data-ref="{ref}"', html)
-        self.assertIn("<option selected>Rejected</option>", html)
-        self.assertIn("Nothing submitted", outcomes.applied_fragment([]))
+        self.assertIn("Employer said no</option>", html)
+        self.assertIn("stagesel st-rejected", html)
+        self.assertIn("Nothing sent yet", outcomes.applied_fragment([]))
 
     def test_migration_free_on_existing_schema(self):
         cols = {r["name"] for r in self.db.conn.execute("PRAGMA table_info(applications)")}

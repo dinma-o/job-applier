@@ -39,6 +39,7 @@ def _pattern(term: str) -> re.Pattern[str]:
 class PreScorer:
     def __init__(self, profile: Profile):
         self._patterns = [(t, _pattern(t)) for t in profile_terms(profile)]
+        self.cache_key = hash(tuple(t for t, _ in self._patterns))  # same profile terms -> same scores (rank memo)
         self._shown: dict[str, str] = {}  # lowercase term -> the way the owner wrote it
         raws = [i for items in profile.skills.values() for i in items]
         raws += [t for e in profile.experiences for b in e.bullets for t in b.tags]

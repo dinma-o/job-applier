@@ -338,7 +338,7 @@ class WebChecksTests(WebChecksBase):
         _, html = self.get("/")
         self.assertIn("3 companies weren&#x27;t checked in today&#x27;s full check.".replace("&#x27;", "'"), html.replace("&#x27;", "'"))
         self.assertIn("2 can be retried now · 1 needs a new link", html)
-        self.assertIn("Retry the 2", html)
+        self.assertIn("Retry 2", html)
         self.assertIn('href="/needs#unchecked"', html)
         self.assertIn("3 not checked", html)
         self.assertIn("Check now", html)
@@ -498,7 +498,7 @@ class SilentZeroTests(WebChecksBase):
         self.assertNotIn('class="ban"', home)  # no amber banner
         self.assertNotIn('class="ban red"', home)
         self.assertNotIn("weren't checked", home)
-        self.assertIn("1 need you", home)
+        self.assertNotIn("1 need you", home)  # a quiet "never shown a job" company is on the Needs-you page, not in the badge
 
     def test_banner_panel_and_page_counts_agree(self):
         import re
@@ -511,11 +511,11 @@ class SilentZeroTests(WebChecksBase):
         text = re.sub(r"<[^>]+>", " ", banner).replace("&#x27;", "'")
         self.assertIn("3 companies weren't checked", text)
         self.assertIn("1 needs a new link · 1 other showing no jobs for 2 weeks", text)
-        self.assertIn("2 companies need a new link", home)  # right-hand panel: the same link_n as the page and badge
+        self.assertIn("need a new link", home)  # the badge counts companies the last check could not read (run_link_n)
         _, needs = self.get("/needs")
         self.assertIn("Need a new link · 2", needs)
         self.assertIn("1 needs a new link. 2 can be retried.", needs)  # the badge's words, not the unread count
-        self.assertIn('<p class="needline"><a href="/needs">2 companies need a new link</a>', home)  # one phrase: applications + link companies, never the unread count
+        self.assertNotIn('2 companies need a new link', home)  # the badge phrase: companies the check could not read; quiet zeros are listed on /needs only
 
     def test_snooze_hides_it_from_badge_and_banner_then_it_comes_back(self):
         self.amber()
@@ -1045,6 +1045,46 @@ class UncheckedAlertTests(unittest.TestCase):
             s.notify.iphone = "reminders"
             res = notify.unchecked_alert(s, db, runner=lambda *a, **k: type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})())
             self.assertIsNotNone(res)
+
+
+class NeedsBadgeAgreesTests(WebChecksBase):
+    """The Needs-you number is one value: applications waiting on you + companies needing a new link (`link_n`). The
+    sidebar, the phone tab's counts line, the Board block and the Needs-you page must all say the same number, also
+    while a check is running and after a retry run (the owner once saw 62 where the lists held 12)."""
+
+    def numbers(self):
+        import re
+        _, home = self.get("/")
+        _, needs = self.get("/needs")
+        side = int(re.search(r'href="/needs"[^>]*>.*?<span class="nl">Needs you</span><span class="badge ">(\d+)</span>', home, re.S).group(1))
+        counts_line = int(re.search(r'id="counts">[^<]*?(\d+) need you', home).group(1))
+        block = int(re.search(r'<h2>Needs you <span class=nbadge>(\d+)</span>', home).group(1))
+        page = int(re.search(r'<h1 class="ph">Needs you <small>(\d+):', needs).group(1))
+        return side, counts_line, block, page
+
+    def test_badge_equals_applications_plus_links_before_during_and_after_a_run(self):
+        job = self.add_job()
+        self.db.select_job(job.job_id)
+        self.db.set_selection(job.job_id, "needs_you", "Sign in to Acme")
+        self.amber()  # kinaxis needs a new link
+        link_n = checks.status(self.db)["run_link_n"]
+        self.assertEqual(link_n, 1)
+        want = 1 + link_n
+        self.assertEqual(self.numbers(), (want,) * 4)
+        # during a running check
+        self.assertTrue(checks.acquire_lock(self.data, "web", scope="all"))
+        self.addCleanup(checks.release_lock, self.data)
+        checks.Progress(self.data, "all").update(2, 5, 1, force=True)
+        self.assertEqual(self.numbers(), (want,) * 4)
+        checks.release_lock(self.data)
+        # a retry run re-reads companies the full run listed; the newest result per company counts once
+        self.seed_run([("kinaxis", "failed", "need_link", checks.R_GONE), ("emera", "ok", "", "")], scope="retry")
+        self.assertEqual(checks.status(self.db)["run_link_n"], link_n)
+        self.assertEqual(self.numbers(), (want,) * 4)
+
+    def test_one_shared_counting_function(self):
+        self.assertEqual(board.needs_counts([1, 2, 3], {"run_link_n": 2, "link_n": 40}), {"apps": 3, "companies": 2, "total": 5})
+        self.assertEqual(board.needs_counts([], None)["total"], 0)
 
 
 if __name__ == "__main__":
