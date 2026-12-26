@@ -23,6 +23,7 @@
 <a href="/signin">Sign In</a> <span>Already have an account?</span>
 <script>
 function $(i) { return document.getElementById(i); }
+if (window.SCENARIO === "captcha_present") $("err").innerHTML = '<div class="g-recaptcha">Verify you are human</div>';
 $("create").addEventListener("click", function () {
   var s = window.SCENARIO, pw = $("pw").value, box = $("err");
   var state = {first: $("fn").value, last: $("ln").value, email: $("em").value, phone: $("ph").value, pw: pw, vp: $("vp").value,

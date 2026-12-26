@@ -860,10 +860,10 @@ def _handoff_cleared(page, why: str, acc: Summary) -> bool:
         if why == "captcha":
             text = page.title() + " " + _safe_text(page)[:1500]
             return not (_BOT_WALL.search(text) or html_bot_wall(page) or any(_has_captcha(f) for f in page.frames))
-        if why in ("login", "consent"):
+        if why in ("login", "consent", "sign_in_needed", "sign_in_failed", "create_account_confirm", "consent_boxes"):
             text = page.title() + " " + _safe_text(page)[:1500]
             return not (_login_wall(page) or _OTP_PROMPT.search(text) or _BOT_WALL.search(text) or html_bot_wall(page))
-        if why == "verify":  # the page moved on by itself: signed in, or the application form is showing
+        if why in ("verify", "email_code"):  # the page moved on by itself: signed in, or the application form is showing
             text = page.title() + " " + _safe_text(page)[:1500]
             return _locate_form(page) is not None or not (_login_wall(page) or _VERIFY_RE.search(text))
         if why == "needs_input":
@@ -1228,6 +1228,7 @@ class LoginConfig:
     phone: str = ""
     auto_create: bool = False  # D44 reversed: create the account, tick required terms, press Create (needs allowed)
     allowed: bool = True
+    keychain_signin: bool = True  # A112: false = no Keychain sign-in, no saved sessions, plain hand-off only
     max_new_per_day: int = 10
 
 
@@ -1236,6 +1237,7 @@ class _LoginOutcome:
     ok: bool = False
     reason: str = "login"  # needs_human reason when ok is False
     note: str = ""
+    kind: str = ""  # the needs-you kind (sign_in_needed, sign_in_failed, create_account_confirm, consent_boxes, email_code, captcha)
 
 
 _SIGNIN_LABEL = re.compile(r"^\s*(sign[\s-]?in|log[\s-]?in|login)\s*$", re.I)
@@ -1257,6 +1259,8 @@ _VERIFY_PW_SEL = ('[data-automation-id="verifyPassword"], input[autocomplete="ne
                   'input[name*="confirm" i], input[name*="verify" i], input[id*="confirm" i], input[id*="verify" i], '
                   'input[name*="repeat" i], input[name*="retype" i]')
 LOGIN_WAIT_SECONDS = 15
+KIND_REASONS = frozenset({"sign_in_needed", "sign_in_failed", "create_account_confirm", "consent_boxes", "email_code", "captcha"})
+MAX_LOGIN_RESUMES = 3  # owner-driven re-attempts per host in one job (a rejected login is never retried on its own)
 
 
 def _host_of(url: str) -> str:
@@ -1340,9 +1344,11 @@ def _post_login_state(page) -> _LoginOutcome | None:
     try:
         text = _safe_text(page)[:4000]
         if any(_has_captcha(f) for f in page.frames) or _CAPTCHA_TEXT.search(text) or html_bot_wall(page):
-            return _LoginOutcome(False, "captcha", "bot check or CAPTCHA after sign-in: solve it yourself in the browser, then rerun")
+            return _LoginOutcome(False, "captcha", "bot check or CAPTCHA after sign-in: solve it yourself in the browser, then rerun",
+                                 "captcha")
         if _OTP_PROMPT.search(text):
-            return _LoginOutcome(False, "login", "the site asks for a verification code or email link after sign-in: that is yours to enter")
+            return _LoginOutcome(False, "login", "the site asks for a verification code or email link after sign-in: that is yours to enter",
+                                 "email_code")
         if _BAD_CREDS.search(text):
             return _LoginOutcome(False, "login", "REJECTED")
         if not _password_inputs(page):
@@ -1411,7 +1417,8 @@ def _sign_in(ctx, page, login: LoginConfig, host: str, cred) -> _LoginOutcome:
             if state.note == "REJECTED":
                 login.vault.mark_rejected(host)
                 tail = "a new account is created on the next visit" if login.auto_create else f"re-run ./run account-consent {host} to start over"
-                return _LoginOutcome(False, "login", f"{host} rejected the saved login; the saved credential was deleted ({tail})")
+                return _LoginOutcome(False, "login", f"{host} rejected the saved login; the saved session and login were deleted ({tail})",
+                                     "sign_in_failed")
             if state.ok:
                 if getattr(cred, "pending", False):
                     try:
@@ -1452,7 +1459,11 @@ def _fill_account_form(page, login: LoginConfig, host: str) -> _LoginOutcome:
         return _LoginOutcome(False, "login", f"{host} shows a create-account form but a confirmed login is already saved; sign in or reset it yourself")
     password = cred.password if cred is not None and cred.email == login.email else None
     if password is None:
+        if vault.created_today() >= max(0, int(login.max_new_per_day)):
+            return _LoginOutcome(False, "login", f"daily limit of {login.max_new_per_day} new accounts reached "
+                                 f"([accounts] max_new_per_day); create the account on {host} yourself or wait")
         password = vault.create_pending_credential(host, login.email)  # saved to the Keychain FIRST (D44)
+        vault.record_creation(host)  # one attempt against the daily cap
     frame = _wall_frame(page)
     pws = _password_inputs(page)
     if frame is None or len(pws) < 2:
@@ -1470,7 +1481,10 @@ def _fill_account_form(page, login: LoginConfig, host: str) -> _LoginOutcome:
             _fill_quiet(box, val)
     if not ok:
         return _LoginOutcome(False, "login", f"could not fill the account form for {host}; the generated password is saved in the Keychain (service job-applier:{host}); finish by hand")
-    return _LoginOutcome(False, "login", f"account form filled for {host}: tick the consent boxes and press Create yourself, then run ./run account-confirm {host}")
+    if any(_has_captcha(f) for f in page.frames):  # never solved: the owner clears it
+        return _LoginOutcome(False, "captcha", f"account form filled for {host}; a CAPTCHA is showing: complete it yourself", "captcha")
+    return _LoginOutcome(False, "login", f"account form filled for {host}: tick the consent boxes and press Create yourself, then run ./run account-confirm {host}",
+                         "consent_boxes")
 
 
 # ------------------------------------------------------- automatic account creation (D44 reversed, 2026-12-17)
@@ -1870,32 +1884,36 @@ def _after_verify(ctx, page, login: LoginConfig, host: str, return_url: str) -> 
 
 
 def _login_attempt(ctx, page, login: LoginConfig, host: str, wait=None, return_url: str = "") -> _LoginOutcome | None:
-    """Try the saved login or the account form for this host. None means: do nothing special (not allowed, no
-    consent in the old mode, unknown host), so the caller keeps the plain hand-off."""
-    if not host or not login.allowed:
+    """Sign in from the Keychain for this exact host, or say what the owner must do (kind): no saved login ->
+    sign_in_needed; a create form for a host the owner has not allowed -> create_account_confirm. None means do
+    nothing special (not allowed, unknown host), so the caller keeps the plain hand-off."""
+    if not host or not login.allowed or not login.keychain_signin:
         return None
     vault = login.vault
     auto = bool(login.auto_create and wait is not None)
     try:
-        if not auto and not vault.create_account_allowed(host):
-            return None
         n_pw = len(_password_inputs(page))  # one box = sign-in view; two or more = create-account form
-        cred = vault.get_credential(host)
+        if n_pw == 0:
+            return None
+        allowed = auto or vault.create_account_allowed(host)
+        cred = vault.get_credential(host)  # exact host only; a lookalike host never matches
         if n_pw == 1:
             if cred is not None and cred.email:
                 return _sign_in(ctx, page, login, host, cred)
-            if _click_create_link(page) and len(_password_inputs(page)) >= 2:
+            if allowed and _click_create_link(page) and len(_password_inputs(page)) >= 2:
                 return _create_account(ctx, page, login, host, wait, return_url or page.url) if auto else _fill_account_form(page, login, host)
-            return None
-        if n_pw >= 2:
-            if auto:
-                return _create_account(ctx, page, login, host, wait, return_url or page.url)
-            return _fill_account_form(page, login, host)
+            return _LoginOutcome(False, "login", f"no saved login for {host}: type it once and it signs in for you", "sign_in_needed")
+        if cred is not None and not cred.pending and not auto:  # an account already exists here: sign in, never a second one
+            return _switch_and_sign_in(ctx, page, login, host, cred, "a saved login exists")
+        if auto:
+            return _create_account(ctx, page, login, host, wait, return_url or page.url)
+        if not allowed:
+            return _LoginOutcome(False, "login", f"create an account on {host}?", "create_account_confirm")
+        return _fill_account_form(page, login, host)
     except NeedsHuman:
         raise
     except Exception as e:  # noqa: BLE001 - VaultError text carries no secrets; anything else: type only
         return _LoginOutcome(False, "login", f"saved-login step failed for {host} ({type(e).__name__}); sign in by hand")
-    return None
 
 
 def run_application(
@@ -1996,11 +2014,11 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
     def _wait(message: str, reason: str | None = None) -> None:
         """Unattended: at a human step keep the page open and wait (hand-off); otherwise, or on expiry/skip, park it."""
         reason = reason or classify_assist(message)
-        why = "consent" if "consent box" in message.lower() else reason
-        park = "login" if reason == "verify" else reason  # the queue has no 'verify' reason
+        why = reason if reason in KIND_REASONS else ("consent" if "consent box" in message.lower() else reason)
+        park = "login" if reason == "verify" or reason in KIND_REASONS - {"captcha"} else reason  # the queue has no 'verify' reason
         if hand is None or why not in HANDOFF_REASONS:
             raise NeedsHuman(park, message)
-        hand.page, hand.message = page, message  # the web worker serves this page's live view while we wait
+        hand.page, hand.message, hand.host = page, message, _host_of(page.url)  # the web worker serves this page's live view while we wait
         try:
             got = hand.wait(why, lambda: _handoff_cleared(page, why, acc), page_kind=_wall_kind(page))
         finally:
@@ -2022,12 +2040,17 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         ask = _wait  # noqa: F811
     nav_error = None
     status = 200
+    if login is not None and not login.keychain_signin:  # A112 switch: no Keychain sign-in, no saved sessions
+        login = None
+    loaded_sessions: set[str] = set()  # hosts whose stored session is in the browser and not yet proved good
+    login_resumes: dict[str, int] = {}  # host -> owner-driven re-attempts so far
     login_tried: set[str] = set()  # hosts whose stored session was already loaded
     cred_tried: set[str] = set()  # hosts where sign-in / account form was already attempted
     if login is not None:
         h0 = _host_of(url)
         if h0 and _load_saved_session(ctx, login.vault, h0):  # a stored session goes in BEFORE the first visit
             login_tried.add(h0)
+            loaded_sessions.add(h0)
     for _attempt in range(2):
         try:
             resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -2070,6 +2093,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                 if vhost not in login_tried:  # (a) a stored session for exactly this host, then look again
                     login_tried.add(vhost)
                     if _load_saved_session(ctx, login.vault, vhost):
+                        loaded_sessions.add(vhost)
                         try:
                             page.goto(page.url, wait_until="domcontentloaded", timeout=30000)
                             _settle(page)
@@ -2077,6 +2101,12 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                             pass
                         if not _login_wall(page):
                             continue
+                if vhost in loaded_sessions:  # D45: the sign-in wall is still up, so the site did not accept the saved session
+                    loaded_sessions.discard(vhost)
+                    try:
+                        login.vault.delete_session(vhost)  # gone on the first rejection
+                    except Exception:  # noqa: BLE001
+                        pass
                 if vhost not in cred_tried:
                     cred_tried.add(vhost)
                     outcome = _login_attempt(ctx, page, login, vhost, human_step, url)  # (b) saved credential / account form
@@ -2092,10 +2122,17 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                     return BrowserResult("needs_login", acc)
                 assists += 1
                 if hand is not None:
-                    _wait(note, outcome.reason)
+                    _wait(note, outcome.kind or outcome.reason)
                 else:
                     ask(note)
                 _settle(page)
+                if outcome.kind == "consent_boxes" and _OTP_PROMPT.search(_safe_text(page)[:1500]) and not _login_wall(page):
+                    _wait(f"Enter the emailed code for {vhost}", "email_code")  # Create was pressed: the code is the owner's
+                    _settle(page)
+                if outcome.kind in KIND_REASONS and outcome.kind != "captcha" and login is not None and vhost \
+                        and login_resumes.get(vhost, 0) < MAX_LOGIN_RESUMES:
+                    login_resumes[vhost] = login_resumes.get(vhost, 0) + 1
+                    cred_tried.discard(vhost)  # the owner acted (saved a login, allowed the account): one more look
                 continue
             if blocked or assists >= MAX_ASSISTS:  # (c) the plain hand-off
                 acc.notes.append("sign-in required; " + _login_note(page, host, entry_clicks > 0, unattended))

@@ -167,7 +167,8 @@ class AccountsSettings:
     """Employer accounts. ``auto_create`` supersedes the per-host ``account-consent`` prompt (D44 reversed by the owner,
     2026-12-17): the tool creates the account, saves the generated password to the Keychain first and signs in later."""
     allowed: bool = True  # false = never touch sign-in or create-account forms
-    auto_create: bool = True
+    keychain_signin: bool = True  # A112: sign in from the macOS Keychain and reuse saved sessions (exact host only)
+    auto_create: bool = False  # A112: false = ask once per employer ("Create an account on <host>?") before creating one
     max_new_per_day: int = 10  # safety brake: new-account attempts per rolling 24 h
 
 

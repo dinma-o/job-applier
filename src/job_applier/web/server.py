@@ -508,8 +508,8 @@ class Handler(BaseHTTPRequestHandler):
         for w in self._live_waiting(db):
             hst = db.get_job(w["id"])
             hname = (self._company_name(db, hst) if hst else "") or w["company"]
-            add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"]), waiting=True,
-                waited=w["minutes_waiting"], expires=w["minutes_left"])
+            add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"], w.get("host", "")), waiting=True,
+                waited=w["minutes_waiting"], expires=w["minutes_left"], needs_kind=w["reason"], host=w.get("host", ""))
         for r in db.list_selections(["needs_you", "interrupted"]):
             st = db.get_job(r["job_id"])
             name = self._company_name(db, st) if st else ""
@@ -653,6 +653,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip|recheck|reopen)", path)
             if m:
                 return self._review_post(db, m.group(1), m.group(2), body)
+            m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/(save-login|create-account)", path)
+            if m:
+                return self._account_post(db, m.group(1), m.group(2), body)
             m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/applied", path)
             if m:  # "Mark as applied": the owner applied by hand on the posting. Records it; submits nothing.
                 st = board.resolve_ref(db, m.group(1))
@@ -876,6 +879,31 @@ class Handler(BaseHTTPRequestHandler):
             app.probes.pop(tid, None)
             return self._json(500, {"ok": False, "message": "Could not start the test. Try again."}, self.cookie)
         return self._json(200, {"ok": True, "id": tid}, self.cookie)
+
+    def _account_post(self, db: Database, ref: str, action: str, body: dict) -> None:
+        """Keychain sign-in steps of a waiting job (A112). save-login: {email, password} for the host the job waits at.
+        create-account: {confirm: true} to "Create an account on <host>?". The host comes from the waiting job, never
+        from the request. The password is never logged, audited or echoed back."""
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
+        jid = st.job.job_id
+        if not any(w["id"] == jid for w in self._live_waiting(db)):
+            return self._json(409, {"ok": False, "message": "This job is not waiting for a sign-in right now."}, self.cookie)
+        try:
+            if action == "save-login":
+                email, pw = body.get("email"), body.get("password")
+                if not isinstance(email, str) or not isinstance(pw, str):
+                    return self._json(400, {"ok": False, "message": "Enter the email and the password."}, self.cookie)
+                host = handoff.save_login(jid, email, pw, self.app.data_dir)
+            else:
+                if body.get("confirm") is not True:
+                    return self._json(400, {"ok": False, "message": "Confirm to create the account."}, self.cookie)
+                host = handoff.allow_account(jid, self.app.data_dir)
+        except handoff.HandoffError as e:
+            return self._json(409, {"ok": False, "message": str(e)}, self.cookie)
+        self.app.audit.write(self.dev.id, "save_login" if action == "save-login" else "create_account", ref)
+        return self._json(200, {"ok": True, "host": host, "message": "Saved. Signing in." if action == "save-login" else "Going ahead."}, self.cookie)
 
     def _live_post(self, db: Database, ref: str, kind: str, body: dict) -> None:
         app, dev, worker = self.app, self.dev, self.app.worker
