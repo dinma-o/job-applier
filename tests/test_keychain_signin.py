@@ -333,6 +333,19 @@ class KeychainSigninTests(unittest.TestCase):
         self.assertEqual(res.status, "needs_human")
 
 
+@unittest.skipUnless(HAVE_PW, "playwright not installed")
+class BoxClassificationTests(unittest.TestCase):
+    def test_only_unclassifiable_consent_boxes_park(self):
+        boxes = [dict(visible=True, checked=False, required=True, label="Accept"),
+                 dict(visible=True, checked=False, required=False, label="Send me promotional emails"),
+                 dict(visible=True, checked=False, required=False, label="Remember me"),
+                 dict(visible=True, checked=False, required=False, label="I consent to the processing of my data by recruiters")]
+        frame = SimpleNamespace(evaluate=lambda js: boxes)
+        self.assertEqual(browser._unclassified_boxes(frame), 1)
+        self.assertTrue(browser._consent_decision("I agree to the Terms of Use", False))
+        self.assertFalse(browser._consent_decision("Subscribe to our newsletter", True))  # marketing: never, even if required
+
+
 class PlainWordsAndCliTests(unittest.TestCase):
     def test_owner_facing_words(self):
         from job_applier.web import plain

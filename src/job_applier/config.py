@@ -168,7 +168,7 @@ class AccountsSettings:
     2026-12-17): the tool creates the account, saves the generated password to the Keychain first and signs in later."""
     allowed: bool = True  # false = never touch sign-in or create-account forms
     keychain_signin: bool = True  # A112: sign in from the macOS Keychain and reuse saved sessions (exact host only)
-    auto_create: bool = False  # A112: false = ask once per employer ("Create an account on <host>?") before creating one
+    auto_create: bool = True  # D44 reversed 2026-12-17: create accounts completely; false = ask once per employer first (create_account_confirm)
     max_new_per_day: int = 10  # safety brake: new-account attempts per rolling 24 h
 
 

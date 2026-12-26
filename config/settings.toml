@@ -222,7 +222,8 @@ wait_minutes = 30              # after this the job is parked as needs_human and
 allowed = true
 keychain_signin = true         # A112: sign in from the macOS Keychain (exact host only) and reuse saved sessions; no saved login = the
                                # job waits in Needs you ("sign_in_needed") and you type it once. false = never touch a sign-in page
-auto_create = false            # A112: false = ask once per employer ("Create an account on <host>?"), then fill the form and stop at the
-                               # consent boxes, CAPTCHA and emailed code. true = the 2026-12-17 auto-create mode (ticks required terms only)
+auto_create = true             # D44 reversed (2026-12-17): saves the generated password to the Keychain first, ticks only REQUIRED terms/privacy
+                               # boxes, presses Create. false = ask once per employer ("Create an account on <host>?"), fill the form and stop
+                               # at the consent boxes. Never ticks marketing/newsletter/data-sharing; CAPTCHAs and emailed codes are yours.
 max_new_per_day = 10           # safety brake: stop creating accounts after this many attempts in 24 h. 10 (was 30): a burst of new
                                # accounts on many hosts in one day looks like abuse to employers and is hard to clean up; raise it on purpose

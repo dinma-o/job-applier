@@ -1578,6 +1578,19 @@ def _consent_decision(label: str, required: bool) -> bool:
     return bool(required or _TERMS_LABEL.search(text))
 
 
+def _unclassified_boxes(frame) -> int:
+    """Visible unticked boxes that are neither required, nor clearly terms/privacy, nor on the never-tick list:
+    the tool cannot tell a legal box from a marketing one, so the owner decides (consent_boxes)."""
+    try:
+        boxes = frame.evaluate(_CHECKS_JS)
+    except PlaywrightError:
+        return 0
+    consenty = re.compile(r"consent|agree|accept|acknowledg|authori[sz]e|permission|certif|\bopt\b|\bpolic|\bterms\b", re.I)
+    return sum(1 for b in boxes if b.get("visible") and not b.get("checked") and not b.get("required")
+               and consenty.search(b.get("label", "") or "")
+               and not _NEVER_TICK.search(b.get("label", "") or "") and not _TERMS_LABEL.search(b.get("label", "") or ""))
+
+
 def _tick_consents(frame) -> tuple[int, int]:
     """Tick the allowed boxes in this frame. Returns (ticked, left_unticked); labels are never logged."""
     ticked = left = 0
@@ -1788,8 +1801,11 @@ def _create_account(ctx, page, login: LoginConfig, host: str, wait, return_url: 
     if not _fill_account_fields(frame, login, password):
         return _LoginOutcome(False, "login", f"could not fill the account form for {host}; the password is saved in the Keychain "
                              f"(service job-applier:{host}); finish by hand")
+    unsure = _unclassified_boxes(frame)
     ticked, left = _tick_consents(frame)
     log.info("account: ticked %d required terms box(es), left %d unticked on %s", ticked, left, host)
+    if unsure:  # a box that is neither clearly required nor clearly marketing: never guess
+        wait(f"Tick the consent boxes on {host} that you want (the tool cannot tell which are required)", "consent_boxes")
     if any(_has_captcha(f) for f in page.frames):  # a visible challenge before Create: the owner clears it, then we press
         wait(f"CAPTCHA on the account form for {host}: complete it in the browser window", "captcha")
     base = _baseline(page)
