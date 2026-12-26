@@ -25,6 +25,21 @@ def _day_label(iso: str) -> str:
     return f"{d:%b} {d.day}"
 
 
+def noform_buttons(ref: str, url: str, *, full: bool, again: bool = False) -> str:
+    """"No form found" (A114): Give the form link is the main action; Open the posting, Mark as applied and Dismiss are
+    the other three. On the Board and Applications the last two sit behind a small "More" so a narrow row stays short;
+    on Needs you and the hand-off page (``full``) every option is shown. ``ref`` is already escaped."""
+    main = f'<button type="button" class="primary js-formlink" data-ref="{ref}" aria-expanded="false">Give the form link</button>'
+    link = (f'<a class="btn ghostlink" href="{escape(url)}" target="_blank" rel="noopener noreferrer">Open the posting</a>' if url else
+            f'<button type="button" class="ghost js-again" data-ref="{ref}">Try again</button>')
+    applied = f'<button type="button" class="ghost js-applied" data-ref="{ref}">Mark as applied</button>'
+    dismiss = f'<button type="button" class="ghost js-dismiss" data-ref="{ref}">Dismiss</button>'
+    if full:
+        extra = f' <button type="button" class="ghost js-again" data-ref="{ref}">Try again</button>' if again and url else ""
+        return f'{main} {link} {applied} {dismiss}{extra}'
+    return f'{main} {link} <details class="nmore"><summary>More</summary><div class="nmorebox">{applied} {dismiss}</div></details>'
+
+
 def action_buttons(r: dict, *, full: bool) -> str:
     """The action-named button(s) for a Needs-you row. ``full`` adds the quiet options (Mark as applied, Skip)."""
     k = board.needs_kind(r)
@@ -33,13 +48,7 @@ def action_buttons(r: dict, *, full: bool) -> str:
         out = f'<button type="button" class="primary js-again" data-ref="{ref}">Start again</button>'
         return out + (f' <button type="button" class="ghost js-skipjob" data-ref="{ref}">Skip</button>' if full else "")
     if k["kind"] == "noform":
-        url = escape(r.get("url") or "")
-        out = (f'<a class="btn primary" href="{url}" target="_blank" rel="noopener noreferrer">Open the posting</a>' if url else
-               f'<button type="button" class="primary js-again" data-ref="{ref}">Try again</button>')
-        if full:
-            out += (f' <button type="button" class="ghost js-applied" data-ref="{ref}">Mark as applied</button>'
-                    f' <button type="button" class="ghost js-skipjob" data-ref="{ref}">Skip</button>')
-        return out
+        return noform_buttons(ref, r.get("url") or "", full=full)
     if k["kind"] == "signin":
         host = escape(plain.safe_host(r.get("host", "")))
         return (f'<button type="button" class="primary js-login" data-ref="{ref}" data-host="{host}" data-form="{escape(k["form"])}" aria-expanded="false">'
@@ -294,4 +303,4 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
         '<p class="btnrow"><button type="button" class="ghost js-close">Cancel</button> <button type="button" id="c-start" class="primary" data-busy="Starting...">Start</button></p>'
         '<p id="msg" role="status" class="mut"></p></div></div>')
     return views.layout("Job board", body, csrf=csrf, active="/", counts=counts, roles=len(avail), page="board",
-                        scripts=("ui.js", "again.js", "signin.js"))
+                        scripts=("ui.js", "again.js", "signin.js", "formlink.js"))

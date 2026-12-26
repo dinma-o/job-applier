@@ -739,3 +739,14 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
 .sform .primary,.sec .nrow .sform .primary{background:#17161A;color:#fff;border-color:#17161A}
 .sform .ghost,.sec .nrow .sform .ghost{background:transparent;color:#17161A;border-color:#17161A}
 .sform .sf-err{color:#8A5300}
+
+/* "No form found" (A114): the More disclosure, the dismissed line and the link form */
+.nmore{display:inline-block}
+.nmore>summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1.5px solid var(--ink);border-radius:99px;font-weight:600;font-size:14px;user-select:none}
+.nmore>summary::-webkit-details-marker{display:none}
+.nmore>summary::after{content:"\25BE";margin-left:6px;font-size:11px}
+.nmore[open]>summary::after{content:"\25B4"}
+.nmorebox{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.dismissed{flex:1 1 100%;margin:4px 0;display:flex;gap:8px;align-items:center;font-weight:600}
+.sec .nrow .nmore>summary{color:#17161A;border-color:#17161A}
+@media (max-width:899px){.nmore{display:block}.nmore>summary{width:100%;justify-content:center;box-sizing:border-box}.nmorebox{flex-direction:column}.nmorebox button{width:100%}}

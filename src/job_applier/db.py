@@ -191,6 +191,11 @@ CREATE TABLE IF NOT EXISTS daily_runs (          -- one breadcrumb per daily lau
     outcome TEXT NOT NULL DEFAULT '',            -- ran | skipped: already running | skipped: offline | ...
     note    TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS apply_url_overrides (  -- the owner's own link to one job's application form (A114)
+    job_id  TEXT PRIMARY KEY,
+    url     TEXT NOT NULL,
+    set_at  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hidden_jobs (         -- owner's persistent Hide, keyed by job
     job_id    TEXT PRIMARY KEY,
     hidden_at TEXT NOT NULL,
@@ -650,6 +655,17 @@ class Database:
             d["sample"] = json.loads(d.pop("sample_json") or "[]")
             out.append(d)
         return out
+
+    def set_apply_override(self, job_id: str, url: str) -> None:
+        """Remember the link the owner gave for this job's application form (A114). The apply flow opens it first."""
+        with self.transaction() as tx:
+            tx.execute("INSERT INTO apply_url_overrides (job_id, url, set_at) VALUES (?,?,?) "
+                       "ON CONFLICT(job_id) DO UPDATE SET url = excluded.url, set_at = excluded.set_at",
+                       (job_id, url[:500], now_iso()))
+
+    def get_apply_override(self, job_id: str) -> str:
+        r = self.conn.execute("SELECT url FROM apply_url_overrides WHERE job_id = ?", (job_id,)).fetchone()
+        return r["url"] if r else ""
 
     def dismiss_lead(self, name_key: str) -> None:
         with self.transaction() as tx:

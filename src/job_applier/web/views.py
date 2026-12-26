@@ -474,10 +474,8 @@ def _lost_buttons(ref_e: str, kind: str, url: str, skip_label: str) -> str:
     """No page: Start again is the one main button. When the tool never found a form (a re-run fails the same way)
     the main action is the posting itself; Start again is then only a quiet option (A110)."""
     if kind == "noform":
-        link = (f'<a class="btn primary" href="{escape(url)}" target="_blank" rel="noopener noreferrer">Open the posting</a> ' if url else "")
-        return (link + f'<button type="button" class="ghost js-applied" data-ref="{ref_e}">Mark as applied</button> '
-                f'<button type="button" class="ghost js-skipjob" data-ref="{ref_e}">{skip_label}</button> '
-                f'<button type="button" class="ghost js-again" data-ref="{ref_e}">Try again</button>')
+        from .pages_board import noform_buttons
+        return noform_buttons(ref_e, url, full=True, again=True)
     return (f'<button type="button" class="primary js-again" data-ref="{ref_e}">Start again</button> '
             f'<button type="button" class="ghost js-skipjob" data-ref="{ref_e}">{skip_label}</button>')
 
@@ -502,7 +500,7 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
                  if viewonly else _again_block(ref_e, reason, kind=kind, url=url))
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p>' + block
                 + '<p><a href="/needs">Back</a></p>')
-        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js"))
+        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "formlink.js"))
     if not interactive:
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="mut">This job is not waiting at a step right now.</p>'
                 '<p><a class="btn primary" href="/needs">Back to Needs you</a></p>')

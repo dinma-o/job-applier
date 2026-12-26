@@ -88,7 +88,7 @@ class InterruptedTests(ReviewBase):
         self.assertIn("Open the posting", text)
         self.assertIn('target="_blank"', text)
         self.assertIn("Mark as applied", text)
-        self.assertIn("Skip this job", text)
+        self.assertIn("Dismiss", text)
         self.assertNotIn('class="primary js-again"', text)  # a re-run would fail the same way
         self.assertNotIn("typebox", text)
 

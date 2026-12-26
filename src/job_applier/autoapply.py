@@ -81,10 +81,13 @@ def select_jobs(db: Database, settings: Settings, *, min_match: float, limit: in
     return out[:limit]
 
 
-def application_url(job, company) -> str:
+def application_url(job, company, override: str = "") -> str:
     """Where the form lives: the per-posting page, not a shared list URL. Greenhouse goes straight to the
     hosted board (job-boards.greenhouse.io); HiBob / UKG / Collage list URLs and a bare /apply are rewritten
-    by the enrichment helper (fetchers.browser.posting_url) so the two stay in step."""
+    by the enrichment helper (fetchers.browser.posting_url) so the two stay in step.
+    ``override`` is a link the owner gave for this one job (A114); it wins over everything and is used as given."""
+    if override:
+        return override
     if job.source == "greenhouse" and company is not None:
         token = str((company.ats_config or {}).get("token", "")).strip()
         if token.replace("-", "").replace("_", "").isalnum() and job.source_job_id.isdigit():

@@ -17,7 +17,7 @@ from .. import bulk_add, checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
-from . import auth, board, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
+from . import auth, board, formlink, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
 
 log = logging.getLogger("job_applier.web")
 
@@ -438,7 +438,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "no such job"}, self.cookie)
                 w = next((x for x in self._live_waiting(db) if x["id"] == st.job.job_id), None)
                 key, _ = board.status_map(db).get(st.job.job_id, (board.NEW, ""))
-                return self._json(200, {"waiting": w is not None, "kind": w["reason"] if w else "", "status": key}, self.cookie)
+                noform = board.needs_reopen(key, app.worker, st.job.job_id) and board.lost_kind(db, st.job.job_id, key) == "noform"
+                return self._json(200, {"waiting": w is not None, "kind": w["reason"] if w else "", "status": key, "noform": noform}, self.cookie)
             m = re.fullmatch(r"/review/([0-9a-f]{8})", path)
             if m:
                 return self._review_page(db, m.group(1), cn)
@@ -678,6 +679,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/(save-login|create-account)", path)
             if m:
                 return self._account_post(db, m.group(1), m.group(2), body)
+            m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/(form-link|dismiss|undismiss)", path)
+            if m:
+                return self._noform_post(db, m.group(1), m.group(2), body)
             m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/applied", path)
             if m:  # "Mark as applied": the owner applied by hand on the posting. Records it; submits nothing.
                 st = board.resolve_ref(db, m.group(1))
@@ -901,6 +905,46 @@ class Handler(BaseHTTPRequestHandler):
             app.probes.pop(tid, None)
             return self._json(500, {"ok": False, "message": "Could not start the test. Try again."}, self.cookie)
         return self._json(200, {"ok": True, "id": tid}, self.cookie)
+
+    def _noform_post(self, db: Database, ref: str, action: str, body: dict) -> None:
+        """The ways out of "No form found" (A114). form-link: save the owner's link to the application form for this
+        one job and start it again from there. dismiss: the existing skip path. undismiss: put a dismissed one back.
+        Nothing here submits anything. The audit line carries the ref only, never the link."""
+        app, dev, worker = self.app, self.dev, self.app.worker
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
+        jid = st.job.job_id
+        key, _ = board.status_map(db).get(jid, (board.NEW, ""))
+        if action == "undismiss":
+            q = db.get_queue(jid)
+            if q is None or q["status"] != "skipped" or q["detail"] != "skipped from the web app" or not st.is_open:
+                return self._json(409, {"ok": False, "message": "That cannot be undone now. Reload the page."}, self.cookie)
+            db.set_queue(jid, "needs_human", reason="no_form", detail="I can't find the application form.")
+            if db.get_selection(jid) is not None:
+                db.set_selection(jid, "needs_you", review.NO_FORM_LINE)
+            app.audit.write(dev.id, "dismiss_undo", ref)
+            return self._json(200, {"ok": True, "message": "Back in Needs you."}, self.cookie)
+        if key not in board.HANDOFF_STATES:
+            return self._json(409, {"ok": False, "message": "This job is not waiting for you anymore. Reload the page."}, self.cookie)
+        if worker is None:
+            return self._json(503, {"ok": False, "message": "The app is in viewing-only mode, so nothing can be started from here."}, self.cookie)
+        if action == "dismiss":
+            res = worker.request("skip", jid, wait=4.0)  # type: ignore[attr-defined]
+            if not res.get("ok"):
+                return self._json(409, {"ok": False, "message": plain.scrub(res.get("message", ""), 300) or "Could not dismiss it."}, self.cookie)
+            app.audit.write(dev.id, "dismiss", ref)
+            return self._json(200, {"ok": True, "message": "Dismissed."}, self.cookie)
+        link = body.get("url")
+        url, why = formlink.check(link if isinstance(link, str) else "", st.job, db.get_company(st.job.company_id))
+        if url is None:
+            return self._json(400, {"ok": False, "message": why}, self.cookie)
+        db.set_apply_override(jid, url)
+        app.audit.write(dev.id, "form_link", ref)
+        res = worker.request("reopen", jid, wait=4.0)  # type: ignore[attr-defined]
+        if not res.get("ok"):
+            return self._json(409, {"ok": False, "message": "Your link is saved. " + plain.scrub(res.get("message", ""), 240)}, self.cookie)
+        return self._json(200, {"ok": True, "message": "Trying again from your link…"}, self.cookie)
 
     def _account_post(self, db: Database, ref: str, action: str, body: dict) -> None:
         """Keychain sign-in steps of a waiting job (A112). save-login: {email, password} for the host the job waits at.

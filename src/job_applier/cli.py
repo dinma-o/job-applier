@@ -1466,7 +1466,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         print(f"  note: {note}")
     if getattr(ctx.args, "prepare_only", False):
         return
-    url = aa.application_url(job, company)
+    url = aa.application_url(job, company, ctx.db.get_apply_override(job.job_id))
     if not url:
         print("  no application URL; apply by hand with the packet")
         _q(QueueStatus.FAILED, reason=QueueReason.NO_URL, detail="no application URL")
@@ -1542,6 +1542,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             profile_location=(ctx.profile().location or ""),
             login=_login_config(ctx), handoff=hand,
             browser_ctx=getattr(hooks, "browser_ctx", None), park=getattr(hooks, "park", None),
+            escalate=getattr(hooks, "escalate", None), cover_path=str(cover_path or ""),
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")
