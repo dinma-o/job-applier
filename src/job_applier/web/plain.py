@@ -102,10 +102,15 @@ def question_count(message: str) -> int:
 _HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
 
 
+def safe_host(host: str) -> str:
+    """The host as the pages may carry it (letters, digits, dots, hyphens), else "this site"."""
+    return host if _HOST.fullmatch(host or "") else "this site"
+
+
 def kind_words(kind: str, host: str) -> str:
     """Owner-facing sentence for a Keychain sign-in / account needs-you kind, or "" for any other kind. The host is
     the exact employer host (never an email, password or URL)."""
-    h = host if _HOST.fullmatch(host or "") else "this site"
+    h = safe_host(host)
     return {
         "sign_in_needed": f"Save your login for {h}",
         "sign_in_failed": f"{h} rejected the saved login",

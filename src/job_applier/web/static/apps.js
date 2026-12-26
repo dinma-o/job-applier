@@ -47,7 +47,7 @@
     applyFilter(); since();
   }
   function refresh() {
-    if (document.hidden) return Promise.resolve();
+    if (document.hidden || body.querySelector(".sform, .signing")) return Promise.resolve();  // never wipe a login being typed
     return fetch("/queue?fragment=1", {credentials: "same-origin"}).then(function (r) { return r.ok ? r.text() : null; }).then(function (h) {
       if (h === null) return;
       render(h);

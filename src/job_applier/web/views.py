@@ -491,7 +491,7 @@ def _again_block(ref_e: str, line: str, *, hidden: bool = False, kind: str = "lo
 
 def live_page(ref: str, company: str, title: str, reason: str, interactive: bool, *, csrf: str,
               counts: dict | None = None, lost: bool = False, closed: bool = False, viewonly: bool = False,
-              kind: str = "lost", url: str = "") -> str:
+              kind: str = "lost", url: str = "", needs_kind: str = "", host: str = "") -> str:
     ref_e = escape(ref)
     if closed:
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="warn">This posting has closed, so there is nothing to start again. It was removed from your lists.</p>'
@@ -510,7 +510,13 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
     keys = "".join(f'<button type="button" class="ghost js-key" data-key="{k}">{t}</button>'
                    for k, t in (("Enter", "Enter"), ("Tab", "Tab"), ("Backspace", "Backspace"), ("ScrollUp", "Scroll up"),
                                 ("ScrollDown", "Scroll down"), ("Back", "Back")))
-    body = (f'<h1>{escape(company)}</h1><p class="reason"><b>{escape(reason)}</b></p>'
+    act = ""
+    if needs_kind in ("sign_in_needed", "sign_in_failed", "create_account_confirm"):  # the same buttons and form as Needs you (A112)
+        from .pages_board import action_buttons
+        act = (f'<div class="nlist"><div class="nrow k-signin needact" data-ref="{ref_e}"><div class="ntxt"><div class="nline">{escape(reason)}</div></div>'
+               f'<div class="nact">{action_buttons({"ref": ref, "needs_kind": needs_kind, "host": host, "reason": needs_kind, "text": reason, "waiting": True}, full=False)}</div>'
+               '<span class="mut small" data-again-msg role="status"></span></div></div>')
+    body = (f'<h1>{escape(company)}</h1><p class="reason"><b>{escape(reason)}</b></p>{act}'
             '<p class="mut">Tap the page where you would click (a checkbox, a field), type below, then press Continue.</p>'
             f'<div id="live" class="livebox" data-ref="{ref_e}"><div class="frame"><img id="frame" alt="The browser page on the Mac" width="390" height="260"></div>'
             '<p id="framestatus" class="mut small" role="status">Loading the page...</p>'
@@ -521,7 +527,7 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
             '<p class="btnrow"><button type="button" class="js-signal primary" data-act="continue" data-ref="' + ref_e + '">Continue</button> '
             f'<button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref_e}">Skip this job</button></p>'
             '<p id="msg" role="status"></p></div>' + _again_block(ref_e, review_mod.LOST_LINE, hidden=True) + '<p><a href="/needs">Back</a></p>')
-    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "live.js"))
+    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "signin.js", "live.js"))
 
 
 def review_detail_page(ref: str, company: str, title: str, view: dict, *, status: str, message: str, can_act: bool,

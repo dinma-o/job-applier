@@ -427,9 +427,18 @@ class Handler(BaseHTTPRequestHandler):
                         return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, board.lost_line(key, msg), False,
                                                     csrf=csrf, counts=cn, lost=True, viewonly=True))
                     return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, "", False, csrf=csrf, counts=cn))
-                words = (plain.plain_reason(row["reason"], company, "", row["page_kind"]) if row
+                words = (plain.plain_reason(row["reason"], company, "", row["page_kind"], row.get("host", "")) if row
                          else (plain.fix_pronoun(self._sel_message(db, jid), company) or f"{plain.clean_company(company)} needs you"))
-                return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, words, True, csrf=csrf, counts=cn))
+                return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, words, True, csrf=csrf, counts=cn,
+                                            needs_kind=row["reason"] if row else "", host=row.get("host", "") if row else ""))
+            m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/state", path)
+            if m:  # what a sign-in step waits for now (the page polls this after "Save login")
+                st = board.resolve_ref(db, m.group(1))
+                if st is None:
+                    return self._json(404, {"error": "no such job"}, self.cookie)
+                w = next((x for x in self._live_waiting(db) if x["id"] == st.job.job_id), None)
+                key, _ = board.status_map(db).get(st.job.job_id, (board.NEW, ""))
+                return self._json(200, {"waiting": w is not None, "kind": w["reason"] if w else "", "status": key}, self.cookie)
             m = re.fullmatch(r"/review/([0-9a-f]{8})", path)
             if m:
                 return self._review_page(db, m.group(1), cn)

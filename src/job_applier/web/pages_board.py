@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from html import escape
 
-from . import board, outcomes, views
+from . import board, outcomes, plain, views
 from .views import ICONS, _banner, _card, _check_card, _gave_reason, _plural, need_phrase
 
 AVAILABLE = ("new", "failed", "cancelled", "skipped")  # a role in any other state is already in Applications
@@ -40,6 +40,14 @@ def action_buttons(r: dict, *, full: bool) -> str:
             out += (f' <button type="button" class="ghost js-applied" data-ref="{ref}">Mark as applied</button>'
                     f' <button type="button" class="ghost js-skipjob" data-ref="{ref}">Skip</button>')
         return out
+    if k["kind"] == "signin":
+        host = escape(plain.safe_host(r.get("host", "")))
+        return (f'<button type="button" class="primary js-login" data-ref="{ref}" data-host="{host}" data-form="{escape(k["form"])}" aria-expanded="false">'
+                f'{escape(k["action"])}</button>' + (f' <button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref}">Skip</button>' if full else ""))
+    if k["kind"] == "confirm":
+        host = escape(plain.safe_host(r.get("host", "")))
+        return (f'<button type="button" class="primary js-acct" data-ref="{ref}" data-host="{host}">Create account</button> '
+                f'<button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref}">Skip</button>')
     return f'<a class="btn primary" href="/live/{ref}">{escape(k["action"])}</a>' + (
         f' <button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref}">Skip</button>' if full and r.get("waiting") else "")
 
@@ -286,4 +294,4 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
         '<p class="btnrow"><button type="button" class="ghost js-close">Cancel</button> <button type="button" id="c-start" class="primary" data-busy="Starting...">Start</button></p>'
         '<p id="msg" role="status" class="mut"></p></div></div>')
     return views.layout("Job board", body, csrf=csrf, active="/", counts=counts, roles=len(avail), page="board",
-                        scripts=("ui.js", "again.js"))
+                        scripts=("ui.js", "again.js", "signin.js"))

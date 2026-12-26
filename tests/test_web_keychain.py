@@ -22,7 +22,7 @@ class KeychainRouteTests(LiveBase):
     def script(self, job_id, report, hooks):
         hand = hooks.handoff
         hand.poll = 0.05
-        hand.page, hand.message, hand.host = self.page, RAW, HOST
+        hand.page, hand.message, hand.host = self.page, RAW, getattr(self, "host", HOST)
         got = hand.wait(self.kind, lambda: False, page_kind="sign-in")
         hand.page = None
         self.outcome.append(got)

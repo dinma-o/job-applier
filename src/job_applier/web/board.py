@@ -283,6 +283,15 @@ def needs_kind(r: dict) -> dict:
     if r.get("lost"):
         return ({"kind": "noform", "chip": "No form found", "action": "Open the posting"} if r.get("kind") == "noform"
                 else {"kind": "stopped", "chip": "Stopped", "action": "Start again"})
+    nk = (r.get("needs_kind") or "").lower()
+    if nk in ("sign_in_needed", "sign_in_failed"):
+        return {"kind": "signin", "chip": "Sign in", "action": "Save login", "form": nk}
+    if nk == "create_account_confirm":
+        return {"kind": "confirm", "chip": "Account", "action": "Create account"}
+    if nk == "email_code":
+        return {"kind": "account", "chip": "Email code", "action": "Open"}
+    if nk == "consent_boxes":
+        return {"kind": "consent", "chip": "Consent", "action": "Open"}
     if reason in ("login", "verify_login", "needs_login") or text.startswith(("Create your", "Sign in to")):
         return {"kind": "account", "chip": "Account", "action": "Create account" if text.startswith("Create your") else "Sign in"}
     if reason == "needs_input" or "question" in text.lower():

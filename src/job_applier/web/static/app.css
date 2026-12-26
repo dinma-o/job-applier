@@ -720,3 +720,22 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
 .fx .rt .kchip{display:inline-block;font-size:11.5px;color:#17161A}.asec .cards,.asec .nlist{max-width:none}
 
 @media (max-width:640px){.hstat{min-width:70px;padding:8px 10px}.hstat b{font-size:1.5rem}.hstat span{font-size:12px}}
+
+/* Keychain sign-in form and wait line (A112): inside a pink Needs-you row */
+.sform{flex:1 1 100%;display:flex;flex-direction:column;gap:10px;margin:4px 0 6px;padding:12px 14px;border-radius:16px;background:var(--panel);border:1px solid color-mix(in srgb,var(--pd) 35%,var(--line));max-width:34rem}
+.sform h3{margin:0;font:600 1rem var(--disp)}
+.sf-field{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mut)}
+.sf-field input{width:100%;box-sizing:border-box;color:var(--ink)}
+.sf-note{margin:0;color:var(--mut)}
+.sf-err{margin:0;color:var(--warn);min-height:0}.sf-err:empty{display:none}
+.sf-btns{display:flex;gap:8px;flex-wrap:wrap}
+.signing{flex:1 1 100%;margin:4px 0;font-weight:600}
+.needact.nrow{margin-bottom:12px}
+@media (max-width:899px){.sform{max-width:none}.sf-btns{flex-direction:column}.sf-btns button{width:100%}}
+/* the form is a light card in both themes (it sits on a pink tint that has dark ink) */
+.sform,.sec .nrow .sform{background:#FFFDF8;color:#17161A}
+.sform h3,.sform .sf-note{color:#17161A}.sform .sf-field,.sform .sf-note{color:#4a463f}
+.sform input{background:#fff;color:#17161A;border-color:#8c857a}
+.sform .primary,.sec .nrow .sform .primary{background:#17161A;color:#fff;border-color:#17161A}
+.sform .ghost,.sec .nrow .sform .ghost{background:transparent;color:#17161A;border-color:#17161A}
+.sform .sf-err{color:#8A5300}

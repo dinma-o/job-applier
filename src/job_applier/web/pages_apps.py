@@ -118,7 +118,7 @@ def queue_page(rows: list[dict], needs: list[dict], apps: list[dict], *, csrf: s
     head = ('<h1 class="ph">Applications <span class="live"><i></i><small class="mut" id="liveat">Updates by itself</small></span></h1>'
             '<p class="mut pgsub">Everything you picked. What needs you comes first.</p>')
     return views.layout("Applications", f'{head}{note}{since}<div id="appsbody" aria-live="polite">{body(rows, needs, apps)}</div>',
-                        csrf=csrf, active="/queue", counts=counts, scripts=("ui.js", "again.js", "apps.js"), page="apps")
+                        csrf=csrf, active="/queue", counts=counts, scripts=("ui.js", "again.js", "signin.js", "apps.js"), page="apps")
 
 
 def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:
@@ -153,4 +153,4 @@ def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> st
     total = (f'<small>{nc}: {_plural((counts or {}).get("needs_apps", len(rows)), "application", "applications")}, '
              f'{_plural((counts or {}).get("needs_cos", nc - len(rows)), "company", "companies")}</small>') if nc else ""
     return views.layout("Needs you", f'<h1 class="ph">Needs you {total}</h1>{sub}{add}{empty}{apps}{views._unchecked(ch)}<p id="msg" role="status"></p>',
-                        csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "needs.js"), page="needs")
+                        csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "signin.js", "needs.js"), page="needs")
