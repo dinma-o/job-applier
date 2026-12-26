@@ -67,6 +67,10 @@ CONNECTION_MARKERS = OUTAGE_MARKERS + (
     "err_connection_timed_out",
 )
 
+# What counts towards the "the network is down" burst test: only errors that mean no route/DNS/refused. A reset,
+# a closed connection or a connection TIMEOUT is how a slow or busy site behaves, so it never counts (A109).
+HARD_CONNECTION_MARKERS = OUTAGE_MARKERS + ("connection refused", "err_connection_refused")
+
 STATUS_FILE = "run_status.json"
 SKIPPED_NOTE = "Last run skipped: no internet connection"
 
@@ -84,6 +88,11 @@ def is_dns_only_error(text: str | None) -> bool:
 def is_connection_error(text: str | None) -> bool:
     t = (text or "").lower()
     return any(m in t for m in CONNECTION_MARKERS)
+
+
+def is_hard_connection_error(text: str | None) -> bool:
+    t = (text or "").lower()
+    return any(m in t for m in HARD_CONNECTION_MARKERS)
 
 
 def outage_sql(column: str = "error") -> tuple[str, list[str]]:

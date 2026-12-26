@@ -104,6 +104,7 @@ class IngestSettings:
     wait_for_network_minutes: float = 20.0  # offline at the start: retry every 60 s this long, then skip the run
     outage_ratio: float = 0.5  # more than this share of the first `outage_sample` attempts failing on DNS/connection = outage
     outage_sample: int = 40
+    outage_probe_seconds: float = 45.0  # while a confirmed outage stops a run: probe this often (up to wait_for_network_minutes), then resume
     # --- reliability: the Mac may sleep mid-run (A101). max_run_seconds counts awake time only; this caps real time.
     max_wall_seconds: int = 21600  # real-time cap for one fetch, sleep included; the rest is "not checked" (0 = none)
     lanes: bool = True  # fast API boards first, then Workday and browser sites (the two phases of the daily check)

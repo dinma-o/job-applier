@@ -464,7 +464,9 @@ def _run_fetch(ctx):
             return ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest, company_ids=ids, force=force,
                               skip_ids=_skip_ids(ctx), stop=stop.is_set, progress=progress.update,
                               trigger=_trigger(), phased=phased, on_phase1=getattr(ctx, "on_phase1", None),
-                              on_phase=progress.set_phase, on_wake=on_wake)
+                              on_phase=progress.set_phase, on_wake=on_wake,
+                              net_probe=getattr(ctx, "network_probe", None) or netcheck.probe_host,
+                              net_sleep=getattr(ctx, "sleep", None))
         finally:
             if previous is not None:
                 try:

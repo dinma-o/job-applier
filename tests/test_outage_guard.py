@@ -14,12 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from job_applier import cli, dashboard, netcheck
+from job_applier import checks, cli, dashboard, netcheck
 from job_applier.boards import overrides, repair
 from job_applier.config import BoardsSettings, IngestSettings, Settings
 from job_applier.db import Database
 from job_applier.discovery import validate
-from job_applier.fetchers.base import FetchError
+from job_applier.fetchers.base import FetchError, FetchResult
 from job_applier.models import AtsType, Company, LinkStatus
 from job_applier.net import HttpError
 from job_applier.pipeline import ingest as I
@@ -179,6 +179,108 @@ class IngestOutageTests(unittest.TestCase):
         rep = self.run_ingest(FakeFetcher({c: [err] for c in "abc"}))
         self.assertEqual(rep.companies_failed, [])
         self.assertEqual(len(rep.outage_companies), 3)
+
+
+class RealOutageOnlyTests(unittest.TestCase):
+    """A109: only a burst of hard connection failures that an independent probe confirms stops a run."""
+
+    def setUp(self):
+        self.db = Database(":memory:")
+        self.addCleanup(self.db.close)
+
+    def add_many(self, n):
+        for i in range(n):
+            self.db.upsert_company(Company(company_id=f"c{i:02d}", name=f"C{i}", ats_type=AtsType.GREENHOUSE))
+
+    def run_ingest(self, scripts, settings, probe, sleep=None):
+        with mock.patch.object(I, "get_fetcher", lambda ats: FakeFetcher(scripts)):
+            return I.ingest_all(self.db, object(), criteria(), settings, now=NOW, net_probe=probe,
+                                net_sleep=sleep or (lambda s: None))
+
+    def test_partial_reads_and_ordinary_failures_never_abort(self):
+        self.add_many(60)
+        scripts = {f"c{i:02d}": [[]] for i in range(60)}
+        for i in range(26):
+            scripts[f"c{i:02d}"] = [FetchResult([], partial=True)]
+        for i, err in zip(range(26, 31), ["HTTP 404 for https://x", "HTTP 404 for https://y", "timed out after 300s",
+                                          "timed out after 150s", "timed out after 300s"]):
+            scripts[f"c{i:02d}"] = [FetchError(err)]
+        rep = self.run_ingest(scripts, st(outage_sample=10, wait_for_network_minutes=20), lambda h: False)  # even a dead probe
+        self.assertFalse(rep.outage_aborted)
+        self.assertEqual(rep.outage_skipped + rep.outage_companies, [])
+        self.assertEqual(len(rep.companies_failed), 5)
+        self.assertEqual(len(rep.partial_companies), 26)
+        self.assertEqual(rep.attempted, 60)
+
+    def test_connection_resets_and_timeouts_do_not_count_as_an_outage(self):
+        self.add_many(20)
+        scripts = {f"c{i:02d}": [FetchError("net::ERR_CONNECTION_TIMED_OUT at https://x")] for i in range(20)}
+        rep = self.run_ingest(scripts, st(outage_sample=4), lambda h: False)
+        self.assertFalse(rep.outage_aborted)
+        self.assertEqual(len(rep.companies_failed), 20)
+
+    def test_a_burst_of_refusals_is_not_an_outage_when_the_probe_says_the_internet_is_up(self):
+        self.add_many(12)
+        scripts = {f"c{i:02d}": [FetchError("connect: Connection refused")] for i in range(12)}
+        rep = self.run_ingest(scripts, st(outage_sample=4), lambda h: True)
+        self.assertFalse(rep.outage_aborted)
+        self.assertEqual(len(rep.companies_failed), 12)
+
+    def test_dns_wide_failure_confirmed_by_the_probe_aborts_and_records_nothing(self):
+        self.add_many(12)
+        scripts = {f"c{i:02d}": [FetchError(DNS)] for i in range(12)}
+        rep = self.run_ingest(scripts, st(outage_sample=4), lambda h: False)
+        self.assertTrue(rep.outage_aborted)
+        self.assertEqual(rep.companies_failed, [])
+        self.assertEqual(len(rep.outage_companies) + len(rep.outage_skipped), 12)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM fetch_runs").fetchone()[0], 0)
+
+    def test_dns_burst_with_a_working_probe_is_dead_domains_not_an_outage(self):
+        self.add_many(8)
+        scripts = {f"c{i:02d}": [FetchError(DNS)] for i in range(8)}
+        rep = self.run_ingest(scripts, st(outage_sample=4), lambda h: True)
+        self.assertFalse(rep.outage_aborted)
+        self.assertEqual(len(rep.companies_failed), 8)
+
+    def test_resumes_the_same_run_when_the_network_returns(self):
+        self.add_many(10)
+        scripts = {f"c{i:02d}": [[]] for i in range(10)}
+        for i in range(4):
+            scripts[f"c{i:02d}"] = [FetchError(DNS), []]
+        net = {"up": False}
+        slept = []
+
+        def sleep(sec):
+            slept.append(sec)
+            net["up"] = True
+
+        rep = self.run_ingest(scripts, st(outage_sample=4, wait_for_network_minutes=20), lambda h: net["up"], sleep)
+        self.assertEqual(slept, [45.0])  # probed every 45 s
+        self.assertFalse(rep.outage_aborted)
+        self.assertEqual(rep.outage_resumed, 1)
+        self.assertEqual(rep.companies_ok, 10)
+        self.assertEqual((rep.companies_failed, rep.outage_skipped, rep.outage_companies), ([], [], []))
+        row = self.db.last_fetch_summary()
+        self.assertEqual((row["state"], row["scope"]), ("done", "all"))
+        rows = self.db.conn.execute("SELECT status FROM fetch_company_results WHERE run_id = ?", (row["id"],)).fetchall()
+        self.assertEqual(len(rows), 10)
+        self.assertNotIn("not_checked", {r["status"] for r in rows})
+
+    def test_gives_up_after_the_cap_and_lists_the_rest_as_not_checked(self):
+        self.add_many(10)
+        scripts = {f"c{i:02d}": [FetchError(DNS)] for i in range(10)}
+        slept = []
+        rep = self.run_ingest(scripts, st(outage_sample=4, wait_for_network_minutes=20), lambda h: False, slept.append)
+        self.assertEqual(len(slept), 26)  # 20 min at one probe per 45 s
+        self.assertTrue(rep.outage_aborted and rep.outage_gave_up)
+        self.assertEqual(rep.companies_failed, [])
+        row = self.db.last_fetch_summary()
+        self.assertEqual(row["state"], "stopped")
+        stt = checks.status(self.db)
+        self.assertTrue(stt["stopped"] and stt["outage"])
+        self.assertEqual(len(stt["not_checked"]), 10)
+        self.assertEqual(sorted(checks.unreached_ids(self.db)), sorted(f"c{i:02d}" for i in range(10)))
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM fetch_runs").fetchone()[0], 0)
 
 
 class LegacyRowsTests(unittest.TestCase):

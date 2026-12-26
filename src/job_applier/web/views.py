@@ -224,8 +224,8 @@ def _banner(ch: dict | None) -> str:
     if ch["state"] == "red":
         when = "Today's" if ch["today"] else f"The {ch['day']}"
         return (f'<div class="ban red" id="checkbanner">{ico}<div class="tx"><b>{when} check stopped early.</b>'
-                f'<span>Only {ch["checked"]} of {ch["total"]} companies were checked.</span></div><div class="bt">'
-                '<button type="button" class="pill" data-start="resume">Run again</button>'
+                f'<span>{"The internet went down. " if ch.get("outage") else ""}Only {ch["checked"]} of {ch["total"]} companies were checked.</span></div><div class="bt">'
+                f'<button type="button" class="pill" data-start="resume">{"Check the rest" if ch.get("outage") else "Run again"}</button>'
                 '<a class="ghost" href="/needs#unchecked">See which</a></div></div>')
     n, x, y, w = ch["unread"], ch["retry_n"], ch["run_link_n"], ch["wait_n"]
     bits = ([f"{x} can be retried now"] if x else []) + ([f"{w} {'after' if x else 'can be retried after'} {ch['retry_after']}"] if w else []) \

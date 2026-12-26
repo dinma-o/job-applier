@@ -219,7 +219,7 @@ def status(db: Database, now: datetime | None = None) -> dict:
     out = {"state": "none", "run_id": 0, "scope": "", "finished": None, "checked": 0, "total": 0, "unread": 0,
            "need_link": [], "retry": [], "wait": [], "not_checked": [], "retry_n": 0, "link_n": 0, "stopped": False,
            "active": 0, "of": 0, "read": 0, "sum_of": 0, "sum_read": 0, "run_link_n": 0, "silent_n": 0, "wait_n": 0, "retry_after": "",
-           "interrupted": False, "note": ""}
+           "interrupted": False, "note": "", "outage": False}
     out["active"] = db.conn.execute("SELECT COUNT(*) FROM companies WHERE active = 1").fetchone()[0]
     ids = {"need_link": [], "retry": [], "wait": [], "not_checked": []}
     seen: set[str] = set()
@@ -232,6 +232,7 @@ def status(db: Database, now: datetime | None = None) -> dict:
         stopped = (interrupted or base["scope"] == "aborted" or bool(detail.get("stopped"))
                    or bool((detail.get("outage") or {}).get("aborted")))
         out.update(run_id=base["id"], scope=base["scope"], stopped=stopped, interrupted=interrupted,
+                   outage=bool((detail.get("outage") or {}).get("aborted")),
                    finished=base["finished_at"] or base["started_at"])
         if interrupted:
             out["note"] = R_INTERRUPTED
@@ -331,7 +332,8 @@ def resume_ids(db: Database, now: datetime | None = None) -> list[str]:
         detail = json.loads(r["detail_json"] or "{}")
     except ValueError:
         detail = {}
-    cut = r["state"] == "abandoned" or int(r["deferred"] or 0) > 0 or bool(detail.get("wall_capped"))
+    cut = (r["state"] == "abandoned" or int(r["deferred"] or 0) > 0 or bool(detail.get("wall_capped"))
+           or bool((detail.get("outage") or {}).get("aborted")))  # an outage that never lifted
     return unreached_ids(db) if cut else []
 
 

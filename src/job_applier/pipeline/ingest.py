@@ -35,7 +35,8 @@ from ..fetchers.registry import get_fetcher
 from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, QueueStatus, Stage
 from ..net import HttpClient
 from ..textutil import clean_title
-from ..netcheck import SleepMeter, DEAD_DOMAIN_NOTE, is_connection_error, is_dns_only_error, is_outage_error
+from .. import netcheck
+from ..netcheck import SleepMeter, DEAD_DOMAIN_NOTE, is_connection_error, is_dns_only_error, is_hard_connection_error, is_outage_error
 from .filter import (LEVEL_PENDING_PREFIX, LOCATION_UNCONFIRMED, TECH_PENDING_PREFIX, check_description, evaluate,
                      is_placeholder_location, listing_stage, location_status, reason_code, rule_block, workday_path_location)
 
@@ -72,6 +73,8 @@ class IngestReport:
     outage_companies: list[str] = field(default_factory=list)  # failed on DNS/connection errors: NOT recorded, NOT failures
     outage_aborted: bool = False  # most of the first attempts failed on the network: the run was stopped
     outage_skipped: list[str] = field(default_factory=list)  # never attempted because the run was aborted
+    outage_resumed: int = 0  # times a confirmed outage ended and the unattempted companies were read in the same run
+    outage_gave_up: bool = False  # the network did not return within the wait: those companies are listed as not checked
     excluded: int = 0  # inactive or manual-only companies left alone
     ok_ids: list[str] = field(default_factory=list)  # fetched fine (see ``empty_ok`` for the ones with zero jobs)
     stopped: bool = False  # the owner (or a SIGTERM) asked the run to stop
@@ -412,6 +415,8 @@ def ingest_all(
     on_phase=None,
     on_wake=None,
     sleep_meter: SleepMeter | None = None,
+    net_probe=None,
+    net_sleep=None,
     clock=None,
     wall_clock=None,
 ) -> IngestReport:
@@ -521,6 +526,13 @@ def ingest_all(
             return _Fetched(c, _safe_fetcher(c), error=_DEFERRED)
         return _fetch_one(c, http, criteria, gates, company_timeout(c), hint_map.get(c.company_id))
 
+    def confirmed_down() -> bool:
+        """A burst of hard connection failures only counts once an independent reachability probe agrees. With no
+        probe given (tests, library use) the burst alone decides."""
+        if net_probe is None:
+            return True
+        return not netcheck.check_connectivity(net_probe)
+
     def note_outcome(fetched: _Fetched) -> bool:
         """Count this attempt towards the outage test. True = nothing is recorded for it (yet)."""
         if fetched.error == _OUTAGE_STOP:
@@ -528,13 +540,16 @@ def ingest_all(
             return True
         if fetched.fetcher is None and not fetched.error:
             return False
-        failed_net = fetched.jobs is None and is_connection_error(fetched.error)
+        failed_net = fetched.jobs is None and is_hard_connection_error(fetched.error)
         totals["n"] += 1
         totals["net"] += failed_net
         window.append(failed_net)
         if len(window) == sample and sum(window) / sample > ratio and not outage.is_set():
-            outage.set()
-            report.outage_aborted = True
+            if confirmed_down():
+                outage.set()
+                report.outage_aborted = True
+            else:
+                window.clear()  # the internet answers: these were sites, not the network
         if fetched.jobs is not None or not fetched.error:
             return False
         if not is_outage_error(fetched.error):
@@ -542,7 +557,7 @@ def ingest_all(
                 report.outage_companies.append(fetched.company.company_id)
                 return True
             return False
-        if outage.is_set() or not is_dns_only_error(fetched.error):
+        if outage.is_set() or (not is_dns_only_error(fetched.error) and net_probe is None):
             report.outage_companies.append(fetched.company.company_id)  # offline: says nothing about the company
         else:
             pending_dns.append(fetched)  # maybe just a dead domain: decided once the whole picture is known
@@ -639,20 +654,43 @@ def ingest_all(
             run_batch(batch)
             if number == 1:  # the fast lane is done: its roles are on the Board now
                 _finish_phase1(db, report, run_started, trigger, on_phase1, run_id)
+        by_id = {c.company_id: c for c in companies}
+        wait_min = float(getattr(ingest_settings, "wait_for_network_minutes", 0) or 0)
+        while True:
+            if not report.outage_aborted and totals["n"] >= 3 and totals["net"] / totals["n"] > ratio and confirmed_down():
+                report.outage_aborted = True  # a short run where nearly everything failed on the network
+            for f in pending_dns:
+                if report.outage_aborted:
+                    report.outage_companies.append(f.company.company_id)  # the network was down: not this company's fault
+                else:  # the network was fine for everyone else: this one site really does not resolve
+                    f.error = DEAD_DOMAIN_NOTE if is_dns_only_error(f.error) else "its site could not be reached while other sites were reachable"
+                    report.attempted += 1
+                    _safe_apply(db, http, criteria, ingest_settings, f, now, report, None)
+            pending_dns.clear()
+            if not (report.outage_aborted and net_probe is not None and wait_min > 0) or (stop is not None and stop()):
+                break
+            left = [i for i in dict.fromkeys(report.outage_skipped + report.outage_companies) if i in by_id]
+            if not left:
+                break
+            say = lambda m: print(m)  # noqa: E731 - goes to the run log
+            back = report.outage_resumed < 3 and netcheck.wait_for_network(
+                wait_min, probe=net_probe, sleep=net_sleep or time.sleep, interval=float(getattr(ingest_settings, "outage_probe_seconds", 45.0) or 45.0), say=say)
+            check_sleep()
+            if not back:
+                report.outage_gave_up = True
+                break
+            say(f"Resuming the check with the {len(left)} companies the outage left unchecked.")
+            report.outage_resumed += 1
+            report.outage_aborted = False
+            report.outage_skipped, report.outage_companies = [], []
+            outage.clear(); window.clear(); totals["n"] = totals["net"] = 0
+            done["n"] = max(0, done["n"] - len(left))  # they were counted when skipped; they count once when read
+            run_batch([by_id[i] for i in left])
     finally:
         if service is not None:
             stop_shared_renderer(service)
         if enrich_pool is not None:
             enrich_pool.shutdown(wait=True)
-    if not report.outage_aborted and totals["n"] >= 3 and totals["net"] / totals["n"] > ratio:
-        report.outage_aborted = True  # a short run where nearly everything failed on the network
-    for f in pending_dns:
-        if report.outage_aborted:
-            report.outage_companies.append(f.company.company_id)  # the network was down: not this company's fault
-        else:  # the network was fine for everyone else: this one site really does not resolve
-            f.error = f"{DEAD_DOMAIN_NOTE}"
-            report.attempted += 1
-            _safe_apply(db, http, criteria, ingest_settings, f, now, report, None)
     if report.outage_aborted and not report.attempted and report.scope != "subset":
         report.scope = "aborted"  # nothing real happened: kept apart so it never passes for a "last full check"
     write_slept()
@@ -699,7 +737,8 @@ def _record_summary(db: Database, report: IngestReport, *, started_at: str, acti
             "not_due": [[c, w] for c, w in report.skipped_schedule],
             "unverified": report.unverified,
             "outage": {"failed": len(report.outage_companies), "not_attempted": len(report.outage_skipped),
-                       "aborted": report.outage_aborted},
+                       "aborted": report.outage_aborted, "resumed": report.outage_resumed,
+                       "gave_up": report.outage_gave_up},
             "stopped": report.stopped or (report.wall_capped and report.slept_seconds > 0),
             "wall_capped": report.wall_capped,
             "slept_seconds": report.slept_seconds,
@@ -708,7 +747,7 @@ def _record_summary(db: Database, report: IngestReport, *, started_at: str, acti
                       failed=len(report.companies_failed), skipped_no_source=len(detail["no_source"]),
                       deferred=len(report.deferred))
         if run_id:
-            state = "stopped" if (report.stopped or report.wall_capped) else "done"
+            state = "stopped" if (report.stopped or report.wall_capped or report.outage_aborted) else "done"
             db.finish_fetch_summary(run_id, state=state, slept_seconds=report.slept_seconds, detail=detail, **counts)
             with db.transaction() as tx:  # the scope can change at the end ('aborted' for an outage)
                 tx.execute("UPDATE fetch_run_summaries SET scope = ?, active = ? WHERE id = ?",
