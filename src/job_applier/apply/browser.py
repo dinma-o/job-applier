@@ -1396,14 +1396,13 @@ def _load_saved_session(ctx, vault, host: str) -> bool:
 
 
 def _sign_in(ctx, page, login: LoginConfig, host: str, cred) -> _LoginOutcome:
-    frame = _wall_frame(page)
-    pws = _password_inputs(page)
-    if frame is None or len(pws) != 1:
+    root, pw = _login_scope(page)
+    if root is None:
         return _LoginOutcome(False, "login", f"sign-in form for {host} not recognised (expected one password box); sign in yourself")
-    user = _vis_first(frame, _USER_SEL)
-    if user is None or not _fill_quiet(user, cred.email) or not _fill_quiet(pws[0], cred.password):
+    user = _vis_first(root, _USER_SEL)
+    if user is None or not _fill_quiet(user, cred.email) or not _fill_quiet(pw, cred.password):
         return _LoginOutcome(False, "login", f"could not fill the sign-in form for {host}; sign in yourself")
-    btn = _signin_button(frame, pws[0])
+    btn = _signin_button(root, pw)
     if btn is None:
         return _LoginOutcome(False, "login", f"no Sign In button found on {host}; click it yourself")
     try:
@@ -1771,8 +1770,40 @@ def _click_signin_link(page) -> bool:
     return False
 
 
+_DIALOG_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-automation-id="popUpDialog"]'
+
+
+def _login_scope(page):
+    """(root, password box) of a sign-in form, or (None, None). A visible dialog holding exactly one password box wins:
+    a Sign In pop-up laid over a create-account form (BDO's Workday) shows three password boxes on the page, but only
+    the dialog's one is the sign-in. Otherwise the page must hold exactly one password box."""
+    for frame in page.frames:
+        try:
+            dl = frame.locator(_DIALOG_SEL)
+            for i in range(min(dl.count(), 10)):
+                d = dl.nth(i)
+                if not d.is_visible():
+                    continue
+                pw = d.locator('input[type="password"]:visible')
+                if pw.count() == 1:
+                    return d, pw.nth(0)
+        except PlaywrightError:
+            continue
+    pws = _password_inputs(page)
+    if len(pws) == 1:
+        return _wall_frame(page), pws[0]
+    return None, None
+
+
 def _switch_and_sign_in(ctx, page, login: LoginConfig, host: str, cred, why: str) -> _LoginOutcome:
-    if _click_signin_link(page) and len(_password_inputs(page)) == 1:
+    found = _login_scope(page)[0] is not None  # a Sign In pop-up may already be open over the create form
+    if not found and _click_signin_link(page):
+        for _ in range(12):  # the pop-up or view can take a moment to appear
+            if _login_scope(page)[0] is not None:
+                found = True
+                break
+            page.wait_for_timeout(500)
+    if found:
         log.info("account: %s on %s; signing in with the saved login", why, host)
         return _sign_in(ctx, page, login, host, cred)
     return _LoginOutcome(False, "login", f"{why} on {host} but the sign-in view was not found; sign in yourself")

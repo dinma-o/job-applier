@@ -55,6 +55,8 @@ class _Ctx:
                 name = "mock_form.html"
             elif sc == "modal":
                 name = "login_modal.html"
+            elif sc == "modal_over_create":
+                name = "login_modal_over_create.html"
             elif sc == "signin":
                 name = "login_signin.html"
             else:
@@ -183,6 +185,15 @@ class KeychainSigninTests(unittest.TestCase):
         res = self._run("modal")
         self.assertNotEqual(res.status, "needs_human", res.summary.notes)
         self.assertEqual(self.alerts, [])
+        self.assertIn("sid", [c["name"] for c in self.vault.load_session(HOST)["cookies"]])  # it really signed in
+        self._no_leak(res, GOOD)
+
+    def test_modal_sign_in_laid_over_a_create_account_form(self):
+        # BDO's Workday: a Sign In dialog (one password box) over the create-account form (two password boxes)
+        self.vault.save_credential(HOST, EMAIL, GOOD)
+        res = self._run("modal_over_create")
+        self.assertNotEqual(res.status, "needs_human", res.summary.notes)
+        self.assertNotIn("sign-in view was not found", res.summary.notes or "")
         self.assertIn("sid", [c["name"] for c in self.vault.load_session(HOST)["cookies"]])  # it really signed in
         self._no_leak(res, GOOD)
 
