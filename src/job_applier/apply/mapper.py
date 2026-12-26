@@ -33,7 +33,7 @@ from ..models import Company, Experience, Job, Profile
 from ..textutil import truncate
 from .answer_bank import match_learned, BankEntry, match, normalize, render_answer, uses_placeholder
 from .combobox import match_numeric_range, match_option
-from .fields import DraftAnswer, FieldFill, FillPlan, FormField, FormSnapshot
+from .fields import SKILL_SEP, DraftAnswer, FieldFill, FillPlan, FormField, FormSnapshot
 
 log = logging.getLogger(__name__)
 
@@ -371,10 +371,19 @@ _YESNO_RULES = {"pronouns", "gender", "race", "veteran", "disability", "sponsors
                 "essential_functions"}  # rules that can answer a yes/no question
 
 
+_PLACEHOLDER_OPTION_RE = re.compile(r"^\s*no (items?|results?|matches|options?|data)\b", re.I)
+
+
+def _real_options(options: list[str]) -> list[str]:
+    """Options without the empty-list placeholders a prompt shows ("No Items."), which are not answers: they
+    began with "no" and made a School search box look like a yes/no question."""
+    return [o for o in options if o.strip() and not _PLACEHOLDER_OPTION_RE.match(o)]
+
+
 def _is_yes_no_question(field: FormField) -> bool:
     """A yes/no question: the options are only Yes/No/decline, or a "Do you ...?" sentence (on a choice field,
     or on a plain text box when it ends with a question mark)."""
-    canon = [_canonical(o) for o in field.options if o.strip()]
+    canon = [] if field.searchable else [_canonical(o) for o in _real_options(field.options)]
     if canon and all(c in ("yes", "no", "decline") for c in canon):
         return True
     return bool(_YES_NO_LEAD.match(field.label)) and (field.kind in CHOICE_KINDS or field.label.strip().endswith("?"))
@@ -556,7 +565,7 @@ _ENTITY_LABEL_RE = re.compile(r"\b(school|university|college|institution|degree|
 
 
 def _is_yes_no(field: FormField) -> bool:
-    opts = {_canonical(o) for o in field.options}
+    opts = {_canonical(o) for o in _real_options(field.options)}
     return bool(opts) and opts <= {"yes", "no", "decline"}
 
 
@@ -1229,9 +1238,66 @@ def _map_field(ctx: _Ctx, field: FormField) -> FieldFill:
     return fill
 
 
+_EDU_YEAR_SEL_RE = re.compile(r"education[\w-]*--(first|last)YearAttended", re.I)
+_EDU_YEAR_LABEL_RE = re.compile(r"^\s*(from year|to \(actual or expected\) year)\s*$", re.I)
+_SKILLS_FIELD_RE = re.compile(r"\bskills--skills\b|^\s*(type to add )?skills\s*$", re.I)
+MAX_SKILLS = 8
+
+
+def _education_year(ctx: _Ctx, field: FormField) -> FieldFill | None:
+    """Workday's education From / To year boxes: the year of the education entry's start / end date."""
+    m = _EDU_YEAR_SEL_RE.search(field.selector)
+    if m:
+        first = m.group(1).lower() == "first"
+    elif _EDU_YEAR_LABEL_RE.match(field.label) and "work" not in field.selector.lower():
+        first = field.label.strip().lower().startswith("from")
+    else:
+        return None
+    edu = _most_recent(ctx.profile, "education")
+    date = ((edu.start if first else edu.end) if edu else "") or ""
+    year = re.match(r"\d{4}", date.strip())
+    if not year:
+        return _manual(field, f"no profile fact: education {'start' if first else 'end'} date missing")
+    ctx.tag = "profile"
+    return _fill(field, year.group(0), "profile", False, "year from your education entry")
+
+
+def _relevant_skills(ctx: _Ctx, limit: int = MAX_SKILLS + 4) -> list[str]:
+    """Profile skills ordered by how often the job's title and text mention them (stable otherwise), tools and
+    languages before concepts. More than MAX_SKILLS are offered because some have no matching option."""
+    text = f"{ctx.job.title}\n{ctx.job.description_text}".lower()
+    ranked: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for order, (cat, items) in enumerate(ctx.profile.skills.items()):
+        for item in items:
+            name = " ".join(str(item).split())
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            hits = len(re.findall(r"(?<![\w+#])" + re.escape(name.lower()) + r"(?![\w+#])", text))
+            concept = 1 if cat.lower() in ("concepts", "practices") else 0
+            ranked.append((-min(hits, 5), concept, name))
+    ranked.sort(key=lambda t: (t[1], t[0]))  # stable: profile order breaks ties
+    return [n for _, _, n in ranked[:limit]]
+
+
+def _skills_fill(ctx: _Ctx, field: FormField) -> FieldFill | None:
+    if field.kind != "combobox" or not _SKILLS_FIELD_RE.search(field.selector + " " + field.label):
+        return None
+    skills = _relevant_skills(ctx)
+    if not skills:
+        return _manual(field, "no profile fact: [skills] is empty")
+    ctx.tag = "profile"
+    return _fill(field, SKILL_SEP.join(skills), "profile", True,
+                 f"up to {MAX_SKILLS} of your skills, those the job mentions first; check the ones it picked")
+
+
 def _map_field_core(ctx: _Ctx, field: FormField) -> FieldFill:
+    special = _education_year(ctx, field) or _skills_fill(ctx, field)
+    if special is not None:
+        return special
     if field.kind == "file":
-        if re.search(r"cover|letter|transcript", field.label, re.I):
+        if re.search(r"cover|letter|transcript", field.label, re.I) and not re.search(r"resume|\bcv\b|curriculum", field.label, re.I):
             return _manual(field, "upload this file yourself (browsers block scripted file selection)")
         return _manual(field, f"upload your resume: {ctx.resume_path}" if ctx.resume_path else "upload your resume")
     if field.kind not in TEXT_KINDS and field.kind not in CHOICE_KINDS:

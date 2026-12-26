@@ -40,6 +40,8 @@ MAX_URL_CHARS = 2000
 KINDS = ("text", "email", "tel", "url", "number", "date", "textarea",
          "select", "combobox", "radio", "checkbox", "file")
 
+SKILL_SEP = " || "  # joins several wanted items in one multi-select value (Workday's "Type to Add Skills")
+
 SOURCES = ("profile", "answer_bank", "llm", "manual")
 
 

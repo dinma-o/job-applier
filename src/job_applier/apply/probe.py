@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
+from .. import browser_launch
 from . import browser as _b
 from .fields import FillPlan, FormSnapshot
 
@@ -555,7 +556,7 @@ def run_command(db, profile, bank, *, ref_of: Callable[[str], str], limit: int =
     pages = 0
     results: list[ProbeResult] = []
     with _b._sync_playwright()() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = pw.chromium.launch(**browser_launch.launch_kwargs())
         ctx = browser.new_context()  # default (generic) user agent; one context for the whole run
         try:
             def probe_one(j: ProbeJob):

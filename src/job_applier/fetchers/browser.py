@@ -385,13 +385,19 @@ def _import_playwright():
     return sync_playwright
 
 
+def _launch_kwargs() -> dict:
+    """Page reads never show a window: hidden (new headless) unless [apply] browser_window says offscreen/visible."""
+    from .. import browser_launch
+    return browser_launch.launch_kwargs()
+
+
 def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False,
                            allow_private: bool = False, quick: bool = False) -> Rendered:
     """One-off render: launches its own headless Chromium (no profile, no cookies) and closes it again."""
     if not allow_private:
         _guard_url(url)
     with _import_playwright()() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = pw.chromium.launch(**_launch_kwargs())
         try:
             ctx = browser.new_context()
             ctx.route("**/*", _block_noise if not allow_private else _block_noise_only)
@@ -456,7 +462,7 @@ class RenderService:
                         if browser is not None:
                             with contextlib.suppress(Exception):
                                 browser.close()
-                        browser, served = pw.chromium.launch(headless=True), 0
+                        browser, served = pw.chromium.launch(**_launch_kwargs()), 0
                     ctx = browser.new_context()
                     try:
                         ctx.route("**/*", _block_noise_only if self.allow_private else _block_noise)

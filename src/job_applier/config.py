@@ -211,6 +211,15 @@ class AutoSettings:
 
 
 @dataclass
+class ApplySettings:
+    """How the browser behaves while filling and reading pages."""
+
+    # hidden: new headless Chromium, retried once in an off-screen window on a bot wall or CAPTCHA;
+    # offscreen: a window parked far off screen; visible: a normal window (the old behaviour)
+    browser_window: str = "hidden"
+
+
+@dataclass
 class ScoringSettings:
     """Whether the AI score decides anything. In code the defaults keep the old behaviour (library use and tests);
     the shipped config/settings.toml sets gate = false and enabled = false."""
@@ -285,6 +294,7 @@ class Settings:
     resume: ResumeSettings = field(default_factory=ResumeSettings)
     guidance: GuidanceSettings = field(default_factory=GuidanceSettings)
     auto: AutoSettings = field(default_factory=AutoSettings)
+    apply: ApplySettings = field(default_factory=ApplySettings)
     boards: BoardsSettings = field(default_factory=BoardsSettings)
     scoring: ScoringSettings = field(default_factory=ScoringSettings)
     pace: PaceSettings = field(default_factory=PaceSettings)
@@ -329,6 +339,9 @@ def load_settings(root: Path | None = None) -> Settings:
         max_scored_per_run=int(limits.get("max_scored_per_run", 0)),
         max_retry_seconds=float(llm_raw.get("max_retry_seconds", 90.0)),
     )
+    apply_settings = from_dict(ApplySettings, raw.get("apply", {}), path="apply")
+    from . import browser_launch
+    browser_launch.configure(apply_settings.browser_window)
     return Settings(
         root=root,
         paths=from_dict(PathSettings, raw.get("paths", {}), path="paths"),
@@ -343,6 +356,7 @@ def load_settings(root: Path | None = None) -> Settings:
         resume=from_dict(ResumeSettings, raw.get("resume", {}), path="resume"),
         guidance=from_dict(GuidanceSettings, raw.get("guidance", {}), path="guidance"),
         auto=from_dict(AutoSettings, raw.get("auto", {}), path="auto"),
+        apply=apply_settings,
         boards=from_dict(BoardsSettings, raw.get("boards", {}), path="boards"),
         scoring=from_dict(ScoringSettings, raw.get("scoring", {}), path="scoring"),
         pace=from_dict(PaceSettings, raw.get("pace", {}), path="pace"),

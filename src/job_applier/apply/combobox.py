@@ -15,7 +15,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
-from .fields import MAX_OPTIONS, FillPlan, FormSnapshot, clean_text
+from .fields import MAX_OPTIONS, SKILL_SEP, FillPlan, FormSnapshot, clean_text
 
 log = logging.getLogger(__name__)
 
@@ -320,6 +320,9 @@ def _dedupe(items: list[str]) -> list[str]:
 _SEARCH_LABEL = re.compile(r"\b(school|university|college|institution|discipline|field of study|major|area of study|city|town)\b", re.I)
 
 
+_EMPTY_LIST_RE = re.compile(r"^\s*no (items?|results?|matches|options?|data)\b", re.I)
+
+
 def populate_options(frame, snapshot: FormSnapshot) -> None:
     """Open each combobox once, record its option list on the snapshot, close it."""
     for f in snapshot.fields:
@@ -331,7 +334,7 @@ def populate_options(frame, snapshot: FormSnapshot) -> None:
             frame.locator(f.selector).click(timeout=4000)
             frame.wait_for_timeout(400)
             opts = frame.evaluate(_MENU_OPTIONS_JS, f.selector)
-            f.options = [clean_text(o) for o in opts if clean_text(o)][:MAX_OPTIONS]
+            f.options = [clean_text(o) for o in opts if clean_text(o) and not _EMPTY_LIST_RE.match(clean_text(o))][:MAX_OPTIONS]
             if widget in ("rselect", "aria") and (len(f.options) >= 30 or _SEARCH_LABEL.search(f.label)):
                 # School / Discipline / City boxes search a server index: what is rendered before typing is only a
                 # page of it, so "no match in this list" proves nothing. The mapper types the value and choose() picks.
@@ -446,7 +449,10 @@ def _typeahead(frame, selector: str, value: str) -> bool:
         results = frame.locator(_TYPEAHEAD_RESULTS)
         texts = [" ".join((results.nth(i).inner_text() or "").split()) for i in range(min(results.count(), 40))]
         log.debug("typeahead %r query %r: shown=%r results=%s", selector, query, frame.evaluate(_SHOWN_JS, selector), texts[:6])
+        exact = [i for i, t in enumerate(texts) if t.casefold() == want]  # the school itself beats its campuses
         near = [(len(t), i) for i, t in enumerate(texts) if _related(t, want)]
+        if exact:
+            near = [(0, exact[0])]
         if near:
             results.nth(min(near)[1]).click(timeout=3000)
             frame.wait_for_timeout(400)
@@ -692,6 +698,26 @@ def choose(frame, selector: str, value: str, why: list[str] | None = None,
     return False
 
 
+MAX_PICKED = 8
+
+
+def choose_many(frame, selector: str, values: list[str], limit: int = MAX_PICKED) -> list[str]:
+    """Pick each value in a multi-select prompt (search, wait, take the best match); an item with no matching
+    option is skipped. Stops after ``limit`` picks. Returns the values that were picked."""
+    picked: list[str] = []
+    for v in values:
+        if len(picked) >= limit:
+            break
+        if not v.strip():
+            continue
+        try:
+            if choose(frame, selector, v.strip(), None):
+                picked.append(v.strip())
+        except Exception as e:  # noqa: BLE001 - one skill failing must not stop the others
+            log.debug("combobox %s: skill %r failed: %s", selector, v, e)
+    return picked
+
+
 _CITY_LABEL = re.compile(r"\b(city|town)\b", re.I)
 _NOT_CITY = re.compile(r"\b(country|state|province|region|postal|zip)\b", re.I)
 
@@ -707,6 +733,20 @@ def fill_comboboxes(frame, plan: FillPlan, profile_city: str = "",
         if fill.kind != "combobox":
             continue
         why: list[str] = []
+        if SKILL_SEP in fill.value:  # a multi-select: several wanted items, each searched and picked
+            picked = choose_many(frame, fill.selector, fill.value.split(SKILL_SEP))
+            plan.fills.remove(fill)
+            if picked:
+                done.append(fill.label)
+                _outline(frame, fill.selector, True)
+                fill.value = ", ".join(picked)
+                fill.note = f"picked {len(picked)} of your skills; the others had no matching option"
+                plan.fills.append(fill)
+            else:
+                failed.append(fill.label + " [no skill matched an option]")
+                fill.source, fill.note, fill.value = "manual", "none of your skills matched an option; add some yourself", ""
+                plan.manual.append(fill)
+            continue
         is_city = bool(_CITY_LABEL.search(fill.label) and not _NOT_CITY.search(fill.label))
         hints = ([profile_city] if profile_city else []) if is_city else None
         if choose(frame, fill.selector, fill.value, why, hints, profile_location if is_city else ""):

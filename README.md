@@ -94,6 +94,10 @@ To get real results:
 | `config/writing_guidance.md` | Optional notes on your writing voice | No (private) |
 | `.env` | API keys | No (private) |
 
+## Browser window
+
+`[apply] browser_window` in `config/settings.toml` decides where Chromium lives, so the tool never takes over your screen. `"hidden"` (the default) runs the new headless Chromium; if a bot wall or CAPTCHA appears, that one job is retried once in a window parked off screen. `"offscreen"` always uses an off-screen window, and `"visible"` is the old behaviour (a normal window). It covers form filling, the web app's worker, the probe and the page fetcher. The live hand-off view uses screenshots, so it works in every mode. A plain terminal run of `./run autoapply` (not `--unattended`), where you review the page in the window yourself, stays visible.
+
 ## Safety and privacy
 
 - **No automatic submit.** The only click on a submit button happens after you type `submit`.

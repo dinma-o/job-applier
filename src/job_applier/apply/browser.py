@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .. import browser_launch
 from . import combobox
 from .extract_js import extract_script
 from .fields import FillPlan, FormField, FormSnapshot, parse_snapshot
@@ -607,11 +608,37 @@ def _upload_landed(page, resume_pdf: str, tries: int = 8) -> bool:
     return False
 
 
+def _cover_only(f: FormField) -> bool:
+    """A cover-letter slot. A combined slot ("Resume, Cover Letter and Transcript") is the resume's."""
+    text = f.label + " " + f.name
+    return bool(_COVER_LABEL.search(text)) and not _RESUME_LABEL.search(text)
+
+
+def _upload_cover(frame, snapshot: FormSnapshot, cover_path: str, ok: set[str] | None = None) -> list[str]:
+    """Attach the cover note file to a slot that is only for a cover letter (never twice)."""
+    done: list[str] = []
+    if not cover_path or not Path(cover_path).is_file():
+        return done
+    for k, f in enumerate(snapshot.fields):
+        if f.kind != "file" or not _cover_only(f):
+            continue
+        if Path(cover_path).name in _page_text(frame.page, 2000):
+            continue
+        try:
+            frame.locator(f.selector).set_input_files(cover_path, timeout=8000)
+        except PlaywrightError:
+            continue
+        done.append(f.label or f.name or f.selector)
+        if ok is not None:
+            ok.add(f.selector)
+    return done
+
+
 def _upload(frame, snapshot: FormSnapshot, resume_pdf: str, problems: list[str] | None = None,
             ok: set[str] | None = None) -> list[str]:
     done: list[str] = []
     files = [f for f in snapshot.fields if f.kind == "file"]
-    candidates = [f for f in files if not _COVER_LABEL.search(f.label + " " + f.name)]
+    candidates = [f for f in files if not _cover_only(f)]
     explicit = [f for f in candidates if _RESUME_LABEL.search(f.label + " " + f.name)]
     chosen = explicit[:1] or candidates[:1]  # no label says "resume": the first non-cover file box is it
     for k, f in enumerate(files):
@@ -1149,7 +1176,7 @@ def _refill_empty(page, frame, snapshot: FormSnapshot, plan: FillPlan, empty: li
 
 
 def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, cover_note: str = "",
-               profile_city: str = "", profile_location: str = "") -> FillPlan:
+               profile_city: str = "", profile_location: str = "", cover_path: str = "") -> FillPlan:
     """Fill one page of the form and fold what happened into ``acc``."""
     uploaded: list[str] = []
     upload_problems: list[str] = []
@@ -1190,6 +1217,7 @@ def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, 
             _wait_ok = False
             acc.notes.append("the resume upload did not finish; check it before continuing")
     cover_done = _paste_cover_note(frame, cover_note, acc)
+    uploaded += _upload_cover(frame, snapshot, cover_path, ok_sel)
     acc.uploaded += uploaded
     acc.filled += len(todo.fills)
     # the plan must say what really happened: uploaded files and the pasted cover note are done, not manual
@@ -1200,6 +1228,9 @@ def _fill_step(page, frame, snapshot, make_plan, resume_pdf: str, acc: Summary, 
     if done_items:
         plan = dataclasses.replace(plan, fills=plan.fills + done_items,
                                    manual=[m for m in plan.manual if not is_done(m)])
+    log.info("step filled: %s | left manual: %s | uploaded: %s | dropdowns failed: %s",
+             [f.label[:40] for f in plan.fills], [m.label[:40] for m in plan.manual], uploaded,
+             [c[:120] for c in (combo_failed or [])])  # labels only, never values
     acc.needs_review += [f.label for f in plan.fills if f.needs_review]
     acc.manual += [f"{m.label}: {m.note}" for m in plan.manual]
     acc.required_empty = _required_empty(frame, snapshot, ok_sel)  # the current page only
@@ -1795,6 +1826,28 @@ def _login_scope(page):
     return None, None
 
 
+_DIAG_JS = """() => {
+  const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const dsel = '[role=dialog],[role=alertdialog],[aria-modal=true],[data-automation-id=popUpDialog]';
+  return {path: location.pathname.slice(-60),
+    pw: [...document.querySelectorAll('input[type=password]')].map(e => [vis(e), e.getAttribute('data-automation-id'), !!e.closest(dsel)]),
+    dlg: [...document.querySelectorAll(dsel)].map(d => [vis(d), d.getAttribute('data-automation-id')]),
+    signin: [...document.querySelectorAll('a,button,[role=button]')].filter(e => /sign ?in|log ?in/i.test(e.innerText || '')).map(e => [e.tagName, e.getAttribute('data-automation-id'), vis(e)])};
+}"""
+
+
+def _signin_diag(page) -> str:
+    """Shape of the page when no sign-in view was found: box counts, dialogs and Sign In controls. Never field values."""
+    out = []
+    for frame in page.frames:
+        try:
+            out.append(frame.evaluate(_DIAG_JS))
+        except PlaywrightError:
+            continue
+    return str(out)[:900]
+
+
 def _switch_and_sign_in(ctx, page, login: LoginConfig, host: str, cred, why: str) -> _LoginOutcome:
     found = _login_scope(page)[0] is not None  # a Sign In pop-up may already be open over the create form
     if not found and _click_signin_link(page):
@@ -1806,6 +1859,7 @@ def _switch_and_sign_in(ctx, page, login: LoginConfig, host: str, cred, why: str
     if found:
         log.info("account: %s on %s; signing in with the saved login", why, host)
         return _sign_in(ctx, page, login, host, cred)
+    log.info("account: sign-in view not found on %s: %s", host, _signin_diag(page))
     return _LoginOutcome(False, "login", f"{why} on {host} but the sign-in view was not found; sign in yourself")
 
 
@@ -1983,6 +2037,8 @@ def run_application(
     handoff: Handoff | None = None,
     browser_ctx=None,
     park: Callable[[Parked], str | None] | None = None,
+    escalate: Callable[[], object] | None = None,
+    cover_path: str = "",
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -2012,39 +2068,75 @@ def run_application(
     if unattended:
         def ask(message: str) -> None:  # noqa: F811 - replaces the blocking prompt
             raise NeedsHuman(classify_assist(message), message)
+    def _attempt(ctx_, can_escalate: bool, own_page: bool, acc_: Summary) -> BrowserResult:
+        try:
+            return _drive(ctx_, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc_,
+                          unattended, cover_note, profile_city, login, profile_location, handoff, park=park,
+                          own_page=own_page, can_escalate=can_escalate, cover_path=cover_path)
+        except NeedsHuman as nh:
+            acc_.notes.append(str(nh))
+            return BrowserResult("needs_human", acc_, None, nh.reason)
+        except _Escalate:
+            return BrowserResult("needs_human", acc_, None, "captcha")
+
     if browser_ctx is not None:
         before = list(browser_ctx.pages)
+        ctx_now = browser_ctx
         try:
-            return _drive(browser_ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login, profile_location, handoff, park=park, own_page=True)
-        except NeedsHuman as nh:
-            acc.notes.append(str(nh))
-            return BrowserResult("needs_human", acc, None, nh.reason)
+            res = _attempt(ctx_now, escalate is not None, True, acc)
+            if _wants_escalation(res) and escalate is not None:
+                new_ctx = escalate()  # the worker's own context, relaunched with an off-screen window
+                if new_ctx is not None:
+                    ctx_now, before = new_ctx, list(new_ctx.pages)
+                    acc = Summary(url=url)
+                    acc.notes.append("a bot wall showed in the hidden browser; retried once in an off-screen window")
+                    res = _attempt(ctx_now, False, True, acc)
+            return res
         finally:
-            for pg in list(browser_ctx.pages):
+            for pg in list(ctx_now.pages):
                 if pg not in before and pg not in acc.held_pages:
                     try:
                         pg.close()
                     except Exception:  # noqa: BLE001
                         pass
+    kwargs = browser_launch.launch_kwargs(visible_needed=not unattended and not headless, force_hidden=headless)
+    can_escalate = browser_launch.can_escalate(kwargs) and unattended and not headless
     with _sync_playwright()() as pw:
-        ctx = pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
+        ctx = pw.chromium.launch_persistent_context(str(profile_dir), **kwargs)
         try:
-            return _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note, profile_city, login, profile_location, handoff)
-        except NeedsHuman as nh:
-            acc.notes.append(str(nh))
-            return BrowserResult("needs_human", acc, None, nh.reason)
+            res = _attempt(ctx, can_escalate, False, acc)
         finally:
             ctx.close()
+        if can_escalate and _wants_escalation(res):
+            acc = Summary(url=url)
+            acc.notes.append("a bot wall showed in the hidden browser; retried once in an off-screen window")
+            ctx = pw.chromium.launch_persistent_context(str(profile_dir), **browser_launch.launch_kwargs(offscreen=True))
+            try:
+                res = _attempt(ctx, False, False, acc)
+            finally:
+                ctx.close()
+        return res
 
 
-def open_context(profile_dir: Path, headless: bool = False):
-    """A long-lived persistent context for the web worker: returns (playwright, context). Caller closes both."""
+class _Escalate(Exception):
+    """Raised inside a hidden run when a CAPTCHA or bot wall appears: the caller retries once off screen."""
+
+
+def _wants_escalation(res: BrowserResult) -> bool:
+    """A bot wall, a CAPTCHA, or no form at all on the first page: the things a hidden browser can cause. Not login."""
+    return res.status == "no_form" or (res.status == "needs_human" and res.reason in ("blocked", "captcha", "no_form"))
+
+
+def open_context(profile_dir: Path, headless: bool = False, offscreen: bool = False):
+    """A long-lived persistent context for the web worker: returns (playwright, context). Caller closes both.
+    The window follows ``[apply] browser_window`` (hidden by default); ``offscreen=True`` is the bot-wall retry."""
     if any(m in str(profile_dir.resolve()) for m in _REAL_CHROME_MARKERS):
         raise ValueError("refusing to use a real browser profile; use data/browser-profile")
     profile_dir.mkdir(parents=True, exist_ok=True)
     pw = _sync_playwright()().start()
     try:
-        return pw, pw.chromium.launch_persistent_context(str(profile_dir), headless=headless)
+        return pw, pw.chromium.launch_persistent_context(
+            str(profile_dir), **browser_launch.launch_kwargs(offscreen=offscreen, force_hidden=headless))
     except Exception:
         pw.stop()
         raise
@@ -2052,7 +2144,8 @@ def open_context(profile_dir: Path, headless: bool = False):
 
 def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "",
            profile_city: str = "", login: LoginConfig | None = None, profile_location: str = "",
-           handoff: Handoff | None = None, park=None, own_page: bool = False) -> BrowserResult:
+           handoff: Handoff | None = None, park=None, own_page: bool = False, can_escalate: bool = False,
+           cover_path: str = "") -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
     page = ctx.new_page() if own_page else (ctx.pages[0] if ctx.pages else ctx.new_page())
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
@@ -2061,6 +2154,8 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
     def _wait(message: str, reason: str | None = None) -> None:
         """Unattended: at a human step keep the page open and wait (hand-off); otherwise, or on expiry/skip, park it."""
         reason = reason or classify_assist(message)
+        if can_escalate and reason == "captcha":
+            raise _Escalate()
         why = reason if reason in KIND_REASONS else ("consent" if "consent box" in message.lower() else reason)
         park = "login" if reason == "verify" or reason in KIND_REASONS - {"captcha"} else reason  # the queue has no 'verify' reason
         if hand is None or why not in HANDOFF_REASONS:
@@ -2238,6 +2333,8 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
                                  + (f"; embedded frames: {frames}" if frames else "")
                                  + f"; page: {_describe(page)[:200]}")
                 return BrowserResult("no_form", acc)
+            if can_escalate and last is None:  # nothing ever rendered in the hidden browser: try an off-screen window
+                raise _Escalate()
             assists += 1
             if re.search(r"just a moment|security check|verify (that )?you are (a )?human|checking your browser",
                          page.title() + " " + _safe_text(page), re.I):
@@ -2264,7 +2361,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             continue
         notes_before = len(acc.notes)
         # a resume already attached on an earlier step is not attached again (a resume-first step's box can stay on the page)
-        plan = _fill_step(page, frame, snapshot, make_plan, "" if acc.uploaded else resume_pdf, acc, cover_note, profile_city, profile_location)
+        plan = _fill_step(page, frame, snapshot, make_plan, "" if acc.uploaded else resume_pdf, acc, cover_note, profile_city, profile_location, cover_path)
         last = (frame, snapshot, plan)
         resume_only = all(f.kind == "file" for f in snapshot.fields)  # a resume-first step (Robert Half)
         nxt = _find_next(page, resume_only)

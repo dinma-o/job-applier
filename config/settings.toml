@@ -172,6 +172,14 @@ browser_profile = "data/browser-profile"   # dedicated profile; never your real 
 max_per_run = 10               # applications opened per run
 max_attempts = 3               # unattended runs stop retrying a failed job after this many tries
 
+[apply]
+# Where the browser lives while it fills forms and reads pages. It never takes over your screen by default.
+#   "hidden"    new headless Chromium; if a bot wall or CAPTCHA appears, that job is retried once in a window parked off screen
+#   "offscreen" a normal window placed far off screen (-32000,-32000)
+#   "visible"   a normal window on screen (the old behaviour)
+# Runs where you review the page yourself in the window (attended `./run autoapply`) always stay visible.
+browser_window = "hidden"
+
 [scoring]
 # The AI score no longer decides what gets tailored (owner decision 2026-12-17). Every job that passes the rule
 # filter (Canada, title include list, seniority, years, date floor) and has a description is tailored and queued.

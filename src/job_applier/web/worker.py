@@ -87,6 +87,7 @@ class Hooks:
     approve: Callable[..., str]
     assist: Callable[[str], None]
     reopen: bool = False
+    escalate: Callable[[], Any] | None = None  # bot wall in the hidden browser: relaunch off screen, once
 
 
 class WebHandoff(handoff_mod.Handoff):
@@ -638,8 +639,19 @@ class RealBackend:
         """One persistent browser context for all jobs; closed again when nothing is parked."""
         if "browser" not in self._state:
             from ..apply import browser
-            self._state["browser"] = browser.open_context(self.settings.path(self.settings.auto.browser_profile),
-                                                          headless=False)
+            self._state["browser"] = browser.open_context(self.settings.path(self.settings.auto.browser_profile))
+        return self._state["browser"][1]
+
+    def escalate(self):
+        """A bot wall showed in the hidden browser: relaunch the shared context with an off-screen window, unless
+        another job's page is parked in it (closing it would lose that page). Returns the new context or None."""
+        b = self._state.get("browser")
+        if b is None or any(p.url not in ("", "about:blank") for p in b[1].pages):
+            return None
+        self.release(force=True)
+        from ..apply import browser
+        self._state["browser"] = browser.open_context(self.settings.path(self.settings.auto.browser_profile),
+                                                      offscreen=True)
         return self._state["browser"][1]
 
     def release(self, force: bool = False) -> None:
@@ -692,6 +704,8 @@ class RealBackend:
             report("tailoring", "writing the tailored resume and cover note")
             aa.prepare(ctx.db, llm, st, ctx.profile(), criteria, ctx.settings, critique=True)
         report("filling", "filling the application form")
+        if hooks.escalate is None:
+            hooks.escalate = self.escalate
         cli._apply_one(ctx, st, 1, 1, unattended=True, llm=llm, apply_llm=apply_llm, reuse=True, hooks=hooks)
         q = ctx.db.get_queue(job_id)
         if q is None:
