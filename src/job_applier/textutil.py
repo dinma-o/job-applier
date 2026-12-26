@@ -135,3 +135,25 @@ def clean_title(title: str) -> str:
             break
         t = n
     return t
+
+
+_PATH_PLACEHOLDER = re.compile(r"^(?:\d+\s+locations?|(?:multiple|various|several|many)\s+locations?|locations?|n/?a|tbd)$", re.I)
+_COUNTRY_CODES = {"can": "Canada", "cdn": "Canada"}
+
+
+def path_location(path: str) -> str:
+    """The location a Workday posting path names: '/job/Toronto-ON/Software-Engineer_R1' -> 'Toronto ON'.
+
+    The first segment after /job/ is the primary location. Three hyphens or more separate parts
+    ('Canada---Oakville-ON-1335-North-Service-Road' -> 'Canada, Oakville ON 1335 North Service Road'); CAN / CDN
+    become 'Canada'. A placeholder slug ('2-Locations') gives ''."""
+    m = re.match(r"^/(?:[a-z]{2}(?:-[A-Za-z]{2})?/)?job/([^/]+)/", path or "")
+    if not m:
+        return ""
+    parts = []
+    for chunk in re.split(r"-{2,}", m.group(1)):
+        words = [_COUNTRY_CODES.get(w.lower(), w) for w in chunk.split("-") if w]
+        if words:
+            parts.append(" ".join(words))
+    text = ", ".join(parts)
+    return "" if not text or _PATH_PLACEHOLDER.fullmatch(text) else text

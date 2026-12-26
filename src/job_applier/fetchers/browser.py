@@ -289,12 +289,34 @@ _BLOCKED_HOSTS = ("google-analytics.com", "googletagmanager.com", "doubleclick.n
 
 
 def _block_noise(route) -> None:
-    """Pages only need their scripts and data: skip pictures, fonts, video and tracking."""
+    """Pages only need their scripts and data: skip pictures, fonts, video and tracking. Also refuses any request
+    (including a redirect target) to localhost, an IP address or a private network."""
+    req = route.request
+    if (req.resource_type in _BLOCKED_TYPES or any(h in req.url for h in _BLOCKED_HOSTS)
+            or _non_public(req.url)):
+        route.abort()
+    else:
+        route.continue_()
+
+
+def _block_noise_only(route) -> None:
+    """Like _block_noise without the private-address refusal (tests that serve a page from localhost)."""
     req = route.request
     if req.resource_type in _BLOCKED_TYPES or any(h in req.url for h in _BLOCKED_HOSTS):
         route.abort()
     else:
         route.continue_()
+
+
+def _non_public(url: str) -> bool:
+    from ..checks import url_is_non_public
+
+    return url_is_non_public(url)
+
+
+def _guard_url(url: str) -> None:
+    if _non_public(url):
+        raise FetchError(f"browser will not open a non-public address: {url[:80]}")
 
 
 def _render_in_page(page, url: str, payloads: list[Any], *, timeout_ms: int, load_more: int,
@@ -362,13 +384,16 @@ def _import_playwright():
     return sync_playwright
 
 
-def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False) -> Rendered:
+def render_with_playwright(url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False,
+                           allow_private: bool = False) -> Rendered:
     """One-off render: launches its own headless Chromium (no profile, no cookies) and closes it again."""
+    if not allow_private:
+        _guard_url(url)
     with _import_playwright()() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             ctx = browser.new_context()
-            ctx.route("**/*", _block_noise)
+            ctx.route("**/*", _block_noise if not allow_private else _block_noise_only)
             return _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more, settle=settle)
         finally:
             browser.close()
@@ -383,7 +408,8 @@ class RenderService:
 
     RECYCLE_AFTER = 80  # tabs per browser before it is replaced, to bound memory
 
-    def __init__(self, workers: int = 3) -> None:
+    def __init__(self, workers: int = 3, allow_private: bool = False) -> None:
+        self.allow_private = allow_private  # tests that serve a page from localhost
         self._queue: queue.Queue = queue.Queue()
         self._threads = [threading.Thread(target=self._worker, name=f"render-{i}", daemon=True)
                          for i in range(max(1, workers))]
@@ -395,6 +421,8 @@ class RenderService:
         return self
 
     def render(self, url: str, *, timeout_ms: int = 30000, load_more: int = 3, settle: bool = False) -> Rendered:
+        if not self.allow_private:
+            _guard_url(url)
         fut: Future = Future()
         self._queue.put((url, timeout_ms, load_more, settle, fut))
         return fut.result()
@@ -428,7 +456,7 @@ class RenderService:
                         browser, served = pw.chromium.launch(headless=True), 0
                     ctx = browser.new_context()
                     try:
-                        ctx.route("**/*", _block_noise)
+                        ctx.route("**/*", _block_noise_only if self.allow_private else _block_noise)
                         result = _render_in_page(ctx.new_page(), url, [], timeout_ms=timeout_ms, load_more=load_more,
                                                  settle=settle)
                     finally:

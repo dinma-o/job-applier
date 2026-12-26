@@ -8,6 +8,7 @@ human-readable result. All real logic lives in the library modules.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import importlib.util
@@ -16,8 +17,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -345,24 +348,127 @@ def _skip_ids(ctx) -> set[str]:
 
 
 def cmd_fetch(ctx: Context) -> int:
-    if not _network_ok(ctx):
-        netcheck.write_run_status(ctx.settings.data_dir, "skipped", netcheck.SKIPPED_NOTE)
+    from . import checks
+
+    # The lock is taken (or taken over from the web app's pending one) BEFORE the wait for the network, and given back
+    # on every way out, so an offline wait can neither be doubled by a second start nor leave a lock behind.
+    try:
+        with _held_lock(ctx):
+            if (getattr(ctx.args, "retry_unread", False) or getattr(ctx.args, "unreached", False)) and not _fetch_ids(ctx):
+                print("Nothing to retry: every company that can be retried has been read (or is cooling down).")
+                return 0
+            if not _network_ok(ctx):
+                netcheck.write_run_status(ctx.settings.data_dir, "skipped", netcheck.SKIPPED_NOTE)
+                return 1
+            report = _run_fetch(ctx)
+    except checks.AlreadyRunning:
+        print("A check is already running. Wait for it to finish (or stop it from the app), then try again.")
         return 1
-    report = _run_fetch(ctx)
     _note_outage(ctx, report)
     for line in report.summary_lines():
         print(line)
     for c, n in ctx.db.empty_fetch_streaks():
         print(f"Empty fetches in a row: {c} x{n}")
+    _notify_unchecked(ctx, report)
     return 0
 
 
-def _run_fetch(ctx: Context):
+def _fetch_ids(ctx) -> list[str] | None:
+    """Company ids named on the command line: --company (repeatable), --companies a,b,c, --retry-unread."""
+    a = ctx.args
+    ids = list(getattr(a, "company", None) or [])
+    ids += [x.strip() for x in (getattr(a, "companies", "") or "").split(",") if x.strip()]
+    if getattr(a, "retry_unread", False):
+        from . import checks
+
+        ids += checks.retry_ids(ctx.db)
+    if getattr(a, "unreached", False):
+        from . import checks
+
+        ids += checks.unreached_ids(ctx.db)
+    return list(dict.fromkeys(ids)) or None
+
+
+_HELD_LOCKS: set = set()  # data dirs whose fetch lock this process holds through _held_lock
+
+
+def _fetch_scope(ctx) -> str:
+    ids = _fetch_ids(ctx)
+    return "subset" if ids else "full" if getattr(ctx.args, "force", False) else "quick"
+
+
+@contextlib.contextmanager
+def _held_lock(ctx):
+    """Hold data/fetch.lock (taking over the web app's pending one when we carry its nonce) for the whole block, with a
+    heartbeat that keeps its timestamp fresh, and release it on every way out. Re-entrant within this process.
+    Raises checks.AlreadyRunning when someone else holds it."""
+    from . import checks
+
+    data_dir = getattr(getattr(ctx, "settings", None), "data_dir", None)
+    if data_dir is None or str(data_dir) in _HELD_LOCKS:
+        yield
+        return
+    if not checks.acquire_lock(data_dir, "cli", scope=_fetch_scope(ctx)):
+        raise checks.AlreadyRunning("a check is already running")
+    _HELD_LOCKS.add(str(data_dir))
+    beat = checks.Heartbeat(data_dir).start()
+    try:
+        yield
+    finally:
+        beat.stop()
+        _HELD_LOCKS.discard(str(data_dir))
+        checks.release_lock(data_dir)
+
+
+def _run_fetch(ctx):
+    """One fetch at a time (data/fetch.lock, shared with the web app and the scheduled run); SIGTERM stops it
+    gracefully: companies not yet started are recorded as not checked. Raises checks.AlreadyRunning."""
+    from . import checks
     from .pipeline.ingest import ingest_all
 
-    return ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest,
-                      company_ids=getattr(ctx.args, "company", None) or None,
-                      force=bool(getattr(ctx.args, "force", False)), skip_ids=_skip_ids(ctx))
+    data_dir = getattr(ctx.settings, "data_dir", None)
+    ids = _fetch_ids(ctx)
+    force = bool(getattr(ctx.args, "force", False))
+    scope = "subset" if ids else "full" if force else "quick"
+    stop = threading.Event()
+    progress = checks.Progress(data_dir or Path("."), scope)
+    progress.flush = (lambda: None) if data_dir is None else progress.flush
+    previous = None
+    with _held_lock(ctx):
+        try:
+            def on_term(signum, frame):  # noqa: ARG001
+                stop.set()
+                progress.stopping()
+
+            try:
+                previous = signal.signal(signal.SIGTERM, on_term)
+            except ValueError:  # not the main thread (tests): no handler
+                previous = None
+            progress.flush()
+            return ingest_all(ctx.db, ctx.http(), ctx.criteria(), ctx.settings.ingest, company_ids=ids, force=force,
+                              skip_ids=_skip_ids(ctx), stop=stop.is_set, progress=progress.update)
+        finally:
+            if previous is not None:
+                try:
+                    signal.signal(signal.SIGTERM, previous)
+                except ValueError:
+                    pass
+            if data_dir is not None:
+                progress.clear()
+
+
+def _notify_unchecked(ctx, report) -> None:
+    """Tell the owner about companies a run could not read, but only when notifications are already switched on."""
+    try:
+        if getattr(report, "stopped", False):
+            return  # the owner stopped it on purpose
+        from . import notify
+
+        res = notify.unchecked_alert(ctx.settings, ctx.db)
+        if res is not None:
+            print(f"Unchecked-companies alert: {res.status}")
+    except Exception as e:  # noqa: BLE001
+        log.warning("unchecked-companies alert failed: %s", type(e).__name__)
 
 
 def _note_outage(ctx, report) -> bool:
@@ -652,6 +758,27 @@ def cmd_status(ctx: Context) -> int:
     return 0
 
 
+def cmd_applications(ctx: Context) -> int:
+    """List submitted applications with their stage and follow-up date."""
+    from .web import outcomes
+    for line in outcomes.applied_rows_text(outcomes.list_applications(ctx.db)):
+        print(line)
+    return 0
+
+
+def cmd_stage(ctx: Context) -> int:
+    """Move one submitted application to a stage (Applied, Online assessment, Interview, Offer, Rejected, Withdrawn)."""
+    from .web import outcomes
+    try:
+        app = outcomes.update_stage(ctx.db, ctx.args.ref, ctx.args.stage, followup_days=ctx.settings.web.followup_days)
+    except ValueError as e:
+        print(str(e))
+        return 1
+    print(f"{app.company} / {app.role}: {outcomes.stage_label(app.status)}"
+          + (f"; follow up {app.next_action_date}" if app.next_action_date else ""))
+    return 0
+
+
 def cmd_digest(ctx: Context) -> int:
     _run_digest(ctx, since=ctx.args.since, extra=None, email=ctx.args.email)
     return 0
@@ -682,24 +809,47 @@ def _run_digest(ctx: Context, *, since: str | None, extra, email: bool) -> None:
 
 def cmd_daily(ctx: Context) -> int:
     """fetch -> score -> sync -> digest. Designed for a daily launchd/cron run."""
+    from . import checks
+
     started = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     ctx.args.force = True  # the daily run attempts every active company, whatever [ingest] scheduled says
-    if not _network_ok(ctx):
+    outcome, report = "ok", None
+    extra: list[tuple[str, list[str]]] = []
+    try:
+        # One lock covers the wait for the network, the fetch and the board-repair fetch.
+        with _held_lock(ctx):
+            if not _network_ok(ctx):
+                outcome = "offline"
+            else:
+                report = _run_fetch(ctx)
+                for line in report.summary_lines():
+                    print(line)
+                _notify_unchecked(ctx, report)
+                if _note_outage(ctx, report):
+                    outcome = "outage"
+                elif getattr(report, "stopped", False):
+                    outcome = "stopped"
+                else:
+                    extra.append(("Fetch run", report.summary_lines()))
+                    _run_board_repair(ctx, extra)
+    except checks.AlreadyRunning:
+        print("A check is already running, so the daily fetch was skipped (nothing was changed).")
+        return 0
+    if outcome == "offline":
         # Offline: do nothing that could look like a company problem, send no notification; the dashboard says why.
         print(f"{netcheck.SKIPPED_NOTE}: the daily run was skipped; nothing was fetched, marked or closed.")
         netcheck.write_run_status(ctx.settings.data_dir, "skipped", netcheck.SKIPPED_NOTE)
         _run_dashboard(ctx, notify=False)
         return 0
-    report = _run_fetch(ctx)
-    for line in report.summary_lines():
-        print(line)
-    if _note_outage(ctx, report):
+    if outcome == "outage":
         print("The network went down during the run: board repair, liveness and the rest of the daily steps are "
               "skipped; no failure, link status or board status was changed for the unreached companies.")
         _run_dashboard(ctx, notify=False)
         return 0
-    extra: list[tuple[str, list[str]]] = [("Fetch run", report.summary_lines())]
-    _run_board_repair(ctx, extra)
+    if outcome == "stopped":
+        print("The fetch was stopped before it finished, so the rest of the daily run (board repair, liveness, scoring, "
+              "sync, digest) was skipped. Nothing was marked failed; run it again when you are ready.")
+        return 1
     try:
         live = _run_liveness(ctx)
         extra.append(("Liveness", live.summary_lines()))
@@ -1163,6 +1313,9 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
         print("  Review the browser window; fix anything you like there.")
         while True:
             ans = input(f"  Type 'submit' to submit to {name}, 'hold' to finish by hand, 'skip' to abandon: ").strip().lower()
+            if ans == "submit" and not _acknowledge_risky(s, jid):
+                print("  not submitted: tick every answer, or type hold to finish by hand")
+                continue
             if ans in ("submit", "hold", "skip"):
                 return ans
             print("  please type exactly: submit, hold or skip")
@@ -1242,7 +1395,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             else "Did you submit it?"
         done = False if hooks is not None else input(f"  {q} [y/N]: ").strip().lower() == "y"
     if done:
-        aa.record_applied(ctx.db, state, prepared, "auto-filled via ./run autoapply")
+        aa.record_applied(ctx.db, state, prepared, "auto-filled via ./run autoapply", ctx.settings.web.followup_days)
         _q(QueueStatus.SUBMITTED)
         print("  tracked as applied")
     elif result.status == "skipped":
@@ -1276,6 +1429,21 @@ def cmd_web(ctx: Context) -> int:
     from .web.commands import run_command
 
     return run_command(ctx)
+
+
+def _acknowledge_risky(settings, job_id: str, ask=input) -> bool:
+    """Every answer that is a default, a model guess or flagged must be confirmed one by one before a typed submit."""
+    from .web import review
+    try:
+        items = review.ack_items(review.load_plan_checked(settings, job_id))
+    except review.PlanUnavailable:  # fail closed: answers that cannot be checked are not submitted
+        print(f"  {review.PLAN_UNAVAILABLE}")
+        return False
+    for it in items:
+        ans = ask(f"  Checked: {it['label']} = {it['value']}  ({it['note'] or it['source']})  [y/N] ").strip().lower()
+        if ans not in ("y", "yes"):
+            return False
+    return True
 
 
 def cmd_handoff(ctx: Context) -> int:
@@ -1439,7 +1607,7 @@ def _login_config(ctx: Context):
         return LoginConfig(vault=Vault(ctx.settings.data_dir), email=prof.email or "", name=prof.name or "",
                            phone=getattr(prof, "phone", "") or "",
                            auto_create=bool(acct and acct.auto_create), allowed=bool(acct.allowed) if acct else True,
-                           max_new_per_day=int(acct.max_new_per_day) if acct else 30)
+                           max_new_per_day=int(acct.max_new_per_day) if acct else 10)
     except Exception:  # noqa: BLE001 - no profile: no saved-login help, the plain hand-off still works
         return None
 
@@ -1676,6 +1844,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("fetch", cmd_fetch, "fetch jobs from every company and apply the rule filter")
     sp.add_argument("--force", action="store_true", help="ignore the schedule: check every company now")
     sp.add_argument("--company", action="append", help="company_id (repeatable)")
+    sp.add_argument("--companies", default="", help="company_ids separated by commas (a retry of just those)")
+    sp.add_argument("--unreached", action="store_true",
+                    help="check only the companies a stopped check never got to")
+    sp.add_argument("--retry-unread", action="store_true",
+                    help="retry every company the latest check could not read (the ones worth another try)")
 
     sp = add("verify-live", cmd_verify_live, "check each open job is still posted; close the ones that are gone")
     sp.add_argument("--company", action="append", help="company_id (repeatable)")
@@ -1727,6 +1900,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, help="override [web] port")
     sp.add_argument("--revoke", metavar="ID", help="with 'devices': revoke one paired device")
     sp.add_argument("--revoke-all", action="store_true", help="with 'devices': revoke every paired device")
+
+    add("applications", cmd_applications, "submitted applications: stage and follow-up date")
+    sp = add("stage", cmd_stage, "set an application's stage: Applied | Online assessment | Interview | Offer | Rejected | Withdrawn")
+    sp.add_argument("ref", help="the ref shown by `./run applications`")
+    sp.add_argument("stage", help="stage name (quote it if it has a space)")
+
+    sp = add("web-devices", cmd_web, "list paired web devices; --revoke ID or --revoke-all signs them out")
+    sp.set_defaults(func_name="web-devices", action="devices", no_worker=False, port=None)
+    sp.add_argument("--revoke", metavar="ID", help="revoke one paired device")
+    sp.add_argument("--revoke-all", action="store_true", help="revoke every paired device (sign out all)")
 
     sp = add("handoff", cmd_handoff, "jobs waiting with the browser open at a human step (needs [handoff] enabled)")
     sp.add_argument("--list", action="store_true", help="show the waiting jobs (the default)")

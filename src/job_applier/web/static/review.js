@@ -13,9 +13,12 @@
   }
   var sub = $("submitbtn"), ack = $("ack"), sheet = $("submitsheet"), word = $("word"), go = $("dosubmit"), out = $("outcome");
   var dead = !!(sub && sub.disabled);
-  function gate() { if (blocked && sub && !dead) sub.disabled = !(ack && ack.checked); }
+  var boxes = Array.prototype.slice.call(document.querySelectorAll("input[data-ackid]"));
+  function allTicked() { return boxes.every(function (b) { return b.checked; }); }
+  function gate() { if (sub && !dead) sub.disabled = (blocked && !(ack && ack.checked)) || !allTicked(); }
   gate();
   if (ack) ack.addEventListener("change", gate);
+  boxes.forEach(function (b) { b.addEventListener("change", gate); });
   if (sub) sub.addEventListener("click", function () { word.value = ""; go.disabled = true; $("smsg").textContent = ""; sheet.hidden = false; word.focus(); });
   Array.prototype.forEach.call(document.querySelectorAll(".js-close"), function (b) { b.addEventListener("click", function () { sheet.hidden = true; }); });
   word.addEventListener("input", function () { go.disabled = word.value.trim() !== "submit"; });
@@ -31,12 +34,30 @@
   }
   go.addEventListener("click", function () {
     go.disabled = true;
-    post("/api/review/" + ref + "/submit", {confirm: word.value.trim(), ack: !!(ack && ack.checked)}).then(function (j) {
+    post("/api/review/" + ref + "/submit", {confirm: word.value.trim(), ack: !!(ack && ack.checked), plan: root.dataset.plan || "",
+      acks: boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.dataset.ackid; })}).then(function (j) {
       if (j.http === 200 || j.http === 202) {
         sheet.hidden = true; out.textContent = j.message || "Working..."; setTimeout(poll, 1200);
-      } else { $("smsg").textContent = j.message || "Refused."; go.disabled = false; }
+      } else {
+        $("smsg").textContent = j.message || "Refused."; go.disabled = false;
+        if (/Refresh and re-check/.test(j.message || "")) offerRecheck();
+      }
     });
   });
+  function offerRecheck() {
+    var b = $("recheckbtn");
+    if (!b) {
+      b = document.createElement("button"); b.type = "button"; b.id = "recheckbtn"; b.className = "ghost";
+      b.textContent = "Refresh and re-check"; $("smsg").parentNode.appendChild(b);
+      b.addEventListener("click", function () {
+        b.disabled = true;
+        post("/api/review/" + ref + "/recheck", {}).then(function (j) {
+          b.disabled = false; $("smsg").textContent = j.message || (j.ok ? "Re-checked." : "Could not re-check.");
+          if (j.ok) setTimeout(function () { window.location.reload(); }, 2500);
+        });
+      });
+    }
+  }
   function simple(id, act, ask) {
     var b = $(id);
     if (!b) return;

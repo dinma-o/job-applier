@@ -157,7 +157,7 @@ class RealBrowserTest(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
         url = f"http://127.0.0.1:{srv.server_port}/careers"
-        rendered = render_with_playwright(url, timeout_ms=15000, load_more=0)
+        rendered = render_with_playwright(url, timeout_ms=15000, load_more=0, allow_private=True)
         jobs = extract_jobs(CO, rendered)
         self.assertEqual(sorted(j.title for j in jobs), ["Data Analyst", "Software Developer"])
         self.assertTrue(all(j.url.startswith("http://127.0.0.1") for j in jobs))

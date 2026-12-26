@@ -39,13 +39,13 @@ class TitleTests(unittest.TestCase):
 
     def ok(self, title, desc=""):
         ok, reason = check_listing(mkjob(title, desc=desc), self.c, now=NOW)
-        return ok or reason.startswith("technical evidence pending")  # weak title, no text yet: kept (A19)
+        return ok or reason.startswith(("technical evidence pending", "level II pending"))  # no text yet: kept (A19, A60)
 
     def test_senior_words_excluded(self):
         for t in ["Senior Software Engineer", "Sr. Software Engineer", "Sr Software Engineer",
                   "Staff Software Engineer", "Principal Engineer", "Engineering Manager",
                   "Director of Engineering", "Head of Engineering Platform", "VP Engineering",
-                  "Software Engineer II", "Software Engineer III", "Software Engineer IV", "Software Engineer Level 3",
+                  "Software Engineer III", "Software Engineer IV", "Software Engineer Level 3",
                   "Staff/Senior Staff Software Engineer"]:
             self.assertFalse(self.ok(t), t)
 
@@ -59,9 +59,15 @@ class TitleTests(unittest.TestCase):
         self.assertTrue(self.ok("Software Engineer, Leading Edge Team"))
         self.assertTrue(self.ok("Software Engineer, Lead Generation"))  # 'lead' is no longer a blanket exclude
 
-    def test_level_ii_is_excluded_outright(self):
-        for desc in ("", "You have 2 years of experience.", "At least 3 years of experience."):
-            self.assertFalse(self.ok("Software Engineer II", desc))
+    def test_level_ii_goes_to_the_years_rule(self):
+        """A60: II / 2 is no longer a title exclude. Kept at 3 years or less (or no years), rejected above."""
+        from job_applier.models import Stage
+        from job_applier.pipeline.filter import evaluate
+        for desc in ("You have 2 years of experience.", "At least 3 years of experience.", "Python and SQL."):
+            self.assertEqual(evaluate(mkjob("Software Engineer II", desc=desc), self.c, now=NOW)[0], Stage.PASSED_FILTER, desc)
+        self.assertEqual(evaluate(mkjob("Software Engineer II", desc="Requires 5 years of experience."), self.c, now=NOW)[0],
+                         Stage.FILTERED_OUT)
+        self.assertEqual(evaluate(mkjob("Software Engineer II"), self.c, now=NOW)[0], Stage.PROVISIONAL)
 
     def test_case_by_case_titles_are_no_longer_blanket_excluded(self):
         for t in ["Lead Software Engineer", "Software Architect", "Hardware Engineer", "Field Engineer"]:
@@ -83,9 +89,12 @@ class YearsTests(unittest.TestCase):
         self.assertFalse(self.excluded("requires 3 years"))
         self.assertTrue(self.excluded("at least 4 years of experience"))
 
-    def test_range_uses_upper_bound(self):
-        self.assertTrue(self.excluded("2-4 years of experience"))
-        self.assertTrue(self.excluded("2-6 years of experience"))
+    def test_range_uses_the_minimum(self):
+        """Owner decision (A80): "2-5 years" is 2, so a new grad with a 3-year limit sees it; "4-6" is not."""
+        self.assertFalse(self.excluded("2-4 years of experience"))
+        self.assertFalse(self.excluded("2-6 years of experience"))
+        self.assertFalse(self.excluded("2 \u00e0 4 ans d'exp\u00e9rience"))
+        self.assertTrue(self.excluded("4-6 years of experience"))
         self.assertFalse(self.excluded("1-3 years of experience"))
         self.assertFalse(self.excluded("0 to 3 years of experience"))
 

@@ -120,7 +120,11 @@ class IngestOutageTests(unittest.TestCase):
         self.assertEqual(self.db.get_job(j.job_id).is_open, True)
         self.assertEqual(self.db.conn.execute("SELECT missed_runs FROM jobs").fetchone()[0], 0)
         self.assertEqual(self.db.get_company("a").link_status, LinkStatus.OK)
-        self.assertEqual(self.db.last_fetch_summary(), None)  # nothing real happened: no row of zeros
+        self.assertEqual(self.db.last_fetch_summary(scope="all"), None)  # nothing real happened: never a "last full check"
+        aborted = self.db.last_fetch_summary()
+        self.assertEqual((aborted["scope"], aborted["attempted"]), ("aborted", 0))
+        rows = self.db.conn.execute("SELECT status, kind FROM fetch_company_results WHERE run_id = ?", (aborted["id"],)).fetchall()
+        self.assertEqual(sorted(tuple(r) for r in rows), [("not_checked", "retry")] * 4)  # every company is named
         self.assertTrue(any("NETWORK OUTAGE" in x for x in rep.summary_lines()))
 
     def test_run_is_aborted_when_most_of_the_first_attempts_fail_on_the_network(self):

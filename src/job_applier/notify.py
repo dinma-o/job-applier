@@ -334,3 +334,38 @@ def web_alert(settings, company: str, action: str, path: str, key: str, *, runne
     except Exception as e:  # noqa: BLE001
         log.warning("iphone web alert failed: %s", type(e).__name__)
         return None
+
+
+def unchecked_alert(settings, db, *, runner: Callable[..., Any] = subprocess.run, now: datetime | None = None) -> Result | None:
+    """One reminder when a run left companies unread. Only when notifications are already on ([notify] enabled and
+    iphone = "reminders"); respects quiet hours and sends at most once per run. Never raises; None = nothing sent."""
+    try:
+        cfg = settings.notify
+        if not cfg.enabled or cfg.iphone != "reminders":
+            return None
+        from . import checks
+
+        st = checks.status(db)
+        if st["state"] not in ("amber", "red") or not st["unread"]:
+            return None
+        now = now or datetime.now(timezone.utc)
+        local = now.astimezone() if now.tzinfo else now
+        if in_quiet_hours(cfg.quiet_hours, local):
+            return None
+        key = f"unchecked-{st['run_id']}"
+        state = load_state(settings)
+        if key in state["sent"]:
+            return None
+        n = st["unread"]
+        text = (f"The check stopped early: {n} companies weren't checked" if st["state"] == "red"
+                else f"{n} companies weren't checked" + (f" ({st['link_n']} need a new link)" if st["link_n"] else ""))
+        base = (getattr(settings.web, "app_url", "") or "").rstrip("/")
+        body = clean(text, 100) + ("\n" + base + "/needs#unchecked" if base.startswith("https://") else "")
+        res = reminders("Job applier: needs you", body, list_name=cfg.reminders_list, runner=runner)
+        if res.ok:
+            state["sent"][key] = now.replace(microsecond=0).isoformat()
+            save_state(settings, state)
+        return res
+    except Exception as e:  # noqa: BLE001
+        log.warning("unchecked-companies alert failed: %s", type(e).__name__)
+        return None

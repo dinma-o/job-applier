@@ -1228,7 +1228,7 @@ class LoginConfig:
     phone: str = ""
     auto_create: bool = False  # D44 reversed: create the account, tick required terms, press Create (needs allowed)
     allowed: bool = True
-    max_new_per_day: int = 30
+    max_new_per_day: int = 10
 
 
 @dataclass

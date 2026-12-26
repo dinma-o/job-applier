@@ -136,15 +136,25 @@ def is_selected_mode(settings: Settings) -> bool:
 _DONE_QUEUE = ("ready_to_review", "submitted", "held", "skipped")
 
 
+def maybe_confirm_message(state: JobState) -> str:
+    """The question shown before a Maybe role is queued (the rules could not judge it yet)."""
+    from .filter import maybe_reason
+    why = (maybe_reason(state.filter_reason) or "not confirmed yet").lower()
+    return f"The rules couldn't confirm this yet ({why}). Tailor and apply anyway?"
+
+
 def selection_refusal(db: Database, state: JobState | None, criteria: Criteria | None = None,
-                      max_years: int = 0) -> str:
+                      max_years: int = 0, *, forced: bool = False) -> str:
     """Why a picked job cannot be tailored now ('' = fine). The rule filter, the seniority gate and the years
-    rule are asked again at pick time and again when the worker starts it."""
+    rule are asked again at pick time and again when the worker starts it. ``forced``: the owner confirmed a
+    Maybe (provisional) role; that one refusal is lifted, every other rule still applies."""
     from .filter import _first_match, exceeds, required_years_info, rule_block
 
     if state is None or not state.is_open:
         return "the posting is closed or gone"
-    if state.stage not in ELIGIBLE_STAGES:
+    if state.stage == Stage.PROVISIONAL and not forced:
+        return maybe_confirm_message(state)
+    if state.stage not in ELIGIBLE_STAGES and not (forced and state.stage == Stage.PROVISIONAL):
         return f"it no longer passes the filter (stage {state.stage.value})"
     job = state.job
     if not job.description_text.strip():
@@ -171,7 +181,7 @@ def _select_picked(db: Database, settings: Settings, *, limit: int, criteria: Cr
     sel = Selection(pace=pace(db, settings))
     for row in db.list_selections(["selected"]):
         state = db.get_job(row["job_id"])
-        why = selection_refusal(db, state, criteria, max_years)
+        why = selection_refusal(db, state, criteria, max_years, forced=bool(row["forced_reason"]))
         if why:
             db.set_selection(row["job_id"], "failed", f"refused: {why}")
             sel.refused.append((row["job_id"], why))

@@ -341,7 +341,7 @@ class RenderServiceTests(unittest.TestCase):
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
-        svc = RenderService(workers=2).start()
+        svc = RenderService(workers=2, allow_private=True).start()
         self.addCleanup(svc.close)
         urls = [f"http://127.0.0.1:{srv.server_port}/p{i}" for i in range(6)]
         with ThreadPoolExecutor(4) as pool:

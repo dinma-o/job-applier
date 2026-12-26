@@ -81,13 +81,35 @@ class PairingTests(unittest.TestCase):
             _, token = store.add("iPhone Safari")
             self.assertEqual(stat.S_IMODE(os.stat(store.path).st_mode), 0o600)
             self.assertNotIn(token, store.path.read_text())
-            clock[0] = NOW + timedelta(days=20)
+            clock[0] = NOW + timedelta(days=10)
             self.assertIsNotNone(store.lookup(token))  # renews last_seen
-            clock[0] = NOW + timedelta(days=45)
-            self.assertIsNotNone(store.lookup(token))  # 25 days since the renewal
-            clock[0] = NOW + timedelta(days=80)
-            self.assertIsNone(store.lookup(token))  # idle for more than 30 days
+            clock[0] = NOW + timedelta(days=20)
+            self.assertIsNotNone(store.lookup(token))  # 10 days since the renewal
+            clock[0] = NOW + timedelta(days=40)
+            self.assertIsNone(store.lookup(token))  # idle for more than 14 days
             self.assertIsNone(store.lookup("x" * 64))
+
+    def test_absolute_limit_since_pairing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            clock = [NOW]
+            store = auth.DeviceStore(d, now=lambda: clock[0])
+            _, token = store.add("iPhone Safari")
+            for day in range(10, 90, 10):  # used every 10 days: always renewed
+                clock[0] = NOW + timedelta(days=day)
+                store._last_write.clear()  # the test clock jumps; real renewals are throttled to one write a minute
+                self.assertIsNotNone(store.lookup(token), day)
+            clock[0] = NOW + timedelta(days=91)
+            self.assertIsNone(store.lookup(token))  # 90 days after pairing, even though used 11 days ago
+
+    def test_revoke_all_refuses_every_token(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            store = auth.DeviceStore(d, now=lambda: NOW)
+            tokens = [store.add(f"d{i}")[1] for i in range(3)]
+            self.assertEqual(store.revoke_all(), 3)
+            self.assertEqual(store.list(), [])
+            self.assertTrue(all(store.lookup(t) is None for t in tokens))
 
     def test_revoke(self):
         import tempfile
@@ -145,7 +167,7 @@ class FlowTests(WebBase):
         code = self.app.pairing.new_code()
         _, hd, _ = self.request("POST", "/pair", form={"code": code}, headers={"User-Agent": "Mozilla/5.0 (iPhone) Safari"})
         c = hd["set-cookie"]
-        for flag in ("HttpOnly", "SameSite=Strict", "Path=/", f"Max-Age={30 * 86400}"):
+        for flag in ("HttpOnly", "SameSite=Strict", "Path=/", f"Max-Age={14 * 86400}"):
             self.assertIn(flag, c)
         self.assertNotIn("Secure", c)
         code = self.app.pairing.new_code()
@@ -156,7 +178,7 @@ class FlowTests(WebBase):
     def test_cookie_renewed_on_use(self):
         token, _ = self.pair()
         _, hd, _ = self.request("GET", "/queue", cookie=token)
-        self.assertIn(f"Max-Age={30 * 86400}", hd["set-cookie"])
+        self.assertIn(f"Max-Age={14 * 86400}", hd["set-cookie"])
 
     def test_csrf_required_on_post(self):
         token, csrf = self.pair()

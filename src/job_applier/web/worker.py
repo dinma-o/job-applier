@@ -24,7 +24,7 @@ from typing import Any, Callable
 from ..apply import handoff as handoff_mod
 from ..config import Settings
 from ..db import Database
-from . import plain, review
+from . import guard, plain, review
 
 log = logging.getLogger("job_applier.web")
 
@@ -35,6 +35,7 @@ Process = Callable[..., tuple[str, str]]
 _QUEUE_TO_SELECTION = {"needs_human": "needs_you", "ready_to_review": "ready_to_review", "submitted": "submitted",
                        "skipped": "skipped", "held": "held", "failed": "failed"}
 _STATUS_OK = frozenset(_QUEUE_TO_SELECTION.values())
+RELOADED = "The form was reloaded \u2014 please review it again"
 KEYS = {"Enter": "Enter", "Tab": "Tab", "Backspace": "Backspace"}
 SCROLL = {"ScrollUp": -500, "ScrollDown": 500}
 MAX_TYPE = 500
@@ -97,8 +98,12 @@ class Worker:
         self.parked: dict[str, Any] = {}  # job_id -> Parked (page kept open at review)
         self.held: list[Any] = []  # pages left open on purpose after Hold
         self.waiting: dict[str, WebHandoff] = {}  # job_id -> the hand-off currently waiting
+        self.baselines: dict[str, Any] = {}  # job_id -> guard.Baseline of the parked page as the owner reviewed it
+        self.acks: dict[str, list[str]] = {}  # job_id -> ids of the risky answers ticked "I checked this"
         self.decisions: dict[str, tuple[str, bool]] = {}  # job_id -> ("submit", ack): a typed confirmation, used once
         self.reopen: list[str] = []
+        self.plan_hashes: dict[str, str] = {}  # job_id -> hash of the plan the review page showed the owner
+        self.reloaded: set[str] = set()  # jobs whose form was reopened and re-filled: the owner must review again
         self.frames: dict[str, tuple[float, bytes]] = {}
         self.db: Database | None = None
         self._stopping = False
@@ -261,7 +266,7 @@ class Worker:
             status = "failed"
         if status == "ready_to_review":
             if reopen and job_id in self.parked:
-                message = "Some required fields are still empty; check them in the live view"
+                message = RELOADED
             elif job_id in self.parked:
                 message = "Filled; waiting for your review"
             else:
@@ -324,9 +329,17 @@ class Worker:
             opened = reopen or len(self.parked) < max(0, self.settings.web.max_open_reviews)
             if folder is not None:
                 review.write_state(folder, {"required_empty": empty, "open": opened})
+            self.baselines[job_id] = guard.capture(parked)
+            try:
+                self.plan_hashes[job_id] = review.plan_hash(review.load_plan_checked(self.settings, job_id))
+            except review.PlanUnavailable:
+                self.plan_hashes.pop(job_id, None)  # no plan: Submit is refused (fail closed)
             if reopen:
-                if self.approve(job_id) == "submit" and not self._recheck(parked):
-                    return "submit"
+                # The form was reloaded and re-filled, so it is not the page the owner reviewed. Never submit
+                # in this step: park it again, drop every tick, and ask for a fresh review.
+                self.acks.pop(job_id, None)
+                self.decisions.pop(job_id, None)
+                self.reloaded.add(job_id)
                 parked.keep = True  # the owner's attention is needed: keep it open whatever the cap
                 self.parked[job_id] = parked
                 return None
@@ -402,17 +415,43 @@ class Worker:
         jid = cmd.job_id
         if db is None:
             return {"ok": False, "message": "worker not running"}
+        if cmd.kind == "recheck":
+            return self._refresh(jid)
         if cmd.kind == "submit":
             ack = bool(cmd.args.get("ack"))
-            self.decisions[jid] = ("submit", ack)  # the server has checked the typed word and the state
+            acks = [str(x) for x in (cmd.args.get("acks") or [])]
+            try:
+                plan = review.load_plan_checked(self.settings, jid)
+            except review.PlanUnavailable:
+                return {"ok": False, "message": review.PLAN_UNAVAILABLE}
+            seen, now = str(cmd.args.get("plan") or ""), review.plan_hash(plan)
+            if not seen or seen != now or (jid in self.plan_hashes and self.plan_hashes[jid] != now):
+                self.reloaded.discard(jid)
+                return {"ok": False, "message": "The answers changed since this page was shown. Reload the page and review them again."}
+            missing = review.unacknowledged(self.settings, jid, acks, plan)  # the server's own check, whatever the page sent
+            if missing:
+                return {"ok": False, "message": "Tick 'I checked this' for every answer that is not from your profile or saved answers: "
+                        + ", ".join(plain.scrub(x, 60) for x in missing[:6]) + ("..." if len(missing) > 6 else "") + "."}
+            if not guard.posting_open(db, jid):
+                return {"ok": False, "message": "This posting is no longer open on the company's board. Skip it, or check the site yourself."}
+            live = self.parked.get(jid)
+            if live is not None:
+                problems = guard.verify(live, self.baselines.get(jid), max_age_hours=self.settings.web.max_review_age_hours)
+                if problems:
+                    db.set_selection(jid, "ready_to_review", plain.scrub(problems[0], 200))
+                    return {"ok": False, "refresh": True, "message": " ".join(problems)}
             parked = self.parked.get(jid)
-            if parked is None:  # a closed review: reopen it through the normal fill path, then submit there
+            if parked is None:
+                # A closed review: reopen and re-fill it, but do NOT submit in this step. The rebuilt page is not
+                # the one the owner reviewed, so they review it again and type submit again.
                 if db.get_selection(jid) is None:
                     db.select_job(jid)
-                db.set_selection(jid, "filling", "reopening to submit")
+                db.set_selection(jid, "filling", "reopening the form")
                 self.reopen.append(jid)
                 self.commands.put("start")
-                return {"ok": True, "message": "Reopening the application to submit it."}
+                return {"ok": True, "message": "Reopening the form. It will be re-filled; review it again and type submit again."}
+            self.acks[jid] = acks
+            self.decisions[jid] = ("submit", ack)  # the server has checked the typed word and the state
             if self.approve(jid) != "submit":
                 return {"ok": False, "message": "Not confirmed."}
             empty = [] if ack else self._recheck(parked)
@@ -422,6 +461,10 @@ class Worker:
             db.set_selection(jid, "filling", "submitting")
             status, message = self.backend.submit(jid, parked) if self.backend is not None else ("failed", "no backend")
             self.parked.pop(jid, None)
+            self.baselines.pop(jid, None)
+            self.acks.pop(jid, None)
+            self.plan_hashes.pop(jid, None)
+            self.reloaded.discard(jid)
             self._close(parked.page)
             self.frames.pop(jid, None)
             db.set_selection(jid, status if status in _STATUS_OK else "failed", plain.scrub(message, 300))
@@ -429,6 +472,10 @@ class Worker:
         if cmd.kind in ("hold", "skip"):
             from ..models import QueueStatus
             parked = self.parked.pop(jid, None)
+            self.baselines.pop(jid, None)
+            self.acks.pop(jid, None)
+            self.plan_hashes.pop(jid, None)
+            self.reloaded.discard(jid)
             if cmd.kind == "hold":
                 if parked is not None:
                     self.held.append(parked.page)  # left open on purpose: you finish it by hand on the Mac
@@ -442,6 +489,71 @@ class Worker:
             self.frames.pop(jid, None)
             return {"ok": True, "message": "Held." if cmd.kind == "hold" else "Skipped."}
         return {"ok": False, "message": "unknown command"}
+
+    def _refresh(self, jid: str) -> dict:
+        """Refresh and re-check: re-read the parked page and make it the new baseline, telling the owner what moved."""
+        parked = self.parked.get(jid)
+        if parked is None:
+            return {"ok": False, "message": "This review is closed. Press Submit to reopen it; it is re-filled and you review it again."}
+        base = self.baselines.get(jid)
+        cur = guard.capture(parked)
+        if base is not None and (cur.url != base.url or (base.title and cur.title != base.title)):
+            return {"ok": False, "message": "The page moved to a different address or title. Hold this job and reopen it."}
+        diff = [] if base is None else guard.verify(parked, base, max_age_hours=0)
+        labels = self._apply_changes(jid, parked, base, cur)
+        self.baselines[jid] = cur
+        if labels:
+            diff = diff or ["These fields differ from what you reviewed: " + ", ".join(labels[:8]) + "."]
+        msg = "Re-checked. " + (" ".join(diff).replace(guard.REFRESH_HINT, "").strip() + " They are marked on the page and need a new tick. Look at them, then submit again." if diff
+                                 else "Nothing changed. You can submit.")
+        return {"ok": True, "message": msg, "changed": labels}
+
+    def _apply_changes(self, jid: str, parked, base, cur) -> list[str]:
+        """Write what the owner changed on the page back into the saved plan (a new value is a new answer, so its
+        old tick no longer counts) and remember which rows moved so the Review page can highlight them."""
+        if base is None:
+            return []
+        keys = [k for k in guard.changed_keys(base, cur)]
+        if not keys:
+            return []
+        labels = sorted({base.labels.get(k) or cur.labels.get(k) or "a field" for k in keys})
+        try:
+            plan = review.load_plan_checked(self.settings, jid)
+        except review.PlanUnavailable:
+            self.plan_hashes.pop(jid, None)
+            return labels
+        raw = guard.read_raw(parked)
+        moved = False
+        for k in keys:
+            sel, val = k.removeprefix(guard.STATE_PREFIX), raw.get(k)
+            hit = next((f for f in plan.fills if f.selector == sel), None)
+            if hit is None:
+                m = next((f for f in plan.manual if f.selector == sel), None)
+                if m is None:
+                    continue
+                plan.manual.remove(m)
+                plan.fills.append(m)
+                hit = m
+            if val is not None:
+                if hit.kind == "checkbox":
+                    val = "Yes" if "1" in val else "No"
+                elif hit.kind == "file":
+                    val = val or "(no file)"
+                hit.value = val
+            hit.source, hit.needs_review = "manual", True
+            hit.note = (hit.note + "; " if hit.note else "") + "changed after you reviewed it"
+            moved = True
+        if moved:
+            from ..apply import session
+            session.save_plan(plan, self.settings)
+            self.plan_hashes[jid] = review.plan_hash(plan)
+        st = self.db.get_job(jid) if self.db is not None else None
+        if st is not None:
+            folder = review.packet_folder(self.settings, st, self._company(self.db, jid))
+            state = review.read_state(folder)
+            state["changed"] = labels
+            review.write_state(folder, state)
+        return labels
 
     @staticmethod
     def _closed(page) -> bool:
@@ -513,8 +625,10 @@ class RealBackend:
         ctx = self._ctx()
         st = ctx.db.get_job(job_id)
         criteria = ctx.criteria()
+        sel = ctx.db.get_selection(job_id)
+        forced = bool(sel is not None and sel["forced_reason"])  # a Maybe role the owner confirmed
         why = None if hooks.reopen else tailor_queue.selection_refusal(
-            ctx.db, st, criteria, getattr(criteria, "max_required_years", 0))
+            ctx.db, st, criteria, getattr(criteria, "max_required_years", 0), forced=forced)
         if why:
             return "failed", f"refused: {why}"
         llm = ctx.llm("packet")
@@ -559,7 +673,7 @@ class RealBackend:
         if result.status == "submitted":
             prepared = aa.load_prepared(ctx.db, st, ctx.settings, ctx.profile())
             if prepared is not None:
-                aa.record_applied(ctx.db, st, prepared, "submitted from the web app")
+                aa.record_applied(ctx.db, st, prepared, "submitted from the web app", ctx.settings.web.followup_days)
             q(QueueStatus.SUBMITTED)
             return "submitted", f"Submitted to {plain.clean_company(name)}"
         if result.status == "submit_unconfirmed":

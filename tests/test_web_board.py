@@ -47,9 +47,9 @@ class BoardTests(WebBase):
         low = self.add_job("Test Engineer", desc="0-2 years of experience.")
         rows, d = board.board_rows(self.db, self.criteria)
         refs = {r["job_id"] for r in rows}
-        for j in (five, ten, rng):
+        for j in (five, ten):
             self.assertNotIn(j.job_id, refs)
-        for j in (mini, low):
+        for j in (mini, low, rng):  # "2-4 years" counts by its minimum (2)
             self.assertIn(j.job_id, refs)
         self.assertEqual(len(dashboard.collect(self.db, criteria=self.criteria)["counted_roles"]), len(rows))
 

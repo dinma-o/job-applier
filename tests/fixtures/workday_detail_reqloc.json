@@ -1,0 +1,12 @@
+{
+ "jobPostingInfo": {
+  "id": "bb22",
+  "title": "Developer",
+  "jobDescription": "<p>Write Python.</p>",
+  "location": "",
+  "additionalLocations": [],
+  "jobReqId": "R2000",
+  "jobRequisitionLocation": {"descriptor": "Kitchener, Ontario", "country": {"descriptor": "Canada"}},
+  "externalUrl": "https://acme.wd5.myworkdayjobs.com/Careers/job/x/Developer_R2000"
+ }
+}

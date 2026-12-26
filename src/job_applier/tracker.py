@@ -15,7 +15,7 @@ from .models import AppStatus, Application, Criteria, JobState, Stage
 
 log = logging.getLogger(__name__)
 
-_ACTIVE_STATUSES = (AppStatus.APPLIED, AppStatus.SCREEN, AppStatus.INTERVIEW)
+_ACTIVE_STATUSES = (AppStatus.APPLIED, AppStatus.SCREEN, AppStatus.ASSESSMENT, AppStatus.INTERVIEW)
 
 
 def _parse_date(value: str) -> _date:

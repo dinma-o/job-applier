@@ -280,6 +280,7 @@ class AppStatus(StrEnum):
     DRAFT = "draft"  # packet ready, not submitted
     APPLIED = "applied"
     SCREEN = "screen"
+    ASSESSMENT = "assessment"  # online assessment
     INTERVIEW = "interview"
     OFFER = "offer"
     REJECTED = "rejected"

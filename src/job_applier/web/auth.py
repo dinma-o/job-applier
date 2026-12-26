@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Callable
 
 COOKIE = "ja_session"
-SESSION_DAYS = 30
+SESSION_DAYS = 14  # idle lifetime: renewed every time the device is used
+MAX_SESSION_DAYS = 90  # absolute limit since pairing, however often it is used
 CODE_MINUTES = 10
 MAX_ATTEMPTS = 5
 ATTEMPT_WINDOW = 600  # seconds
@@ -197,6 +198,15 @@ class DeviceStore:
                         return None
                     if self.now() - seen > timedelta(days=SESSION_DAYS):
                         return None
+                    if not d.get("created_at"):  # an old record: start its 90-day clock now, once
+                        d["created_at"] = _iso(self.now())
+                        self._save(devices)
+                    try:
+                        paired = datetime.fromisoformat(d["created_at"])
+                    except ValueError:
+                        return None
+                    if self.now() - paired > timedelta(days=MAX_SESSION_DAYS):
+                        return None
                     mono = time.monotonic()
                     if mono - self._last_write.get(d["id"], -1e9) >= _RENEW_EVERY:
                         d["last_seen"] = _iso(self.now())
@@ -223,7 +233,19 @@ class DeviceStore:
         with self._lock:
             n = len(self._load())
             self._save([])
+            self._last_write.clear()
+            try:  # a code that was already shown must not pair a new device after "sign out everywhere"
+                (self.path.parent / "web_pairing.json").unlink()
+            except OSError:
+                pass
             return n
+
+
+def revoke_all_devices(data_dir: Path | str, who: str = "cli") -> int:
+    """Sign out every paired device at once (the session cookies stop working on their next request) and log it."""
+    n = DeviceStore(data_dir).revoke_all()
+    AuditLog(data_dir).write(who, "revoke_all", str(n))
+    return n
 
 
 def csrf_for(token: str) -> str:
@@ -238,10 +260,18 @@ def cookie_header(token: str, *, secure: bool) -> str:
     return "; ".join(parts)
 
 
+def clear_cookie_header(*, secure: bool) -> str:
+    parts = [f"{COOKIE}=", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=0"]
+    if secure:
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
 # ------------------------------------------------------------------ audit log
 
-_ACTIONS = frozenset({"pair", "pair_fail", "pair_locked", "select", "unselect", "start", "continue", "skip", "submit",
-                      "hold", "revoke", "cancel", "live_click", "live_type", "live_key"})
+_ACTIONS = frozenset({"pair", "pair_fail", "pair_locked", "select", "select_forced", "unselect", "start", "continue", "skip", "submit",
+                      "hold", "revoke", "cancel", "live_click", "live_type", "live_key", "check_start", "check_stop",
+                      "check_fixlink", "check_exit", "recheck", "revoke_all", "stage"})
 _SAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 

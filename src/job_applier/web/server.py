@@ -6,17 +6,18 @@ import json
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .. import config, manual_only
+from .. import checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
-from . import auth, board, plain, review, views
+from . import auth, board, outcomes, plain, review, views
 
 log = logging.getLogger("job_applier.web")
 
@@ -47,6 +48,9 @@ class App:
     limiter: auth.PairLimiter = field(default_factory=auth.PairLimiter)
     audit: auth.AuditLog = field(default=None)  # type: ignore[assignment]
     criteria_loader: object = None
+    prober: object = None  # tries a pasted careers link (checks.probe_link by default); tests swap in a fake
+    probes: dict = field(default_factory=dict)  # test id -> {"state", "ok", "found", "at"}; pruned after an hour
+    probe_slots: object = field(default_factory=lambda: threading.BoundedSemaphore(2))  # at most 2 link tests at once
 
     def __post_init__(self):
         self.pairing = self.pairing or auth.Pairing(self.data_dir)
@@ -307,12 +311,25 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 db.close()
             return self._json(200, {"status": {r: [s, m] for r, (s, m) in by_ref.items()}}, self.cookie)
+        if path == "/api/checks/test-link":
+            q = parse_qs(urlsplit(self.path).query)
+            res = app.probes.get((q.get("id") or [""])[0])
+            return self._json(200 if res else 404, res or {"error": "no such test"}, self.cookie)
+        if path == "/api/checks/status":
+            db = app.db()
+            try:
+                return self._json(200, self._checks_json(board.checks_view(db, app.data_dir)), self.cookie)
+            finally:
+                db.close()
         db = app.db()
         try:
             needs = self._needs(db)
-            cn = board.counts(db, len(needs))
+            ch = board.checks_view(db, app.data_dir)
+            cn = board.counts(db, len(needs) + ch["link_n"])  # applications waiting on you + companies needing a new link
             cn["worker"] = worker
+            cn["checks"] = ch
             if path == "/":
+                cn["followups_due"] = sum(1 for r in outcomes.list_applications(db) if r["due"])
                 crit = app.criteria()
                 rows, d = board.board_rows(db, crit)
                 try:
@@ -331,6 +348,11 @@ class Handler(BaseHTTPRequestHandler):
                 return page(views.queue_page(board.queue_rows(db), csrf=csrf, worker=worker, counts=cn))
             if path == "/needs":
                 return page(views.needs_page(needs, csrf=csrf, counts=cn))
+            if path == "/applied":
+                return page(views.layout("Applied", outcomes.applied_fragment(outcomes.list_applications(db)), csrf=csrf, counts=cn,
+                                         scripts=("applied.js",), active="/applied"))
+            if path == "/devices":
+                return page(views.devices_page(app.devices.list(), dev.id, csrf=csrf, counts=cn))
             if path == "/review":
                 return page(views.review_page(board.review_rows(db), csrf=csrf, counts=cn))
             m = re.fullmatch(r"/live/([0-9a-f]{8})", path)
@@ -374,6 +396,15 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             db.close()
         page(views.error_page("Not found", "No such page."), 404)
+
+    @staticmethod
+    def _checks_json(ch: dict) -> dict:
+        run = ch.get("running")
+        return {"state": ch["state"], "unread": ch["unread"], "retry_n": ch["retry_n"], "link_n": ch["link_n"],
+                "running": bool(run), "starting": bool(run and run["starting"]),
+                "stopping": bool(run and run["stopping"]), "source": run["source"] if run else "",
+                "done": run["done"] if run else 0, "total": run["total"] if run else 0, "new": run["new"] if run else 0,
+                "battery": ch.get("battery")}
 
     def _company_name(self, db: Database, st) -> str:
         c = db.get_company(st.job.company_id)
@@ -476,9 +507,10 @@ class Handler(BaseHTTPRequestHandler):
         db = app.db()
         try:
             if path in ("/api/select", "/api/start"):
-                accepted, refused = board.select_refs(db, app.settings, app.criteria(), refs)
+                force = [r for r in body.get("force", []) if isinstance(r, str)][:500] if isinstance(body.get("force"), list) else []
+                accepted, refused = board.select_refs(db, app.settings, app.criteria(), refs, force)
                 for r in accepted:
-                    app.audit.write(dev.id, "select", r)
+                    app.audit.write(dev.id, "select_forced" if r in force else "select", r)
                 out = {"accepted": accepted, "refused": refused}
                 if path == "/api/start":
                     app.audit.write(dev.id, "start", f"{len(accepted)}")
@@ -487,15 +519,26 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         out["note"] = "viewing only: the worker is off, so nothing will run"
                 return self._json(200, out, self.cookie)
+            if path.startswith("/api/checks/"):
+                return self._checks_post(db, path, body)
             if path == "/api/unselect":
                 done, refused = board.unselect_refs(db, refs)
                 for r in done:
                     app.audit.write(dev.id, "unselect", r)
                 return self._json(200, {"cancelled": done, "refused": refused}, self.cookie)
+            m = re.fullmatch(r"/api/applied/([0-9a-f]{8})/stage", path)
+            if m:
+                status, out = outcomes.handle_stage_post(db, m.group(1), body, followup_days=app.settings.web.followup_days)
+                if out.get("ok"):
+                    app.audit.write(dev.id, "stage", m.group(1))
+                return self._json(status, out, self.cookie)
+            if path == "/api/devices/revoke-all":
+                n = auth.revoke_all_devices(app.data_dir, dev.id)
+                return self._json(200, {"ok": True, "revoked": n, "go": "/pair"}, auth.clear_cookie_header(secure=self._secure()))
             m = re.fullmatch(r"/api/live/([0-9a-f]{8})/(click|type|key)", path)
             if m:
                 return self._live_post(db, m.group(1), m.group(2), body)
-            m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip)", path)
+            m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip|recheck)", path)
             if m:
                 return self._review_post(db, m.group(1), m.group(2), body)
             if path in ("/api/continue", "/api/skip"):
@@ -520,6 +563,93 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             db.close()
         self._json(404, {"error": "no such endpoint"}, self.cookie)
+
+    def _checks_post(self, db: Database, path: str, body: dict) -> None:
+        app, dev = self.app, self.dev
+        if path == "/api/checks/stop":
+            ok, msg = checks.stop_running(app.data_dir)
+            app.audit.write(dev.id, "check_stop", "ok" if ok else "refused")
+            return self._json(200 if ok else 409, {"ok": ok, "message": msg}, self.cookie)
+        if path == "/api/checks/start":
+            mode = body.get("mode")
+            if mode not in ("quick", "daily", "retry", "resume", "full"):
+                return self._json(400, {"ok": False, "message": "unknown kind of check"}, self.cookie)
+            ids = None
+            if mode == "resume":
+                if not checks.unreached_ids(db):
+                    return self._json(409, {"ok": False, "message": "Every company was reached."}, self.cookie)
+            elif mode == "retry":
+                cooling = checks.cooling_ids(db)
+                asked = body.get("ids")
+                if isinstance(asked, list):
+                    ids = [i for i in dict.fromkeys(asked) if isinstance(i, str) and db.get_company(i)][:2000]
+                    if not ids:
+                        return self._json(400, {"ok": False, "message": "no such company"}, self.cookie)
+                    waiting = [cooling[i] for i in ids if i in cooling]
+                    ids = [i for i in ids if i not in cooling]
+                    if not ids:
+                        return self._json(409, {"ok": False, "message": f"Busy site. Retry after {waiting[0]}."}, self.cookie)
+                elif not checks.retry_ids(db):
+                    msg = f"Nothing to retry yet. Retry after {min(cooling.values())}." if cooling else "Nothing to retry."
+                    return self._json(409, {"ok": False, "message": msg}, self.cookie)
+            ok, msg = checks.start_check(app.settings, mode, ids)
+            app.audit.write(dev.id, "check_start", mode + (f":{len(ids)}" if ids else ""))
+            return self._json(200 if ok else 409, {"ok": ok, "message": msg}, self.cookie)
+        if path == "/api/checks/exit":
+            cid = body.get("company_id") if isinstance(body.get("company_id"), str) else ""
+            action = body.get("action") if isinstance(body.get("action"), str) else ""
+            ok, msg = checks.exit_company(db, app.settings, cid, action)
+            if ok:
+                app.audit.write(dev.id, "check_exit", f"{action}:{cid}")
+            return self._json(200 if ok else 400, {"ok": ok, "message": msg}, self.cookie)
+        if path == "/api/checks/test-link":
+            cid = body.get("company_id") if isinstance(body.get("company_id"), str) else ""
+            url = checks.clean_url(body.get("url") if isinstance(body.get("url"), str) else "")
+            if url is None or db.get_company(cid) is None or not checks.resolves_public(url):
+                return self._json(400, {"ok": False, "message": "That does not look like a web address."}, self.cookie)
+            checks.prune_probes(app.probes)
+            if not app.probe_slots.acquire(blocking=False):  # type: ignore[attr-defined]
+                return self._json(429, {"ok": False, "message": "Two links are already being tested. Wait a moment and try again."},
+                                  self.cookie)
+            tid = checks.secrets.token_hex(6)
+            app.probes[tid] = {"state": "running", "at": time.time()}
+            settings, data_dir = app.settings, app.data_dir
+            prober = app.prober or checks.probe_link
+
+            def work() -> None:
+                res: dict = {}
+                try:
+                    pdb = Database(data_dir / "jobs.db")
+                    try:
+                        res = prober(pdb, settings, cid, url)
+                    finally:
+                        pdb.close()
+                except Exception:  # noqa: BLE001 - a failed test is just "could not read"
+                    res = {}
+                finally:
+                    app.probe_slots.release()  # type: ignore[attr-defined]
+                app.probes[tid] = {"state": "done", "ok": bool(res.get("ok")), "found": int(res.get("found", 0)), "at": time.time()}
+
+            try:
+                threading.Thread(target=work, name="link-test", daemon=True).start()
+            except Exception:  # noqa: BLE001
+                app.probe_slots.release()  # type: ignore[attr-defined]
+                app.probes.pop(tid, None)
+                return self._json(500, {"ok": False, "message": "Could not start the test."}, self.cookie)
+            return self._json(200, {"ok": True, "id": tid}, self.cookie)
+        if path == "/api/checks/fix-link":
+            cid = body.get("company_id") if isinstance(body.get("company_id"), str) else ""
+            url = body.get("url") if isinstance(body.get("url"), str) else ""
+            ok, msg, sheet = checks.fix_link(db, app.settings, cid, url)
+            if not ok:
+                return self._json(400, {"ok": False, "message": msg}, self.cookie)
+            app.audit.write(dev.id, "check_fixlink", cid)
+            started, _ = checks.start_check(app.settings, "retry", [cid])
+            note = "Saved. Checking it now." if started else "Saved. It will be checked in the next check."
+            if not sheet:  # an .xlsx (or a sheet without that row) cannot be edited here
+                note = checks.SHEET_NOTE + (" Checking it now." if started else " It will be checked in the next check.")
+            return self._json(200, {"ok": True, "message": note, "started": started, "sheet": sheet}, self.cookie)
+        return self._json(404, {"error": "no such endpoint"}, self.cookie)
 
     def _live_post(self, db: Database, ref: str, kind: str, body: dict) -> None:
         app, dev, worker = self.app, self.dev, self.app.worker
@@ -565,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"ok": False, "message": "viewing only: the worker is off"}, self.cookie)
         key, _ = board.status_map(db).get(jid, (board.NEW, ""))
         parked = worker.has_parked(jid)  # type: ignore[attr-defined]
-        if not (key == "ready_to_review" or (key == "needs_you" and parked) or (action != "submit" and key == "held")):
+        if not (key == "ready_to_review" or (key == "needs_you" and parked) or (action not in ("submit", "recheck") and key == "held")):
             return self._json(409, {"ok": False, "message": "this job is not waiting for review"}, self.cookie)
         ack = False
         if action == "submit":
@@ -577,7 +707,12 @@ class Handler(BaseHTTPRequestHandler):
             if empty and not ack:
                 return self._json(409, {"ok": False, "message": "Required fields are still empty. Fill them in the live view and tick the box, or hold this job."}, self.cookie)
         app.audit.write(dev.id, action, ref + (":ack" if ack else ""))
-        res = worker.request(action, jid, wait=4.0, **({"ack": ack} if action == "submit" else {}))  # type: ignore[attr-defined]
+        extra: dict = {}
+        if action == "submit":
+            raw = body.get("acks")
+            extra = {"ack": ack, "acks": [x for x in raw if isinstance(x, str)][:200] if isinstance(raw, list) else [],
+                     "plan": body.get("plan") if isinstance(body.get("plan"), str) else ""}
+        res = worker.request(action, jid, wait=4.0, **extra)  # type: ignore[attr-defined]
         if res.get("busy"):  # queued behind another step: it will run, and the page shows the outcome
             return self._json(202, {"ok": True, "queued": True, "message": "Queued. The Mac will do it as soon as it is free."}, self.cookie)
         return self._json(200 if res.get("ok") else 409, {"ok": bool(res.get("ok")), "message": plain.scrub(res.get("message", ""), 300),

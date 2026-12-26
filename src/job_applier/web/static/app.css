@@ -237,3 +237,99 @@ body.solo{min-height:100vh;display:grid;place-items:center;padding:1rem}
 
 .runpill{display:inline-block;margin-top:6px;padding:3px 10px;border-radius:14px;background:#F3DDB0;color:#5A3A00;font-size:12px;font-weight:500;line-height:1.35}
 .runwarn{margin:8px 0 12px;font-size:13px;color:var(--mut)}
+
+/* ---- checks: banner, footer status, Check now popover/sheet, Needs-you company lists */
+.dotc{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.dotc.am{background:#F2B53C}.dotc.gr{background:#B9D48E}.dotc.rd{background:#F2806F}
+.ban{display:flex;align-items:center;gap:12px;border-radius:22px;padding:14px 16px;background:#F6C85F;color:#17161A;flex-wrap:wrap;margin:.2rem 0 .8rem}
+.ban.red{background:#F4A99C}
+.ban.info{background:#D6E3F5}
+.ban.info .ico{background:#2B4C7E}
+.ban .ico{width:34px;height:34px;border-radius:50%;background:#17161A;color:#fff;display:grid;place-items:center;font:700 18px var(--disp);flex:none}
+.ban .tx{flex:1 1 12rem;min-width:0}.ban .tx b{display:block;font:600 1.05rem/1.25 var(--disp)}
+.ban .tx span{font-size:13px;color:#3D3A35;display:block;margin-top:2px}
+.ban .bt{display:flex;gap:8px;flex:1 1 100%}.ban .bt>*{flex:1;justify-content:center}
+.ban .pill{background:#17161A;color:#fff;border-color:#17161A;padding:.6rem 1rem;font-size:14px}
+.ban .ghost{color:#17161A;border-color:#17161A;text-decoration:none;padding:.55rem 1rem}
+.chkcard{display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--side);color:#F4EFE6;border-radius:20px;padding:14px 16px;margin:0 0 1rem;flex-wrap:wrap}
+.chkcard .ct{display:grid;gap:2px;font-size:13px;color:#C9C3B8}.chkcard .ct b{color:#fff;font-size:15px}
+.chkcard .cardbtn{background:#fff;color:#17161A;border-color:#fff}
+.chkcard.running{display:grid}
+.prog{height:10px;border-radius:99px;background:#3a373d;overflow:hidden;margin:8px 0}
+.prog i{display:block;height:100%;background:#F2A7C8;border-radius:99px;transition:width .4s}
+.stop{width:100%;background:none;border:1.5px solid #EDE8DF;color:#fff;border-radius:99px;min-height:44px}
+.chkpop .warn,.foot .warn,.chkcard .warn{background:var(--y);color:#17161A;border-radius:14px;padding:9px 12px;font-size:12.5px;line-height:1.4;margin:6px 0;font-weight:400}
+.warn.pk{background:var(--p)!important}
+.chkscrim{position:fixed;inset:0;z-index:30;background:rgba(10,9,11,.5)}
+.chkpop{position:fixed;z-index:31;left:0;right:0;bottom:0;background:var(--panel);color:var(--ink);border-radius:26px 26px 0 0;padding:1.2rem 1.1rem calc(1.2rem + env(safe-area-inset-bottom));max-height:88vh;overflow:auto;font-size:13px}
+.chkpop h2{margin:0 0 .7rem;font-size:1.15rem}
+.opt{display:flex;align-items:center;gap:12px;background:var(--row);border-radius:18px;padding:12px;margin-bottom:8px;color:var(--ink)}
+.opt.rec{background:var(--y);color:#17161A}
+.opt .rt{flex:1;min-width:0}.opt .rt b{font-size:14px;display:block}.opt .rt span{display:block;margin-top:2px;font-size:12px;color:var(--mut)}
+.opt.rec .rt span{color:#3D3A35}
+.opt .pill{background:#17161A;color:#fff;border-color:#17161A}
+.foot .l1{display:block;color:var(--sidefg);font-size:13px}.foot .stl{margin-top:4px}
+.foot .mut2{margin-bottom:6px}
+.foot .cn{display:inline-block;margin-top:8px;background:none;border:0;min-height:44px;padding:0;color:#fff;font-size:13px;font-weight:600;text-decoration:underline;border-radius:6px}
+.sec{border-radius:26px;padding:18px 16px;background:var(--panel);color:#17161A;margin:0 0 16px;max-width:64rem;--mut:#5F5A52}
+.sec.pk{background:var(--p)}.sec.am2{background:#F8E3A3}
+.sh{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px}
+.sh h2{margin:0;font-size:1.2rem}.sh .pill{background:#17161A;color:#fff;border-color:#17161A;white-space:nowrap;flex:none}
+.sub2{font-size:13px;color:#3D3A35;margin:0 0 12px}
+.grp{margin-top:6px}.grp h3{font:600 15px var(--disp);margin:14px 2px 8px}.grp .sh h3{margin:0}
+.fx{display:flex;align-items:center;flex-wrap:wrap;gap:12px;background:rgba(255,255,255,.62);border-radius:18px;padding:10px 12px;margin-bottom:8px}
+.fx .rt b{display:block}.fx .rt span{display:block;font-size:12.5px;color:#4a463f}
+.fx .acts{display:flex;gap:6px;flex:none}
+.fx .ic2{width:36px;height:36px;border-radius:12px;background:#fff;display:grid;place-items:center;flex:none}
+.fx .open{background:#17161A;color:#fff;border-radius:99px;padding:.4rem .9rem;font-size:13px;min-height:44px;display:inline-flex;align-items:center;text-decoration:none}
+.fx .ghost{color:#17161A;border-color:#17161A}
+.fx .av{display:grid}
+.fixform{flex:1 1 100%;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.fixform[hidden]{display:none}
+.fixform input{flex:1 1 14rem;min-width:0;background:#fff;color:#17161A}
+.fixform .pill{background:#17161A;color:#fff}.fixmsg{flex:1 1 100%;font-size:12.5px}
+.cg{display:grid;grid-template-columns:minmax(0,1fr);gap:6px 10px}
+.cg>div{display:flex;align-items:center;gap:8px;background:rgba(255,255,255,.6);border-radius:14px;padding:4px 6px 4px 12px;min-width:0}
+.cg .n{flex:1;min-width:0}.cg .n b{font-size:13px;font-weight:600;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cg .n span{font-size:12px;color:#5F5A52;display:block}
+.tbtn{background:none;border:0;font-size:13px;font-weight:600;color:#17161A;text-decoration:underline;padding:8px 6px;min-height:44px;cursor:pointer;border-radius:8px}
+.cfilter{margin:.4rem 0 .8rem;background:#fff;border-color:transparent;color:#17161A}
+.cfilter input{color:#17161A}
+@media (max-width:899px){.clip>div[data-i]:nth-child(n+11){display:none}.clip.all>div{display:flex!important}}
+@media (min-width:900px){
+ .chkcard.mobonly{display:none}
+ .ban{padding:16px 20px;gap:16px;flex-wrap:nowrap;margin:0 0 .9rem}.ban .tx{flex:1}.ban .tx b{font-size:1.2rem}.ban .bt{flex:none}.ban .bt>*{flex:none}
+ .sec{padding:20px 22px}.cg{grid-template-columns:repeat(2,minmax(0,1fr))}.cg.clip{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .chkpop{left:48px;right:auto;bottom:130px;width:360px;border-radius:24px;box-shadow:0 14px 44px rgba(0,0,0,.28);max-height:none}
+ .chkscrim{background:transparent}
+ .side .foot{font-size:12px}
+}
+.exits{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:0 10px}.exits .tbtn{font-weight:500;font-size:12.5px;padding:8px 4px}
+.later{font-size:12px;color:#5F5A52;white-space:nowrap;padding-right:6px}
+.cg>div{min-height:52px}
+@media (max-width:899px){main{padding-bottom:calc(11rem + env(safe-area-inset-bottom))}}
+.fx{gap:2px 12px}
+
+.stagesel{font:inherit;padding:.5rem .7rem;border-radius:12px;border:1px solid var(--line,#c9c2b4);background:var(--panel);color:inherit;max-width:100%;min-height:44px}
+#applied .card{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:.8rem 1rem}
+#applied .qb{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 14rem}
+#ackpanel ul{list-style:none;padding:0;margin:.4rem 0}#ackpanel li{margin:.3rem 0}
+#ackpanel .chk{display:flex;gap:.5rem;align-items:flex-start;min-height:44px}
+#ackpanel input{margin-top:.25rem}
+#ackpanel .chk>span{min-width:0;overflow-wrap:anywhere}
+/* ---- Review plan table: each row becomes a stacked card on a phone (no sideways scroll, the reason is never cut off) */
+.plan tr.chg td{background:rgba(242,167,200,.45);box-shadow:inset 3px 0 0 var(--ring)}
+@media (max-width:640px){
+ .plan.stackable,.plan.stackable tbody{display:block;width:100%}
+ .plan.stackable thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+ .plan.stackable tr{display:block;padding:.6rem .7rem;border-bottom:1px solid var(--line)}
+ .plan.stackable tr:last-child{border-bottom:0}
+ .plan.stackable td{display:block;border:0;padding:.1rem 0;background:none!important;box-shadow:none!important;overflow-wrap:anywhere;word-break:break-word}
+ .plan.stackable td[data-th="Field"]{font-weight:600}
+ .plan.stackable td[data-th="Source"]{color:var(--mut);font-size:.85rem}
+ .plan.stackable td[data-th="Why check"]{font-size:.9rem;color:var(--warn);font-weight:500}
+ .plan.stackable td[data-th="Why check"]:empty{display:none}
+ .plan.stackable tr.rv,.plan.stackable tr.chg{background:rgba(245,217,122,.35)}
+ .plan.stackable tr.chg{background:rgba(242,167,200,.45);box-shadow:inset 3px 0 0 var(--ring)}
+ .scroll:has(.stackable){overflow-x:visible}
+}

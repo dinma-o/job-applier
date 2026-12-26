@@ -76,9 +76,26 @@ class ReviewBase(WebBase):
         self.w.start_batch()
         self.assertTrue(self.w.idle.wait(10))
 
+    def ticks(self, job):
+        """The ids the page would send after the owner ticked every 'I checked this' box."""
+        try:
+            return [i["id"] for i in review.ack_items(session.load_plan(self.settings, job.job_id))]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def plan_token(self, job):
+        """The plan hash the page would carry (data-plan) for the saved plan."""
+        try:
+            return review.plan_hash(session.load_plan(self.settings, job.job_id))
+        except Exception:  # noqa: BLE001
+            return ""
+
     def submit(self, job, body=None, csrf=True):
-        return self.api(f"/api/review/{board.job_ref(job.job_id)}/submit", body or {"confirm": "submit"}, self.token,
-                        self.csrf if csrf else None)
+        body = dict(body or {"confirm": "submit"})
+        body.setdefault("plan", self.plan_token(job))
+        if "acks" not in body and body.get("confirm") == "submit":
+            body["acks"] = self.ticks(job)
+        return self.api(f"/api/review/{board.job_ref(job.job_id)}/submit", body, self.token, self.csrf if csrf else None)
 
 
 class ReviewPageTests(ReviewBase):
@@ -240,6 +257,36 @@ class SubmitTests(ReviewBase):
         self.assertEqual(self.backend.submitted, [])
         self.assertEqual(self.api(f"/api/review/{ra}/hold", {}, self.token, None)[0], 403)
 
+    def test_server_forwards_acks_and_refuses_unticked_risky_answers(self):
+        j = self.ready()
+        self.assertTrue(self.ticks(j))
+        st, out = self.submit(j, {"confirm": "submit", "acks": []})
+        self.assertEqual(st, 409)
+        self.assertIn("I checked this", out["message"])
+        self.assertEqual(self.backend.submitted, [])
+        st, out = self.submit(j, {"confirm": "submit", "acks": "not-a-list"})
+        self.assertEqual(st, 409)
+        self.assertEqual(self.submit(j)[0], 200)
+        self.assertEqual(len(self.backend.submitted), 1)
+
+    def test_review_page_shows_ack_panel(self):
+        j = self.ready()
+        page = self.request("GET", f"/review/{board.job_ref(j.job_id)}", cookie=self.token)[2].decode()
+        self.assertIn('id="ackpanel"', page)
+        self.assertIn("data-ackid", page)
+
+    def test_recheck_route_needs_auth_and_csrf_and_calls_the_worker(self):
+        j = self.ready()
+        path = f"/api/review/{board.job_ref(j.job_id)}/recheck"
+        self.assertEqual(self.api(path, {}, None, None)[0], 401)
+        self.assertEqual(self.api(path, {}, self.token, None)[0], 403)
+        st, out = self.api(path, {}, self.token, self.csrf)
+        self.assertEqual(st, 200)
+        self.assertTrue(out["ok"])
+        self.assertIn("Re-checked", out["message"])
+        self.assertEqual(self.backend.submitted, [])
+        self.assertIn(j.job_id, self.w.parked)
+
     def test_alert_for_ready_to_review_links_to_the_review_page_only(self):
         j = self.ready()
         self.assertEqual(self.alerts[-1], ("Acme", "ready to review", f"/review/{board.job_ref(j.job_id)}"))
@@ -265,7 +312,7 @@ class ParkingTests(ReviewBase):
         self.assertEqual([self.db.get_selection(j.job_id)["status"] for j in jobs], ["ready_to_review"] * 3)
         self.assertFalse(review.read_state(export.job_folder(self.settings, jobs[1], "Acme"))["open"])
 
-    def test_submit_on_a_closed_one_reopens_through_the_fill_path(self):
+    def test_submit_on_a_closed_one_reopens_but_never_submits_in_that_step(self):
         jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
         for j in jobs:
             self.packet(j)
@@ -275,21 +322,59 @@ class ParkingTests(ReviewBase):
         self.assertEqual(self.reopened, [])
         st, out = self.submit(closed)
         self.assertEqual(st, 200)
-        self.assertTrue(wait_for(lambda: self.db.get_selection(closed.job_id)["status"] == "submitted"))
-        self.assertEqual(self.reopened, [closed.job_id])  # the fill ran again (reuse path) with the reopen flag
-        self.assertEqual(self.backend.submitted, [(closed.job_id, "job-applier-worker")])
-
-    def test_reopen_with_required_empty_does_not_submit(self):
-        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
-        self.run_jobs(*jobs)
-        closed = jobs[1]
-        self.required = {closed.job_id: ["Hybrid days"]}
-        self.backend.empty = ["Hybrid days"]
-        self.assertEqual(self.submit(closed)[0], 200)
         self.assertTrue(wait_for(lambda: closed.job_id in self.w.parked))
         self.assertTrue(wait_for(lambda: self.w.idle.is_set()))
+        self.assertEqual(self.reopened, [closed.job_id])  # the fill ran again (reuse path) with the reopen flag
+        self.assertEqual(self.backend.submitted, [])  # the owner has not seen this rebuilt page yet
+        sel = self.db.get_selection(closed.job_id)
+        self.assertEqual(sel["status"], "ready_to_review")
+        self.assertIn("The form was reloaded", sel["message"])
+        self.assertIn("review it again", sel["message"])
+        self.assertEqual(self.w.acks.get(closed.job_id), None)  # every tick was dropped
+        # a second, deliberate Submit on the reloaded page goes through
+        st, out = self.submit(closed)
+        self.assertEqual((st, out["ok"]), (200, True))
+        self.assertEqual(self.backend.submitted, [(closed.job_id, "job-applier-worker")])
+
+    def test_a_page_shown_before_the_reload_cannot_submit_the_rebuilt_plan(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
+        for j in jobs:
+            self.packet(j)
+        self.run_jobs(*jobs)
+        closed = jobs[1]
+        old = self.plan_token(closed)
+        self.assertEqual(self.submit(closed)[0], 200)  # reopen
+        self.assertTrue(wait_for(lambda: closed.job_id in self.w.parked and self.w.idle.is_set()))
+        plan = session.load_plan(self.settings, closed.job_id)
+        plan.fills[1].value = "5"  # the refill produced a different answer
+        session.save_plan(plan, self.settings)
+        st, out = self.submit(closed, {"confirm": "submit", "plan": old})
+        self.assertEqual(st, 409)
+        self.assertIn("answers changed", out["message"])
         self.assertEqual(self.backend.submitted, [])
-        self.assertIn("required fields", self.db.get_selection(closed.job_id)["message"])
+
+    def test_no_saved_plan_means_no_submit_closed_or_open(self):
+        jobs = [self.add_job(f"Engineer {i}") for i in range(2)]
+        self.run_jobs(*jobs)  # no packet, so no plan on disk
+        for j in jobs:
+            st, out = self.submit(j)
+            self.assertEqual(st, 409)
+            self.assertIn("could not be read", out["message"])
+        self.assertEqual(self.backend.submitted, [])
+        self.assertEqual(self.reopened, [])
+
+    def test_corrupt_plan_means_no_submit(self):
+        j = self.add_job()
+        self.packet(j)
+        self.run_jobs(j)
+        session.plan_path(self.settings, j.job_id).write_text("{not json")
+        st, out = self.submit(j, {"confirm": "submit", "plan": "x"})
+        self.assertEqual(st, 409)
+        self.assertIn("could not be read", out["message"])
+        self.assertEqual(self.backend.submitted, [])
+        page = self.request("GET", f"/review/{board.job_ref(j.job_id)}", cookie=self.token)[2].decode()
+        self.assertIn("could not be read", page)
+        self.assertRegex(page, r'id="submitbtn"[^>]*disabled')
 
 
 class HomeScreenTests(WebBase):

@@ -149,7 +149,7 @@ class AccountsSettings:
     2026-12-17): the tool creates the account, saves the generated password to the Keychain first and signs in later."""
     allowed: bool = True  # false = never touch sign-in or create-account forms
     auto_create: bool = True
-    max_new_per_day: int = 30  # safety brake: new-account attempts per rolling 24 h
+    max_new_per_day: int = 10  # safety brake: new-account attempts per rolling 24 h
 
 
 @dataclass
@@ -216,6 +216,8 @@ class WebSettings:
     app_url: str = ""  # your https://<mac>.<tailnet>.ts.net URL, used in alerts (optional)
     max_open_reviews: int = 3  # filled applications that may keep a browser page open while waiting for review
     worker: bool = True  # run the background worker (tailor + fill) inside ./run web
+    max_review_age_hours: float = 2.0  # a parked review older than this must be refreshed and re-checked before submit
+    followup_days: int = 7  # a submitted application gets a follow-up nudge this many days after it was applied
     greeting_name: str = ""  # shown as "Good morning, <name>"; set it in config/settings.local.toml (git-ignored)
 
 

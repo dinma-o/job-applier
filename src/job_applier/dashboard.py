@@ -22,7 +22,8 @@ from .db import SUSPECT_ZERO, Database
 from .digest import _score_of
 from .models import Criteria, Stage, Tier
 from .netcheck import SKIPPED_NOTE, is_outage_error, read_run_status
-from .pipeline.filter import TECH_PENDING_PREFIX, location_status, required_years, rule_block, stretch_flags
+from .pipeline.filter import (LEVEL_PENDING_PREFIX, TECH_PENDING_PREFIX, display_location, location_status, maybe_reason,
+                              required_years, rule_block, stretch_flags)
 from .textutil import clean_title
 from .tracker import due_followups
 
@@ -350,6 +351,25 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
     shared = {cid: {u: len(t) for u, t in per.items()} for cid, per in titles_at.items()}
     roles, lacking, unconfirmed = [], 0, []
     today = now.astimezone(timezone.utc).date()
+
+    def role_row(st, maybe: str) -> dict:
+        job = st.job
+        company = companies[job.company_id]
+        url, kind = _job_link(job, company, shared.get(job.company_id, {}))
+        req = required_years(job.title + "\n" + job.description_text)
+        closes = ""
+        if (c := re.match(r"\s*(\d{4}-\d{2}-\d{2})", job.closes_at or "")):
+            closes = c.group(1)
+        first = _parse(st.first_seen)
+        return {
+            "job_id": job.job_id, "company": cname(job.company_id), "company_id": job.company_id, "title": clean_title(job.title),
+            "url": url, "link": kind, "location": display_location(job), "posted": _posted_text(job.posted_at),
+            "years": req.display, "years_n": req.effective, "tier": st.tier.value if st.tier else "",
+            "pct": st.match_pct if st.tier else None, "rank": _tier_rank(st.tier),
+            "flags": stretch_flags(job), "closes": closes, "maybe": maybe,
+            "new": bool(start and first and first >= start), "state": st,
+        }
+
     for st in states:
         job = st.job
         status = location_status(job, criteria)
@@ -363,27 +383,28 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
             continue
         if rule_block(job, criteria):
             continue  # render-time guard: a stale stored stage never shows a job the title/years rule excludes
-        company = companies[job.company_id]
-        url, kind = _job_link(job, company, shared.get(job.company_id, {}))
-        req = required_years(job.title + "\n" + job.description_text)
-        closes = ""
-        if (c := re.match(r"\s*(\d{4}-\d{2}-\d{2})", job.closes_at or "")):
-            closes = c.group(1)
-        first = _parse(st.first_seen)
-        roles.append({
-            "job_id": job.job_id, "company": cname(job.company_id), "company_id": job.company_id, "title": clean_title(job.title),
-            "url": url, "link": kind, "location": job.location, "posted": _posted_text(job.posted_at),
-            "years": req.display, "years_n": req.effective, "tier": st.tier.value if st.tier else "",
-            "pct": st.match_pct if st.tier else None, "rank": _tier_rank(st.tier),
-            "flags": stretch_flags(job), "closes": closes,
-            "new": bool(start and first and first >= start), "state": st,
-        })
+        roles.append(role_row(st, ""))
     roles = _collapse_duplicates(roles, companies)
     roles.sort(key=lambda r: (r["rank"], -(r["pct"] or 0), r["company"].lower(), r["title"].lower()))
-    for st in db.list_jobs(stages=[Stage.PROVISIONAL]):
-        if st.filter_reason.startswith(TECH_PENDING_PREFIX):
-            continue  # waiting for a description, not for a location: not shown, not counted
+    provisional = db.list_jobs(stages=[Stage.PROVISIONAL])  # open jobs only
+    for st in provisional:
+        if st.filter_reason.startswith((TECH_PENDING_PREFIX, LEVEL_PENDING_PREFIX)):
+            continue  # waiting for a description, not for a location: listed under Maybe, not under Location unconfirmed
         unconfirmed.append(st)
+    # "Maybe": every provisional role (location not confirmed / waiting for the description) stays visible, never
+    # counted. Passed-filter roles whose location is still a placeholder belong here too.
+    maybe_states = [(st, maybe_reason(st.filter_reason) or "Location not confirmed yet") for st in provisional]
+    maybe_states += [(st, "Location not confirmed yet") for st in unconfirmed if st.stage != Stage.PROVISIONAL]
+    maybe, maybe_seen = [], set()
+    for st, why in maybe_states:
+        co = companies.get(st.job.company_id) or db.get_company(st.job.company_id)
+        companies.setdefault(st.job.company_id, co)
+        if st.job.job_id in maybe_seen or (co is not None and not co.active) or rule_block(st.job, criteria):
+            continue
+        maybe_seen.add(st.job.job_id)
+        maybe.append(role_row(st, why))
+    maybe = _collapse_duplicates(maybe, companies)
+    maybe.sort(key=lambda r: (r["company"].lower(), r["title"].lower()))
     seen: set[str] = set()
     pending = []
     for st in unconfirmed:
@@ -394,7 +415,7 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
         if co is not None and not co.active:
             continue
         pending.append({"company": cname(st.job.company_id), "title": clean_title(st.job.title),
-                        "location": st.job.location.strip() or "location n/a", "url": st.job.url or st.job.apply_url})
+                        "location": display_location(st.job).strip() or "location n/a", "url": st.job.url or st.job.apply_url})
     pending.sort(key=lambda r: (r["company"].lower(), r["title"].lower()))
     deadlines = []
     for r in roles:
@@ -407,7 +428,7 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
                 deadlines.append(r)
     deadlines.sort(key=lambda r: (r["closes"], r["company"].lower()))
     link_counts = {k: sum(1 for r in roles if r["link"] == k) for k in ("direct", "general", "none")}
-    return {"roles": roles, "lacking": lacking, "unconfirmed": pending, "deadlines": deadlines,
+    return {"roles": roles, "maybe": maybe, "lacking": lacking, "unconfirmed": pending, "deadlines": deadlines,
             "link_counts": link_counts, "no_link_roles": [f'{r["company"]}: {r["title"]}' for r in roles if r["link"] == "none"]}
 
 
@@ -794,6 +815,16 @@ def render(d: dict) -> str:
     else:
         body = '<p class="mut">None.</p>'
     out.append(_section(f"Location unconfirmed — not counted ({len(pend)})", body, "unconfirmed"))
+
+    # 6b. maybe (provisional roles that must never disappear)
+    mb = [p for p in d["counted_maybe"] if p["maybe"] != "Location not confirmed yet"]  # those sit in section 6
+    if mb:
+        body = ('<p class="mut">Not counted yet, but not dropped: they wait for the description.</p><ul>'
+                + "".join(f'<li>{escape(p["company"])}, {_link(p["url"], p["title"])} '
+                          f'<span class="mut">- {escape(p["maybe"])}</span></li>' for p in mb) + "</ul>")
+    else:
+        body = '<p class="mut">None.</p>'
+    out.append(_section(f"Maybe, waiting for the description — not counted ({len(mb)})", body, "maybe"))
 
     # 7. applications, reminders
     qc, ac = d["queue_counts"], d["app_counts"]

@@ -119,6 +119,26 @@ CREATE TABLE IF NOT EXISTS fetch_run_summaries (
     detail_json       TEXT NOT NULL DEFAULT '{}'     -- id lists and reasons
 );
 
+-- one row per company per fetch run: what happened to it and, in plain words, why it was not read
+CREATE TABLE IF NOT EXISTS fetch_company_results (
+    run_id     INTEGER NOT NULL,              -- fetch_run_summaries.id
+    company_id TEXT NOT NULL,
+    status     TEXT NOT NULL,                 -- ok | empty | failed | not_checked | no_source
+    kind       TEXT NOT NULL DEFAULT '',      -- '' | retry | need_link (only for the unread statuses)
+    message    TEXT NOT NULL DEFAULT '',      -- the plain reason shown to the owner
+    seconds    REAL NOT NULL DEFAULT 0,
+    at         TEXT NOT NULL,
+    detail     TEXT NOT NULL DEFAULT '',      -- the raw error, trimmed (never shown)
+    PRIMARY KEY (run_id, company_id)
+);
+CREATE INDEX IF NOT EXISTS fetch_company_results_company ON fetch_company_results(company_id, run_id);
+
+-- "Snooze 7 days" on a company that needs a new link: hidden from Needs you, the badge and the banner until then
+CREATE TABLE IF NOT EXISTS company_snoozes (
+    company_id TEXT PRIMARY KEY,
+    until      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS applications (
     application_id   TEXT PRIMARY KEY,
     job_id           TEXT NOT NULL,
@@ -151,7 +171,13 @@ CREATE TABLE IF NOT EXISTS selections (
     selected_at TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'selected',
     message     TEXT NOT NULL DEFAULT '',
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    forced_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS enrich_attempts (
+    job_id          TEXT PRIMARY KEY,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -167,6 +193,9 @@ _APP_FIELDS = [f.name for f in fields(Application)]
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+now_iso_ = now_iso
 
 
 class Database:
@@ -196,6 +225,9 @@ class Database:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN location_scope TEXT NOT NULL DEFAULT ''")
         if "closes_at" not in cols:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN closes_at TEXT NOT NULL DEFAULT ''")
+        scols = {r["name"] for r in self.conn.execute("PRAGMA table_info(selections)")}
+        if "forced_reason" not in scols:
+            self.conn.execute("ALTER TABLE selections ADD COLUMN forced_reason TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -413,6 +445,33 @@ class Database:
                  json.dumps(detail)))
             return int(cur.lastrowid or 0)
 
+    def record_company_results(self, run_id: int, rows: list[tuple]) -> None:
+        """rows: (company_id, status, kind, message, seconds, detail). Replaces any earlier row of the same run."""
+        at = now_iso()
+        with self.transaction() as tx:
+            tx.executemany(
+                "INSERT OR REPLACE INTO fetch_company_results (run_id, company_id, status, kind, message, seconds, at, detail) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                [(run_id, c, st, k, m[:200], float(sec or 0), at, d[:300]) for c, st, k, m, sec, d in rows])
+
+    def snooze_company(self, company_id: str, until_iso: str) -> None:
+        with self.transaction() as tx:
+            tx.execute("INSERT OR REPLACE INTO company_snoozes (company_id, until) VALUES (?, ?)", (company_id, until_iso))
+
+    def snoozed_ids(self, now_iso: str | None = None) -> set[str]:
+        return {r["company_id"] for r in self.conn.execute(
+            "SELECT company_id FROM company_snoozes WHERE until > ?", (now_iso or now_iso_(),))}
+
+    def recent_company_statuses(self, company_id: str, limit: int, *, before_run: int | None = None,
+                                scopes: tuple[str, ...] = ("all", "scheduled")) -> list[str]:
+        """The company's newest statuses in full/scheduled runs (newest first)."""
+        marks = ",".join("?" for _ in scopes)
+        sql = (f"SELECT r.status FROM fetch_company_results r JOIN fetch_run_summaries s ON s.id = r.run_id "
+               f"WHERE r.company_id = ? AND s.scope IN ({marks})" + (" AND r.run_id < ?" if before_run else "")
+               + " ORDER BY r.run_id DESC LIMIT ?")
+        args = [company_id, *scopes] + ([before_run] if before_run else []) + [limit]
+        return [r["status"] for r in self.conn.execute(sql, args)]
+
     def last_fetch_summary(self, *, scope: str | None = None) -> dict | None:
         """The newest run summary as a dict (``detail`` parsed), or None. ``scope`` filters (e.g. 'all')."""
         sql = "SELECT * FROM fetch_run_summaries" + (" WHERE scope = ?" if scope else "") + " ORDER BY id DESC LIMIT 1"
@@ -530,15 +589,16 @@ class Database:
 
     # ---- selections (web app): the jobs the owner picked; the worker processes them oldest first
 
-    def select_job(self, job_id: str, *, message: str = "") -> None:
-        """Pick a job (or pick it again after it ended failed / cancelled / skipped)."""
+    def select_job(self, job_id: str, *, message: str = "", forced_reason: str = "") -> None:
+        """Pick a job (or pick it again after it ended failed / cancelled / skipped). ``forced_reason`` records that
+        the owner picked a Maybe role the rules could not confirm yet (the override), and why."""
         now = now_iso()
         with self.transaction() as tx:
             tx.execute(
-                """INSERT INTO selections (job_id, selected_at, status, message, updated_at) VALUES (?, ?, 'selected', ?, ?)
+                """INSERT INTO selections (job_id, selected_at, status, message, updated_at, forced_reason) VALUES (?, ?, 'selected', ?, ?, ?)
                    ON CONFLICT(job_id) DO UPDATE SET selected_at = excluded.selected_at, status = 'selected',
-                       message = excluded.message, updated_at = excluded.updated_at""",
-                (job_id, now, message[:500], now))
+                       message = excluded.message, updated_at = excluded.updated_at, forced_reason = excluded.forced_reason""",
+                (job_id, now, message[:500], now, forced_reason[:200]))
 
     def set_selection(self, job_id: str, status: str, message: str = "") -> None:
         if status not in SELECTION_STATUSES:
@@ -557,6 +617,23 @@ class Database:
         marks = ",".join("?" * len(statuses))
         return self.conn.execute(f"SELECT * FROM selections WHERE status IN ({marks}) ORDER BY selected_at, rowid",
                                  list(statuses)).fetchall()
+
+    # ---- enrich backoff: a provisional role whose last description read did not resolve it waits before the next try
+
+    def record_enrich_attempt(self, job_id: str, when: str | None = None) -> None:
+        with self.transaction() as tx:
+            tx.execute("""INSERT INTO enrich_attempts (job_id, attempts, last_attempt_at) VALUES (?, 1, ?)
+                          ON CONFLICT(job_id) DO UPDATE SET attempts = attempts + 1, last_attempt_at = excluded.last_attempt_at""",
+                       (job_id, when or now_iso()))
+
+    def recent_enrich_attempts(self, since_iso: str) -> set[str]:
+        """Job ids whose last enrich attempt was at or after ``since_iso``."""
+        return {r["job_id"] for r in self.conn.execute(
+            "SELECT job_id FROM enrich_attempts WHERE last_attempt_at >= ?", (since_iso,))}
+
+    def enrich_attempts(self, job_id: str) -> int:
+        r = self.conn.execute("SELECT attempts FROM enrich_attempts WHERE job_id = ?", (job_id,)).fetchone()
+        return int(r["attempts"]) if r else 0
 
     def reset_queue(self, job_id: str) -> None:
         """Delete the queue row (and so its attempt count): the job is new again."""

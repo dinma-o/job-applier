@@ -1,0 +1,15 @@
+{
+ "jobPostingInfo": {
+  "id": "aa11",
+  "title": "Software Engineer",
+  "jobDescription": "<p>Build services with Python and SQL. 1 year of experience.</p>",
+  "location": "2 Locations",
+  "additionalLocations": [{"descriptor": "Ottawa, Ontario"}, "Remote, Canada"],
+  "startDate": "2026-12-01",
+  "timeType": "Full time",
+  "jobReqId": "R1005",
+  "country": {"descriptor": "Canada", "id": "c1"},
+  "jobRequisitionLocation": {"descriptor": "Ottawa, Ontario", "country": {"descriptor": "Canada", "id": "c1", "alpha2Code": "CA"}},
+  "externalUrl": "https://acme.wd5.myworkdayjobs.com/Careers/job/US-PA-Cheswick-EMD/Software-Engineer_R1005"
+ }
+}

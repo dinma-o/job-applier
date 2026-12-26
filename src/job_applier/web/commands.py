@@ -57,6 +57,8 @@ def run_command(ctx, *, out: Callable[[str], None] = print) -> int:
     a = ctx.args
     s = ctx.settings
     action = getattr(a, "action", "run") or "run"
+    if getattr(a, "func_name", "") == "web-devices":
+        action = "devices"
     data_dir = s.data_dir
     if action == "setup":
         for line in setup_report(s.web.port, s.web.app_url):
@@ -70,8 +72,7 @@ def run_command(ctx, *, out: Callable[[str], None] = print) -> int:
     if action == "devices":
         store = auth.DeviceStore(data_dir)
         if a.revoke_all:
-            out(f"revoked {store.revoke_all()} device(s)")
-            auth.AuditLog(data_dir).write("cli", "revoke", "all")
+            out(f"revoked {auth.revoke_all_devices(data_dir)} device(s); every paired phone must pair again")
         elif a.revoke:
             ok = store.revoke(a.revoke)
             out(f"revoked {a.revoke}" if ok else f"no device {a.revoke}")

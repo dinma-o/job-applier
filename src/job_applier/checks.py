@@ -1,0 +1,891 @@
+"""What happened to every company in a fetch run, in plain words, plus the "one check at a time" lock.
+
+* ``classify`` turns a raw fetch error into (kind, plain reason). ``need_link`` means retrying will not help until the
+  owner supplies a new careers link; ``retry`` means trying again may work.
+* ``rows_from_report`` turns an ingest report into one row per company (ok / empty / failed / not_checked / no_source),
+  so that NOTHING that was not read is hidden. Stored in ``fetch_company_results``.
+* ``status`` reads the newest full/scheduled run and says which companies are still unread.
+* A lock file (``data/fetch.lock``) lets only one fetch run at a time, whether the web app or the command line or the
+  scheduled job started it. ``data/fetch_progress.json`` is written by the running fetch for the web app to show.
+
+Nothing here touches the network. Bot-blocked sites are learned silently by the fetch and are never reported here.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import io
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not on Windows
+    fcntl = None
+
+from .db import Database
+from .models import AtsType, LinkStatus
+from .netcheck import DNS_MARKERS
+from .textutil import slugify
+
+log = logging.getLogger(__name__)
+
+UNREAD = ("failed", "not_checked", "no_source")
+NEED_LINK, RETRY = "need_link", "retry"
+FULL_SCOPES = ("all", "scheduled")
+LOCK_NAME, PROGRESS_NAME = "fetch.lock", "fetch_progress.json"
+PENDING_SECONDS = 90  # a lock the web app wrote for a fetch that has not started yet goes stale after this
+
+R_GONE = "Site no longer exists"
+R_NO_LINK = "No careers link"
+R_CERT = "Site's security certificate is broken"
+R_404 = "Page not found"
+R_REPEAT = "Not read 3 checks in a row"
+R_SLOW = "Site too slow"
+R_SILENT = "Site didn't answer"
+R_CUT = "Page cut off"
+R_REDIRECT = "Keeps redirecting"
+R_BUSY = "Site busy"
+R_SILENT_BEFORE = "Showed jobs before, nothing for 2 weeks"
+R_NEVER = "Never shown a job"
+BUSY_COOLDOWN_MINUTES = 30  # a site that said "busy" (HTTP 429) is left alone this long before a retry
+SNOOZE_DAYS = 7
+SILENT_DAYS = 14
+NEVER_READS = 5  # successful reads, on this many different days, ...
+NEVER_SPAN_DAYS = 14  # ... spread over at least this many days
+SILENT_ZERO_READS = 3  # zero reads on different days (spanning SILENT_DAYS) after the last read that had jobs
+LOCK_BEAT_SECONDS = 20  # a running check refreshes its lock this often
+PROBE_KEEP_SECONDS = 3600
+SHEET_NOTE = "Saved in the app. Also update your company sheet, or the next import will undo this."
+R_STOPPED = "Check stopped early"
+R_TIME = "Ran out of time"
+R_OFFLINE = "No internet connection"
+
+
+# ------------------------------------------------------------------------------------------ classification
+
+def classify(error: str | None) -> tuple[str, str]:
+    """(kind, plain reason) for a raw fetch error. Unknown errors are worth one more try."""
+    t = (error or "").lower()
+    if any(m in t for m in DNS_MARKERS) or "dead domain" in t or "does not resolve" in t:
+        return NEED_LINK, R_GONE
+    if "no careers url" in t or "no fetcher" in t:
+        return NEED_LINK, R_NO_LINK
+    if any(m in t for m in ("certificate", "cert_", "ssl:", "ssl error", "sslerror")):
+        return NEED_LINK, R_CERT
+    if "careers link is dead" in t:
+        return NEED_LINK, R_404
+    if "429" in t or "rate limit" in t or "too many requests" in t:
+        return RETRY, R_BUSY
+    if "redirect" in t:
+        return RETRY, R_REDIRECT
+    if "timed out" in t or "timeout" in t:
+        return RETRY, R_SLOW
+    if re.search(r"\b(404|410)\b", t) or "not found" in t:
+        return NEED_LINK, R_404
+    if re.search(r"\bhttp 5\d\d\b", t):
+        return RETRY, R_SILENT
+    if any(m in t for m in ("incomplete", "cut off", "truncated", "remote end closed", "connection reset",
+                            "partial", "unexpected eof", "premature")):
+        return RETRY, R_CUT
+    if "protocol" in t:
+        return RETRY, R_SILENT
+    return RETRY, R_SILENT
+
+
+def rows_from_report(db: Database, report, run_id: int) -> list[tuple]:
+    """One (company_id, status, kind, message, seconds, detail) per company the run did or did not read."""
+    secs = dict(getattr(report, "timings", []) or [])
+    empty = set(getattr(report, "empty_ok", []) or [])
+    rows: list[tuple] = []
+    seen: set[str] = set()
+
+    def add(cid: str, status: str, kind: str = "", message: str = "", detail: str = "") -> None:
+        if cid in seen:
+            return
+        seen.add(cid)
+        rows.append((cid, status, kind, message, secs.get(cid, 0.0), detail))
+
+    for cid in getattr(report, "ok_ids", []) or []:
+        add(cid, "empty" if cid in empty else "ok")
+    for cid in empty:
+        add(cid, "empty")
+    for cid, err in report.companies_failed:
+        if cid in seen or db.get_company(cid) is None:
+            continue
+        kind, why = classify(err)
+        company = db.get_company(cid)
+        patient = why == R_BUSY or (company.ats_type == AtsType.WORKDAY and why in (R_SLOW, R_BUSY))
+        # Timeouts, 5xx, protocol errors, cut-off reads, redirects and 429 are never "dead": only DNS, 404 on the careers
+        # page, no link, certificate and silent zeros need a new link. After 3 failed checks in a row the reason says
+        # so, but the company stays retryable. (A busy site keeps its "busy" reason and its cooldown.)
+        if kind == RETRY and not patient and db.recent_company_statuses(cid, 2, before_run=run_id) == ["failed", "failed"]:
+            why = R_REPEAT
+        add(cid, "failed", kind, why, err or "")
+    for cid, why in report.skipped_no_url:
+        add(cid, "no_source", NEED_LINK, R_NO_LINK if "no careers" in why.lower() else R_404, why)
+    for cid in report.skipped_unsupported:
+        add(cid, "no_source", NEED_LINK, R_NO_LINK, "no fetcher for its ATS")
+    for cid in getattr(report, "stopped_ids", []) or []:
+        add(cid, "not_checked", RETRY, R_STOPPED)
+    for cid in list(report.outage_skipped) + list(report.outage_companies):
+        add(cid, "not_checked", RETRY, R_OFFLINE if not report.outage_aborted else R_STOPPED)
+    for cid in report.deferred:
+        add(cid, "not_checked", RETRY, R_TIME)
+    return rows
+
+
+# ------------------------------------------------------------------------------------------ status
+
+def _local_hm(t: datetime) -> str:
+    return t.astimezone().strftime("%H:%M")
+
+
+def _parse(iso: str) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _day(iso: str):
+    t = _parse(iso)
+    return t.date() if t is not None else None
+
+
+def silent_zeros(db: Database, now: datetime, skip: set[str]) -> list[dict]:
+    """Active companies that read fine but never give us anything. Counted in distinct DAYS, never in reads, so
+    several retries in one day are one read: (a) they showed jobs before and then gave zero on 3+ different days
+    spanning 14+ days since the last read that had jobs; (b) they have never produced a job after good reads on 5+
+    different days spanning 14+ days. The next read with jobs clears it by itself. (A silent failure is still a failure.)"""
+    ever = {r[0] for r in db.conn.execute("SELECT DISTINCT company_id FROM jobs")}
+    reads: dict[str, list[tuple]] = {}
+    for r in db.conn.execute("SELECT company_id, started_at, job_count FROM fetch_runs "
+                             "WHERE ok = 1 OR error LIKE 'suspect-zero%' ORDER BY id"):
+        d = _day(r["started_at"])
+        if d is not None:
+            reads.setdefault(r["company_id"], []).append((d, int(r["job_count"] or 0)))
+    out = []
+    for c in db.list_companies(active_only=True):
+        if c.company_id in skip:
+            continue
+        rs = reads.get(c.company_id, [])
+        zero_days: list = []
+        for d, n in reversed(rs):
+            if n:
+                break
+            zero_days.append(d)
+        zero_days = sorted(set(zero_days))
+        if c.company_id in ever:
+            if (len(zero_days) >= SILENT_ZERO_READS and (zero_days[-1] - zero_days[0]).days >= SILENT_DAYS):
+                out.append({"id": c.company_id, "name": c.name, "reason": R_SILENT_BEFORE, "kind": NEED_LINK, "status": "silent"})
+        elif not any(n for _, n in rs):
+            days = sorted({d for d, _ in rs})
+            if len(days) >= NEVER_READS and (days[-1] - days[0]).days >= NEVER_SPAN_DAYS:
+                out.append({"id": c.company_id, "name": c.name, "reason": R_NEVER, "kind": NEED_LINK, "status": "silent"})
+    return out
+
+
+def status(db: Database, now: datetime | None = None) -> dict:
+    """The state of the newest full/scheduled/aborted run: which companies are still unread, and why.
+
+    state: none | healthy | amber | red (red = the run stopped early and some companies were never reached).
+    Snoozed companies are left out everywhere. ``need_link`` also holds the silent zeros (they were read fine but
+    never give us a job); the banner and the run counts only speak about companies that were really not read."""
+    now = now or datetime.now(timezone.utc)
+    snoozed = db.snoozed_ids(now.replace(microsecond=0).isoformat())
+    base = db.conn.execute("SELECT * FROM fetch_run_summaries WHERE scope IN ('all','scheduled','aborted') "
+                           "ORDER BY id DESC LIMIT 1").fetchone()
+    out = {"state": "none", "run_id": 0, "scope": "", "finished": None, "checked": 0, "total": 0, "unread": 0,
+           "need_link": [], "retry": [], "wait": [], "not_checked": [], "retry_n": 0, "link_n": 0, "stopped": False,
+           "active": 0, "of": 0, "read": 0, "sum_of": 0, "sum_read": 0, "run_link_n": 0, "silent_n": 0, "wait_n": 0, "retry_after": ""}
+    out["active"] = db.conn.execute("SELECT COUNT(*) FROM companies WHERE active = 1").fetchone()[0]
+    ids = {"need_link": [], "retry": [], "wait": [], "not_checked": []}
+    seen: set[str] = set()
+    if base is not None:
+        try:
+            detail = json.loads(base["detail_json"] or "{}")
+        except ValueError:
+            detail = {}
+        stopped = base["scope"] == "aborted" or bool(detail.get("stopped")) or bool((detail.get("outage") or {}).get("aborted"))
+        out.update(run_id=base["id"], scope=base["scope"], stopped=stopped,
+                   finished=base["finished_at"] or base["started_at"])
+        q = ("SELECT r.*, c.name FROM fetch_company_results r JOIN companies c ON c.company_id = r.company_id "
+             "WHERE r.run_id = ? AND c.active = 1")
+        first = {r["company_id"]: r for r in db.conn.execute(q, (base["id"],))}
+        later = {r["company_id"]: r for r in db.conn.execute(
+            "SELECT * FROM fetch_company_results WHERE run_id > ? ORDER BY run_id", (base["id"],)) if r["company_id"] in first}
+        waits: list[datetime] = []
+        for cid, r0 in first.items():
+            r = later.get(cid, r0)
+            if r["status"] not in UNREAD or cid in snoozed:
+                continue
+            seen.add(cid)
+            item = {"id": cid, "name": r0["name"], "reason": r["message"] or R_SILENT, "kind": r["kind"], "status": r["status"]}
+            if r["kind"] == NEED_LINK:
+                ids["need_link"].append(item)
+            elif r["status"] == "not_checked":
+                ids["not_checked"].append(item)
+            else:
+                t = _parse(r["at"])
+                if item["reason"] == R_BUSY and t is not None and t + timedelta(minutes=BUSY_COOLDOWN_MINUTES) > now:
+                    ready = t + timedelta(minutes=BUSY_COOLDOWN_MINUTES)
+                    item["retry_after"] = _local_hm(ready)
+                    waits.append(ready)
+                    ids["wait"].append(item)
+                else:
+                    ids["retry"].append(item)
+        out["of"] = len(first)
+        out["sum_read"] = int(base["ok"] or 0)  # ok already counts the zero-job reads; run-summary fallback for runs with no per-company rows
+        out["sum_of"] = max(int(base["active"] or 0), int(base["attempted"] or 0), out["sum_read"])
+        out["read"] = sum(1 for cid, r0 in first.items() if later.get(cid, r0)["status"] in ("ok", "empty"))
+        base_not = sum(1 for r in first.values() if r["status"] == "not_checked")
+        out["total"] = sum(1 for r in first.values() if r["status"] in ("ok", "empty", "failed")) + base_not
+        out["checked"] = out["total"] - len(ids["not_checked"])
+        if waits:
+            out["retry_after"] = _local_hm(min(waits))
+    out["run_link_n"] = len(ids["need_link"])
+    silent = silent_zeros(db, now, snoozed | seen)
+    out["silent_n"] = len(silent)
+    ids["need_link"] += silent
+    for k in ids:
+        ids[k].sort(key=lambda i: i["name"].lower())
+    out.update(ids)
+    out["unread"] = len(ids["retry"]) + len(ids["wait"]) + len(ids["not_checked"]) + out["run_link_n"]
+    out["retry_n"] = len(ids["retry"]) + len(ids["not_checked"])
+    out["wait_n"] = len(ids["wait"])
+    out["link_n"] = len(ids["need_link"])
+    if base is None:
+        out["state"] = "none"
+    else:
+        out["state"] = "red" if out["stopped"] and ids["not_checked"] else "amber" if out["unread"] else "healthy"
+    return out
+
+
+def retry_ids(db: Database) -> list[str]:
+    """Every unread company worth trying again right now (not the ones that need a new link or are cooling down)."""
+    st = status(db)
+    return [i["id"] for i in st["retry"] + st["not_checked"]]
+
+
+def unreached_ids(db: Database) -> list[str]:
+    """Only the companies the stopped run never got to."""
+    return [i["id"] for i in status(db)["not_checked"]]
+
+
+def cooling_ids(db: Database) -> dict[str, str]:
+    """company_id -> 'HH:MM' for sites that said "busy" recently and must not be retried yet."""
+    return {i["id"]: i["retry_after"] for i in status(db)["wait"]}
+
+
+# ------------------------------------------------------------------------------------------ lock and progress
+
+def _path(data_dir: Path, name: str) -> Path:
+    return Path(data_dir) / name
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def proc_start(pid: int) -> str:
+    """When this process started (``ps -o lstart``), or '' when unknown. Tells a live holder from a reused pid."""
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=5)
+        return " ".join(r.stdout.split())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _holder_alive(lock: dict) -> bool:
+    pid = int(lock.get("pid") or 0)
+    if not pid_alive(pid):
+        return False
+    want = str(lock.get("started") or "")
+    if not want:
+        return True
+    got = proc_start(pid)
+    return not got or got == want  # unknown start time: trust the pid
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        v = json.loads(path.read_text(encoding="utf-8"))
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def _guard(data_dir: Path):
+    """Short exclusive section (flock on a sidecar file) so that "is this lock stale?" + "remove it" + "create a new
+    one" happen as one step: two starters can never both conclude the lock is stale and both win."""
+    p = _path(data_dir, LOCK_NAME + ".guard")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _inspect(p: Path, now: float) -> tuple[dict | None, bool]:
+    """(lock, stale). A missing file is (None, False); an unreadable one is (None, True)."""
+    if not p.exists():
+        return None, False
+    lock = _read_json(p)
+    if lock is None:
+        return None, True
+    stale = (now - float(lock.get("ts") or 0) > PENDING_SECONDS) if lock.get("pending") else not _holder_alive(lock)
+    return lock, stale
+
+
+def read_lock(data_dir: Path, now: float | None = None) -> dict | None:
+    """The live lock, or None. A lock whose process is gone (or a never-started web request) is removed."""
+    p = _path(data_dir, LOCK_NAME)
+    now = time.time() if now is None else now
+    lock, stale = _inspect(p, now)
+    if not stale:
+        return lock
+    with _guard(data_dir):
+        lock, stale = _inspect(p, now)  # look again: someone may have replaced it while we waited
+        if stale:
+            _unlink(p)
+            return None
+        return lock
+
+
+def _unlink(p: Path) -> None:
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def _create(path: Path, obj: dict) -> bool:
+    """Create ``path`` with its full content in one atomic step (write a private file, hard-link it into place),
+    so nobody can ever read a half-written lock. False when it already exists."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".new")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        _unlink(Path(tmp))
+
+
+def acquire_lock(data_dir: Path, source: str, *, scope: str = "", pending: bool = False, nonce: str = "") -> bool:
+    """Take the one-fetch-at-a-time lock. The web app takes it ``pending`` (with a nonce) for the process it is about
+    to start; that process presents the nonce (env JOB_APPLIER_LOCK_NONCE) and takes it over."""
+    p = _path(data_dir, LOCK_NAME)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    body = {"pid": os.getpid(), "source": source, "scope": scope, "ts": time.time(), "pending": pending, "nonce": nonce,
+            "started": proc_start(os.getpid())}
+    with _guard(data_dir):
+        if _create(p, body):
+            return True
+        cur, stale = _inspect(p, time.time())
+        if stale:
+            _unlink(p)
+            return _create(p, body)
+        mine = os.environ.get("JOB_APPLIER_LOCK_NONCE", "")
+        if cur and cur.get("pending") and mine and cur.get("nonce") == mine and not pending:
+            _write_json(p, {**body, "source": cur.get("source", source), "scope": cur.get("scope", scope)})
+            return True
+        return False
+
+
+def touch_lock(data_dir: Path) -> None:
+    """Refresh the timestamp of the lock this process holds (so a live check's lock never looks old)."""
+    p = _path(data_dir, LOCK_NAME)
+    with _guard(data_dir):
+        lock = _read_json(p)
+        if lock is not None and int(lock.get("pid") or 0) == os.getpid():
+            try:
+                _write_json(p, {**lock, "ts": time.time()})
+            except OSError:
+                pass
+
+
+def release_lock(data_dir: Path) -> None:
+    p = _path(data_dir, LOCK_NAME)
+    with _guard(data_dir):
+        lock = _read_json(p)
+        if lock is None or int(lock.get("pid") or 0) in (os.getpid(),):
+            _unlink(p)
+
+
+class Heartbeat:
+    """Refreshes this process's lock every few seconds while a check waits for the network or runs."""
+
+    def __init__(self, data_dir: Path, every: float = LOCK_BEAT_SECONDS):
+        self.data_dir, self.every = data_dir, every
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, name="lock-heartbeat", daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.every):
+            try:
+                touch_lock(self.data_dir)
+            except Exception:  # noqa: BLE001 - never let the heartbeat break a run
+                pass
+
+    def start(self) -> "Heartbeat":
+        self._t.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._t.join(timeout=2)
+
+
+class AlreadyRunning(RuntimeError):
+    pass
+
+
+class Progress:
+    """Written by the running fetch (companies done / total, new roles so far); read by the web app."""
+
+    def __init__(self, data_dir: Path, scope: str = ""):
+        self.path = _path(data_dir, PROGRESS_NAME)
+        self.d = {"pid": os.getpid(), "total": 0, "done": 0, "new": 0, "stopping": False, "scope": scope,
+                  "started": time.time()}
+        self._last = 0.0
+
+    def update(self, done: int, total: int, new: int, *, force: bool = False) -> None:
+        self.d.update(done=done, total=total, new=new)
+        now = time.monotonic()
+        if force or now - self._last >= 0.5:
+            self._last = now
+            self.flush()
+
+    def stopping(self) -> None:
+        self.d["stopping"] = True
+        self.flush()
+
+    def flush(self) -> None:
+        try:
+            _write_json(self.path, self.d)
+        except OSError:
+            pass
+
+    def clear(self) -> None:
+        _unlink(self.path)
+
+
+def running(data_dir: Path) -> dict | None:
+    """{source, scope, done, total, new, stopping, starting} when a fetch holds the lock, else None."""
+    lock = read_lock(data_dir)
+    if lock is None:
+        return None
+    prog = _read_json(_path(data_dir, PROGRESS_NAME)) or {}
+    mine = prog.get("pid") == lock.get("pid") and not lock.get("pending")
+    return {"source": lock.get("source", "cli"), "scope": lock.get("scope", ""), "pid": lock.get("pid"),
+            "starting": not mine, "done": int(prog.get("done", 0)) if mine else 0,
+            "total": int(prog.get("total", 0)) if mine else 0, "new": int(prog.get("new", 0)) if mine else 0,
+            "stopping": bool(prog.get("stopping")) if mine else False}
+
+
+def _command_of(pid: int) -> str:
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def stop_running(data_dir: Path, *, kill=None, command_of=None) -> tuple[bool, str]:
+    """SIGTERM to the process that holds the lock, and only if it really is a job_applier fetch."""
+    lock = read_lock(data_dir)
+    if lock is None:
+        return False, "No check is running."
+    if lock.get("pending"):
+        return False, "The check is just starting. Try Stop again in a moment."
+    pid = int(lock.get("pid") or 0)
+    cmd = (command_of or _command_of)(pid)
+    if "job_applier" not in cmd or " fetch" not in cmd:
+        return False, "That process is not a check, so it was left alone."
+    try:
+        (kill or os.kill)(pid, signal.SIGTERM)
+    except OSError:
+        return False, "Could not stop it."
+    return True, "Stopping. The companies not reached yet will be listed as not checked."
+
+
+# ------------------------------------------------------------------------------------------ starting a check
+
+def build_command(mode: str, ids: list[str] | None = None, *, python: str | None = None) -> list[str]:
+    """The command the web app runs: a separate process, kept awake with caffeinate when it exists."""
+    args = ["fetch"]
+    if mode in ("daily", "quick", "full"):
+        args.append("--force")  # what ./run daily fetches: every active company
+    elif mode == "retry":
+        args += ["--companies", ",".join(ids)] if ids else ["--retry-unread"]
+    elif mode == "resume":
+        args.append("--unreached")
+    else:
+        raise ValueError(mode)
+    cmd = [python or sys.executable, "-m", "job_applier", *args]
+    if shutil.which("caffeinate"):
+        cmd = ["caffeinate", "-i", *cmd]
+    return cmd
+
+
+def start_check(settings, mode: str, ids: list[str] | None = None, *, popen=None) -> tuple[bool, str]:
+    """Start one check as a separate process. Refused when another one is already running."""
+    data_dir = settings.data_dir
+    nonce = secrets.token_hex(8)
+    if not acquire_lock(data_dir, "web", scope=mode, pending=True, nonce=nonce):
+        return False, "A check is already running."
+    try:
+        env = dict(os.environ)
+        src = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["JOB_APPLIER_LOCK_NONCE"] = nonce
+        proc = (popen or subprocess.Popen)(build_command(mode, ids), cwd=str(settings.root), env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        _children.append(proc)
+        _reap()
+    except Exception as e:  # noqa: BLE001
+        _unlink(_path(data_dir, LOCK_NAME))
+        log.warning("could not start a check: %s", type(e).__name__)
+        return False, "Could not start the check."
+    return True, "Started."
+
+
+_children: list = []
+
+
+def _reap() -> None:
+    for p in list(_children):
+        try:
+            if p.poll() is not None:
+                _children.remove(p)
+        except Exception:  # noqa: BLE001
+            _children.remove(p)
+
+
+def battery(run=subprocess.run) -> dict | None:
+    """{'on_battery': bool, 'percent': int|None} from `pmset -g batt` (Mac only); None anywhere else or on any trouble."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=3).stdout
+    except Exception:  # noqa: BLE001
+        return None
+    if "Battery Power" not in out and "AC Power" not in out:
+        return None
+    m = re.search(r"(\d+)%", out)
+    return {"on_battery": "Battery Power" in out, "percent": int(m.group(1)) if m else None}
+
+
+# ------------------------------------------------------------------------------------------ fixing a link
+
+_LOCAL_SUFFIXES = (".local", ".localhost", ".internal", ".localdomain", ".lan", ".home.arpa", ".intranet", ".corp")
+
+
+def host_is_non_public(host: str) -> bool:
+    """True for localhost, *.local and friends, any IP address written out (v4, v6, decimal, hex), no-dot names.
+    Looks at the text only (no DNS); see ``resolves_public`` for the lookup."""
+    h = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not h or "." not in h and ":" not in h:
+        return True
+    if h == "localhost" or h.endswith(_LOCAL_SUFFIXES):
+        return True
+    try:
+        ipaddress.ip_address(h)
+        return True  # an address instead of a name: never a careers site
+    except ValueError:
+        pass
+    last = h.rsplit(".", 1)[-1]
+    return last.isdigit() or last.startswith("0x")  # 127.1, a bare decimal integer host, 0x7f.0.0.1 ...
+
+
+def url_is_non_public(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme.lower() not in ("http", "https") or not parts.hostname or host_is_non_public(parts.hostname)
+    except ValueError:
+        return True
+
+
+def resolves_public(url: str) -> bool:
+    """False when the name resolves to a private, loopback or link-local address (net.check_url). A name that does not
+    resolve at all is allowed here: a dead domain is the fetch's business, not a safety problem."""
+    from .net import BlockedUrlError, check_url
+
+    try:
+        check_url(url)
+    except BlockedUrlError:
+        return False
+    except Exception:  # noqa: BLE001 - DNS failure and the like
+        return True
+    return True
+
+
+def clean_url(raw: str) -> str | None:
+    """A usable public http(s) address, or None. A bare domain like 'stripe.com/jobs' gets https://. Refuses other
+    schemes, IP addresses, localhost, *.local and private-looking names, and addresses with a user name in them."""
+    url = (raw or "").strip()
+    if not url or len(url) > 500 or re.search(r"\s", url):
+        return None
+    if "://" not in url and re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", url):
+        url = "https://" + url
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "." not in parts.hostname or parts.username:
+        return None
+    if host_is_non_public(parts.hostname):
+        return None
+    return url
+
+
+def _norm(h: str) -> str:
+    return re.sub(r"[^a-z]", "", h.lower())
+
+
+def update_sheet_link(path: Path, company_id: str, url: str) -> bool:
+    """Write the new careers URL into the company sheet (CSV only), keeping a .bak of the file as it was."""
+    return _edit_sheet(path, company_id, ("careersurl", "careerurl", "careerspage"), url, "fixlink")
+
+
+def update_sheet_active(path: Path, company_id: str, active: bool) -> bool:
+    """Set the sheet's Active column for one company (CSV only), keeping a .bak of the file as it was."""
+    return _edit_sheet(path, company_id, ("active",), "yes" if active else "no", "stop-tracking")
+
+
+_LINES = re.compile(r"[^\n]*\n|[^\n]+")
+
+
+def _split_raw(rec: str) -> list[str]:
+    """The raw text of each comma-separated field of one CSV record (quotes kept)."""
+    fields, cur, inq, i = [], [], False, 0
+    while i < len(rec):
+        ch = rec[i]
+        cur.append(ch)
+        if inq:
+            if ch == '"':
+                if rec[i + 1:i + 2] == '"':
+                    cur.append('"')
+                    i += 1
+                else:
+                    inq = False
+        elif ch == ",":
+            cur.pop()
+            fields.append("".join(cur))
+            cur = []
+        elif ch == '"' and len(cur) == 1:
+            inq = True
+        i += 1
+    fields.append("".join(cur))
+    return fields
+
+
+def _records(text: str) -> list[tuple[list[str], str]]:
+    """[(parsed row, raw text including its line ending)] for a CSV file's text."""
+    lines = _LINES.findall(text)
+    out: list[tuple[list[str], str]] = []
+    pos = 0
+
+    def feed():
+        nonlocal pos
+        while pos < len(lines):
+            pos += 1
+            yield lines[pos - 1]
+
+    reader = csv.reader(feed())
+    last = 0
+    for row in reader:
+        out.append((row, "".join(lines[last:pos])))
+        last = pos
+    return out
+
+
+def _edit_sheet(path: Path, company_id: str, columns: tuple[str, ...], value: str, tag: str) -> bool:
+    """Change one cell of the company's row, byte for byte everywhere else: BOM, line endings, quoting and every other
+    field stay as the owner had them. A copy of the file as it was is kept as ``<name>.bak-before-<tag>-<date>``."""
+    if path.suffix.lower() != ".csv" or not path.is_file():
+        return False
+    raw = path.read_bytes()
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
+    recs = _records(text)
+    if not recs:
+        return False
+    head = [_norm(h) for h in recs[0][0]]
+    try:
+        ci = next(i for i, h in enumerate(head) if h in ("company", "name"))
+        ui = next(i for i, h in enumerate(head) if h in columns)
+    except StopIteration:
+        return False
+    hit = False
+    pieces = [recs[0][1]]
+    for row, rawrec in recs[1:]:
+        if len(row) > max(ci, ui) and slugify(row[ci].strip()) == company_id:
+            hit = True
+            body = rawrec.rstrip("\r\n")
+            eol = rawrec[len(body):]
+            fields = _split_raw(body)
+            if len(fields) == len(row):
+                was_quoted = fields[ui].startswith('"')
+                need = was_quoted or any(c in value for c in ',"\r\n')
+                fields[ui] = '"' + value.replace('"', '""') + '"' if need else value
+                rawrec = ",".join(fields) + eol
+            else:  # an odd line: rewrite it plainly
+                row[ui] = value
+                buf = io.StringIO()
+                csv.writer(buf, lineterminator=eol or "\n").writerow(row)
+                rawrec = buf.getvalue()
+        pieces.append(rawrec)
+    if not hit:
+        return False
+    bak = path.with_name(f"{path.name}.bak-before-{tag}-{datetime.now().strftime('%Y%m%d')}")
+    if not bak.exists():
+        shutil.copy2(path, bak)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((b"\xef\xbb\xbf" if bom else b"") + "".join(pieces).encode("utf-8"))
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink(Path(tmp))
+        raise
+    return True
+
+
+def fix_link(db: Database, settings, company_id: str, raw_url: str) -> tuple[bool, str, bool]:
+    """Save a new careers link for one company: sheet (when it is a CSV) and database. (ok, message, sheet_updated)."""
+    url = clean_url(raw_url)
+    if url is None or not resolves_public(url):
+        return False, "That does not look like a web address. Paste a link that starts with http:// or https://.", False
+    c = db.get_company(company_id)
+    if c is None:
+        return False, "No such company.", False
+    sheet = False
+    try:
+        sheet = update_sheet_link(settings.path(settings.paths.companies_source), company_id, url)
+    except Exception as e:  # noqa: BLE001 - the database copy is still worth saving
+        log.warning("could not update the company sheet: %s", type(e).__name__)
+    db.upsert_company(replace(c, careers_url=url, resolved_url="", ats_type=AtsType.UNKNOWN, ats_config={},
+                              link_status=LinkStatus.UNCHECKED, last_checked=""))
+    return True, "Saved.", sheet
+
+
+def exit_company(db: Database, settings, company_id: str, action: str, *, now: datetime | None = None) -> tuple[bool, str]:
+    """The three ways out for a company that needs a new link: snooze 7 days, stop tracking, or manual-only."""
+    c = db.get_company(company_id)
+    if c is None:
+        return False, "No such company."
+    now = now or datetime.now(timezone.utc)
+    if action == "snooze":
+        db.snooze_company(company_id, (now + timedelta(days=SNOOZE_DAYS)).replace(microsecond=0).isoformat())
+        return True, f"Hidden for {SNOOZE_DAYS} days."
+    if action == "stop":
+        sheet = False
+        try:
+            sheet = update_sheet_active(settings.path(settings.paths.companies_source), company_id, False)
+        except Exception as e:  # noqa: BLE001 - the database copy is still worth saving
+            log.warning("could not update the company sheet: %s", type(e).__name__)
+        db.upsert_company(replace(c, active=False))
+        return True, "No longer tracked." if sheet else "No longer tracked. " + SHEET_NOTE
+    if action == "manual":
+        from . import manual_only
+
+        manual_only.add_manual_only(settings.path(settings.paths.manual_only), c.name, c.careers_url)
+        db.upsert_company(replace(c, active=False))
+        return True, "Moved to your manual-only list."
+    return False, "Unknown choice."
+
+
+def probe_link(db: Database, settings, company_id: str, url: str, *, http=None, fetcher_for=None,
+               timeout: float = 90.0) -> dict:
+    """Try a pasted careers link once, through the normal fetcher, without saving anything.
+    {'ok': bool, 'found': int}. Never raises."""
+    try:
+        if clean_url(url) is None or not resolves_public(url):
+            return {"ok": False, "found": 0}
+        from .fetchers.registry import get_fetcher
+        from .net import HttpClient
+        from .pipeline.ingest import _call_with_timeout
+
+        c = db.get_company(company_id)
+        if c is None:
+            return {"ok": False, "found": 0}
+        trial = replace(c, careers_url=url, resolved_url="", ats_type=AtsType.UNKNOWN, ats_config={},
+                        link_status=LinkStatus.UNCHECKED)
+        fetcher = (fetcher_for or get_fetcher)(trial.ats_type)
+        if fetcher is None:
+            return {"ok": False, "found": 0}
+        if http is None:
+            h = settings.http
+            http = HttpClient(timeout=h.timeout, retries=0, min_interval_per_host=h.min_interval_per_host)
+        jobs = _call_with_timeout(lambda: fetcher.fetch(trial, http, search_terms=[]), timeout)
+        return {"ok": True, "found": len(jobs)}
+    except Exception as e:  # noqa: BLE001
+        log.info("link test failed: %s", type(e).__name__)
+        return {"ok": False, "found": 0}
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def prune_probes(probes: dict, now: float | None = None) -> None:
+    """Forget link-test results older than an hour."""
+    now = time.time() if now is None else now
+    for k in [k for k, v in list(probes.items()) if now - float(v.get("at", now)) > PROBE_KEEP_SECONDS]:
+        probes.pop(k, None)

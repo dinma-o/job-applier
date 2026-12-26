@@ -41,6 +41,8 @@
         : scope === "cities" ? r.dataset.loc : r.dataset.text;
       if (q && hay.indexOf(q) < 0) return false;
       var st = r.dataset.status, c = r.querySelector(".pick");
+      var mb = r.dataset.maybe === "1";  // Maybe roles show under their own chip (or when picked), never in All
+      if (chip === "maybe" ? !mb : (mb && chip !== "selected")) return false;
       if (chip === "new" && r.dataset.new !== "1") return false;
       if (chip === "intern" && r.dataset.intern !== "1") return false;
       if (chip === "stretch" && r.dataset.flags === "0") return false;
@@ -69,6 +71,7 @@
         return cmp(a, b);
       });
       var ok = all.filter(passes), n = 0, last = null, counts = {};
+      var base = chip === "maybe" ? all.length : all.filter(function (r) { return r.dataset.maybe !== "1"; }).length;
       ok.forEach(function (r) { counts[r.dataset.company] = (counts[r.dataset.company] || 0) + 1; });
       all.forEach(function (r) { list.appendChild(r); r.hidden = true; r.classList.toggle("picked", !!(r.querySelector(".pick") || {}).checked); });
       ok.forEach(function (r) {
@@ -80,7 +83,7 @@
         }
         r.hidden = false; n++;
       });
-      $("total").textContent = "Showing " + n + " of " + ok.length + (ok.length !== all.length ? " matching (" + all.length + " roles in total)" : "");
+      $("total").textContent = "Showing " + n + " of " + ok.length + (ok.length !== base ? " matching (" + base + " roles in total)" : "");
       show($("showmore"), ok.length > n); show($("empty"), ok.length === 0);
       var p = picked().length;
       show(bar, p > 0); $("selcount").textContent = p + " selected"; go.textContent = "Tailor & apply " + p;
@@ -154,7 +157,13 @@
     });
     $("showmore").addEventListener("click", function () { shown += PAGE; render(); });
     $("openmore").addEventListener("click", function () { show($("moresheet"), true); });
-    list.addEventListener("change", function (e) { if (e.target.classList.contains("pick")) render(); });
+    list.addEventListener("change", function (e) {
+      if (!e.target.classList.contains("pick")) return;
+      var r = e.target.closest("li.job");
+      if (e.target.checked && r && r.dataset.maybe === "1" &&
+          !window.confirm("The rules couldn't confirm this yet (" + (r.dataset.maybewhy || "not confirmed yet").toLowerCase() + "). Tailor and apply anyway?")) e.target.checked = false;
+      render();
+    });
     $("selnone").addEventListener("click", function () { rows().forEach(function (r) { var c = r.querySelector(".pick"); if (c) c.checked = false; }); render(); });
     Array.prototype.forEach.call(document.querySelectorAll(".js-close"), function (b) { b.addEventListener("click", closeSheets); });
     // details: a panel beside the list on a wide screen, a bottom sheet on a phone
@@ -165,7 +174,8 @@
       if (!desk.matches) ds.classList.add("open");
     });
     $("d-select").addEventListener("click", function () {
-      var c = current && current.querySelector(".pick"); if (c) { c.checked = !c.checked; render(); }
+      var c = current && current.querySelector(".pick");
+      if (c) { c.checked = !c.checked; c.dispatchEvent(new Event("change", {bubbles: true})); }
       if (!desk.matches) ds.classList.remove("open");
     });
     // confirm and start
@@ -180,7 +190,8 @@
     $("c-start").addEventListener("click", function () {
       var rs = picked(), refs = rs.map(function (r) { return r.dataset.ref; });
       $("c-start").disabled = true;
-      post("/api/start", {refs: refs}).then(function (j) {
+      var force = rs.filter(function (r) { return r.dataset.maybe === "1"; }).map(function (r) { return r.dataset.ref; });  // each was confirmed when ticked
+      post("/api/start", {refs: refs, force: force}).then(function (j) {
         $("c-start").disabled = false;
         var bad = {}; (j.refused || []).forEach(function (x) { bad[x.ref] = x.message; });
         rs.forEach(function (r) { var c = r.querySelector(".pick"); if (!bad[r.dataset.ref] && c) c.checked = false; });

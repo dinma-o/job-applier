@@ -8,8 +8,9 @@ from datetime import datetime, timedelta, timezone
 from .. import dashboard
 from ..config import Settings
 from ..db import SELECTION_ACTIVE, Database
-from ..models import JobState
+from ..models import JobState, Stage
 from ..pipeline import tailor_queue
+from ..pipeline.filter import is_internship
 from . import plain
 
 REF_LEN = 8
@@ -44,21 +45,26 @@ def label(status: str) -> str:
     return LABELS.get(status, status.replace("_", " "))
 
 
+def _board_row(r: dict, status: dict) -> dict:
+    key, msg = status.get(r["job_id"], (NEW, ""))
+    return {"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": r["company"], "title": r["title"],
+            "location": r["location"], "posted": r["posted"], "years": r["years"], "years_n": r["years_n"],
+            "tier": r["tier"], "pct": r["pct"], "url": r["url"], "flags": list(r["flags"] or []),
+            "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "status": key,
+            "message": plain.fix_pronoun(msg, r["company"]),
+            "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
+            "intern": is_internship(r["state"].job), "maybe": r.get("maybe", "")}
+
+
 def board_rows(db: Database, criteria) -> tuple[list[dict], dict]:
-    """The dashboard's counted live roles plus a status each. Returns (rows, the raw dashboard dict)."""
+    """The dashboard's counted live roles plus a status each. Returns (rows, the raw dashboard dict).
+
+    The Maybe roles (provisional: location not confirmed / waiting for the description) are never in ``rows`` (so
+    the All count is the dashboard's count); they come as ``d["maybe_rows"]``, same shape plus a plain ``maybe`` reason."""
     d = dashboard.counted_roles(db, criteria)
     status = status_map(db)
-    rows = []
-    for r in d["roles"]:
-        key, msg = status.get(r["job_id"], (NEW, ""))
-        rows.append({"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": r["company"], "title": r["title"],
-                     "location": r["location"], "posted": r["posted"], "years": r["years"], "years_n": r["years_n"],
-                     "tier": r["tier"], "pct": r["pct"], "url": r["url"], "flags": list(r["flags"] or []),
-                     "new": bool(r["new"]), "iso": (r["state"].job.posted_at or "")[:10], "status": key,
-                     "message": plain.fix_pronoun(msg, r["company"]),
-                     "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
-                     "intern": "intern" in f'{r["title"]} {r["state"].job.employment_type}'.lower()})
-    return rows, d
+    d["maybe_rows"] = [_board_row(r, status) for r in d.get("maybe", [])]
+    return [_board_row(r, status) for r in d["roles"]], d
 
 
 def resolve_ref(db: Database, ref: str) -> JobState | None:
@@ -71,8 +77,12 @@ def resolve_ref(db: Database, ref: str) -> JobState | None:
     return None
 
 
-def select_refs(db: Database, settings: Settings, criteria, refs: list[str]) -> tuple[list[str], list[dict]]:
-    """Pick jobs. Returns (accepted refs, refused [{ref, message}]). The rule filter and seniority gate apply now."""
+def select_refs(db: Database, settings: Settings, criteria, refs: list[str],
+                force: list[str] | tuple = ()) -> tuple[list[str], list[dict]]:
+    """Pick jobs. Returns (accepted refs, refused [{ref, message}]). The rule filter and seniority gate apply now.
+    A Maybe (provisional) role is refused with ``confirm: true`` and a question unless its ref is in ``force``
+    (the owner confirmed); the override is recorded on the pick."""
+    forced_refs = set(force or ())
     by_ref = {job_ref(s.job.job_id): s for s in db.list_jobs(open_only=False)}
     status = status_map(db)
     max_years = getattr(criteria, "max_required_years", 0)
@@ -86,11 +96,19 @@ def select_refs(db: Database, settings: Settings, criteria, refs: list[str]) -> 
         if cur not in PICKABLE:
             refused.append({"ref": ref, "message": f"already {label(cur)}"})
             continue
-        why = tailor_queue.selection_refusal(db, state, criteria, max_years)
+        provisional = state.stage == Stage.PROVISIONAL
+        why = tailor_queue.selection_refusal(db, state, criteria, max_years, forced=provisional and ref in forced_refs)
         if why:
-            refused.append({"ref": ref, "message": why})
+            item = {"ref": ref, "message": why}
+            if provisional and ref not in forced_refs and why == tailor_queue.maybe_confirm_message(state):
+                item["confirm"] = True
+            refused.append(item)
             continue
-        db.select_job(state.job.job_id)
+        if provisional:
+            from ..pipeline.filter import maybe_reason
+            db.select_job(state.job.job_id, forced_reason=maybe_reason(state.filter_reason) or "not confirmed yet")
+        else:
+            db.select_job(state.job.job_id)
         accepted.append(ref)
     return accepted, refused
 
@@ -154,6 +172,49 @@ def counts(db: Database, needs: int) -> dict:
     except Exception:  # noqa: BLE001
         pass
     return out
+
+
+def checks_view(db: Database, data_dir, now: datetime | None = None) -> dict:
+    """What the sidebar, the banner and the Needs-you page need to know about the last check and any running one."""
+    from .. import checks
+
+    st = checks.status(db)
+    t = _utc(st["finished"]) if st["finished"] else None
+    st["when"] = local_when(t, now) if t else ""
+    st["day"] = local_day(t, now) if t else ""
+    st["today"] = st["day"] == "today"
+    st["running"] = checks.running(data_dir)
+    st["battery"] = checks.battery() if st["running"] else None
+    st["nocheck"] = no_check_today(db, now)
+    return st
+
+
+NOCHECK_HOUR = 10  # by this local hour a daily check should have started
+
+
+DAILY_SCOPES = ("all", "scheduled", "quick", "aborted")  # a retry of one company or a subset says nothing; an
+# outage-aborted run ran but stopped (the red banner covers it), so it is not "no check"
+
+
+def no_check_today(db: Database, now: datetime | None = None) -> bool:
+    """True when no daily-kind run (all / scheduled / quick; never a one-company retry or a subset) started OR
+    finished today (local time) by 10:00, or the newest such run is more than 24 hours old (or there is none).
+    Quiet before 10:00 unless the newest run is stale."""
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    marks = ",".join("?" for _ in DAILY_SCOPES)
+    rows = db.conn.execute(f"SELECT started_at, finished_at FROM fetch_run_summaries WHERE scope IN ({marks}) "
+                           "ORDER BY id DESC LIMIT 10", DAILY_SCOPES).fetchall()
+    runs = []
+    for r in rows:
+        ts = [t.astimezone() for t in (_utc(r["started_at"]), _utc(r["finished_at"])) if t is not None]
+        if ts:
+            runs.append(ts)
+    if not runs:
+        return True
+    if (now - max(runs[0])).total_seconds() > 24 * 3600:
+        return True
+    ran_today = any(t.date() == now.date() for ts in runs for t in ts)
+    return now.hour >= NOCHECK_HOUR and not ran_today
 
 
 def local_when(t: datetime, now: datetime | None = None) -> str:

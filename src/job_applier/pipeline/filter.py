@@ -13,12 +13,14 @@ specific human-readable reason, stored with the job so criteria can be tuned.
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date, datetime, timezone
 from functools import lru_cache
 
 from typing import NamedTuple
 
 from ..models import Criteria, Job, Remote, Stage
+from ..textutil import path_location
 
 # Workday shows "2 Locations" instead of names: that is "unknown", not "elsewhere". Unknown is PROVISIONAL.
 _PLACEHOLDER_LOCATION = re.compile(
@@ -32,13 +34,23 @@ def is_placeholder_location(location: str) -> bool:
     return bool(_PLACEHOLDER_LOCATION.fullmatch((location or "").strip()))
 
 
+@lru_cache(maxsize=2048)
+def fold(text: str) -> str:
+    """Accent-insensitive form: 'Développeur' -> 'Developpeur', curly apostrophes -> '. Case is kept (short
+    ALL-CAPS terms such as 'IT' and 'ON' are case-sensitive)."""
+    if text.isascii():
+        return text
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
 @lru_cache(maxsize=512)
 def _term_regex(term: str) -> re.Pattern[str]:
     return re.compile(r"(?<![a-z0-9])" + re.escape(term.strip()) + r"(?![a-z0-9])", re.I)
 
 
 def matches_term(text: str, term: str) -> bool:
-    return bool(term.strip()) and _term_regex(term).search(text) is not None
+    return bool(term.strip()) and _term_regex(fold(term)).search(fold(text)) is not None
 
 
 def _first_match(text: str, terms: list[str]) -> str | None:
@@ -56,9 +68,9 @@ def matches_location_term(text: str, term: str) -> bool:
     This lets ``ON`` match "Toronto, ON" without matching "on-site" or "Hybrid - on call".
     Only locations use this rule; title terms stay case-insensitive.
     """
-    t = term.strip()
+    t = fold(term.strip())
     if 0 < len(t) <= 3 and t.isalpha() and t.isupper():
-        return _code_regex(t).search(text) is not None
+        return _code_regex(t).search(fold(text)) is not None
     return matches_term(text, term)
 
 
@@ -84,7 +96,7 @@ def _flex_regex(term: str) -> re.Pattern[str]:
 
 
 def flex_match(text: str, term: str) -> bool:
-    return bool(term.strip()) and _flex_regex(term).search(text) is not None
+    return bool(term.strip()) and _flex_regex(fold(term)).search(fold(text)) is not None
 
 
 def _flex_first(text: str, terms: list[str]) -> str | None:
@@ -131,11 +143,25 @@ def _title_gate(title: str, criteria: Criteria) -> bool:
     return _flex_first(title, criteria.title_strong + criteria.title_weak) is not None
 
 
+# Level II / 2 (A60): "Software Engineer II", "Developer 2", "Level 2". Not excluded by title: the years rule decides
+# (kept at max_required_years or less, or when no years are stated). With no description yet it is PROVISIONAL.
+LEVEL_PENDING_PREFIX = "level II pending description"
+_LEVEL_II = re.compile(r"(?<![\w.#/+-])(?:level\s+|lvl\.?\s+)?(?:ii|2)(?![\w.#%/+])"
+                       r"|(?<=[A-Za-z])[-\u2013\u2014](?:ii|2)(?![\w.#%/+])", re.I)  # also "Engineer-II", "Engineer\u2013II"
+_NOT_A_LEVEL = re.compile(r"\b(tier|phase|stage|part|team|region|zone|step|group|round)[\s\-\u2013\u2014]+(?:level\s+)?(?:ii|2)\b", re.I)
+
+
+def is_level_ii(title: str) -> bool:
+    t = title or ""
+    return _LEVEL_II.search(t) is not None and _NOT_A_LEVEL.search(t) is None
+
+
 def title_block(job: Job, criteria: Criteria) -> str:
     """Why the TITLE alone rules the job out ('' when it does not). Needs no description.
 
-    II, III, IV and "Level 3/4" are excluded outright via title_exclude. Junior words (intern, new grad,
-    graduate, junior, entry) are never in title_exclude, so they can never trigger a title exclusion."""
+    III, IV and "Level 3/4" are excluded outright via title_exclude; level II / 2 is not (see ``is_level_ii``).
+    Junior words (intern, new grad, graduate, junior, entry) are never in title_exclude, so they can never
+    trigger a title exclusion."""
     if (term := _first_match(job.title, criteria.title_exclude)) is not None:
         return f"title excluded: '{term}'"
     return ""
@@ -184,6 +210,8 @@ def check_listing(job: Job, criteria: Criteria, *, now: datetime) -> tuple[bool,
         return False, f"{LOCATION_UNCONFIRMED}: no usable location on the posting"
     if verdict == "pending":
         return False, tech_detail
+    if is_level_ii(job.title) and not (job.description_text or "").strip():
+        return False, f"{LEVEL_PENDING_PREFIX}: level II needs the description to check the years"
     return True, ""
 
 
@@ -192,9 +220,19 @@ def listing_stage(job: Job, criteria: Criteria, *, now: datetime) -> tuple[Stage
     ok, reason = check_listing(job, criteria, now=now)
     if ok:
         return Stage.PASSED_FILTER, ""
-    if reason.startswith((LOCATION_UNCONFIRMED, TECH_PENDING_PREFIX)):
+    if reason.startswith((LOCATION_UNCONFIRMED, TECH_PENDING_PREFIX, LEVEL_PENDING_PREFIX)):
         return Stage.PROVISIONAL, reason
     return Stage.FILTERED_OUT, reason
+
+
+def maybe_reason(reason: str) -> str:
+    """Plain words for a PROVISIONAL role on the Board's Maybe chip ('' when the reason is not a provisional one)."""
+    r = (reason or "").lower()
+    if r.startswith(LOCATION_UNCONFIRMED):
+        return "Location not confirmed yet"
+    if r.startswith((TECH_PENDING_PREFIX, LEVEL_PENDING_PREFIX.lower())):
+        return "Waiting for the description"
+    return ""
 
 
 def evaluate(job: Job, criteria: Criteria, *, now: datetime) -> tuple[Stage, str]:
@@ -208,7 +246,7 @@ def evaluate(job: Job, criteria: Criteria, *, now: datetime) -> tuple[Stage, str
 
 
 REJECT_LABELS = {"NOT_TECHNICAL": "Not a technical role", "TECH_PENDING": "Technical evidence pending",
-                 "TITLE_NOT_INCLUDED": "Title not in scope", "TITLE_EXCLUDED": "Title excluded",
+                 "LEVEL_PENDING": "Level II pending description", "TITLE_NOT_INCLUDED": "Title not in scope", "TITLE_EXCLUDED": "Title excluded",
                  "STUDENT_ONLY": "Student only", "NON_CANADA": "Not in Canada"}
 
 
@@ -232,6 +270,8 @@ def reason_code(reason: str, criteria: Criteria | None = None) -> str:
         return "NOT_TECHNICAL"
     if low.startswith(TECH_PENDING_PREFIX):
         return "TECH_PENDING"
+    if low.startswith(LEVEL_PENDING_PREFIX.lower()):
+        return "LEVEL_PENDING"
     if low.startswith(LOCATION_UNCONFIRMED):
         return "LOCATION_UNCONFIRMED"
     if low.startswith("location"):
@@ -250,27 +290,36 @@ def reason_code(reason: str, criteria: Criteria | None = None) -> str:
     return "OTHER"
 
 
-# Years rule. The LARGEST explicit requirement in title + description decides. A range keeps both ends
-# ("2-4 years": minimum 2, top 4). "N+" / "N or more" means more than N, so "3+" is excluded and "2+" kept.
+# Years rule. The LARGEST explicit requirement in title + description decides, and a range counts by its MINIMUM
+# ("2-5 years" is 2, so it passes a 3-year limit; "2 \u00e0 4 ans" is 2; the top is kept for display only). "N+" / "N or more" means more than N, so "3+" is excluded and "2+" kept.
 # "minimum / at least / requires N years" and a bare "N years of experience" mean N, so exactly 3 is kept and
 # 4 is not. Word numbers work ("five years"), so do "yrs", the reversed form ("Experience: 5+ years") and
 # requirements without the word experience ("5+ years building distributed systems"). Years that describe the
 # company, and optional ones ("preferred", "an asset"), are skipped.
-_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+          # French (A61): "trois ans d'experience", "minimum de cinq ans"
+          "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "sept": 7, "huit": 8, "neuf": 9, "dix": 10}
 _NUM = r"(?:\d{1,2}|" + "|".join(_WORDS) + r")"
 _YEARS = re.compile(
-    r"(?<![\w.])(?P<lead>(?:minimum|min\.?|at least|requires?|with)\s+(?:of\s+)?)?"
+    r"(?<![\w.])(?P<lead>(?:minimum|min\.?|at least|requires?|with|au moins|au minimum|requiert|exige|avec)\s+(?:of\s+|de\s+|d['\u2019]\s*)?)?"
     rf"(?P<a>{_NUM})\s*(?:\(\d+\)\s*)?"
-    rf"(?:(?P<rng>-|\u2013|\u2014|to)\s*(?P<b>{_NUM})\s*)?"
-    r"(?P<plus>\+|plus\b|or more\b)?\s*(?:years?|yrs?)\b"
-    r"(?P<tail>[^.\n;]{0,60}?\bexperience)?", re.I)
-_ABOUT_THE_COMPANY = re.compile(r"\b(we|our|company|firm|founded|combined|collective|history|decades|legacy)\b", re.I)
-_REQUIRING = re.compile(r"\b(requires?|required|must|need|needs|seeking|looking for|minimum|at least)\b", re.I)
-_OPTIONAL = re.compile(r"\b(preferred|bonus|nice to have|a plus|an asset|desirable|ideally)\b", re.I)
-_REQUIRED_WORD = re.compile(r"\b(required|requires?|must|mandatory|essential|minimum)\b", re.I)
-_EXPERIENCE_LABEL = re.compile(r"\b(experience|requirements?|qualifications?)\s*[:\-\u2013\u2014(]*\s*$", re.I)
-_FOLLOW_WORDS = re.compile(r"\s*(?:of|in|with|as|building|developing|designing|working|writing|using|deploying)\b", re.I)
-_NOT_A_REQUIREMENT_LEAD = re.compile(r"\b(past|last|next|within|every|for|after|in the)\s+$", re.I)
+    rf"(?:(?P<rng>-|\u2013|\u2014|to|\u00e0|a)\s*(?P<b>{_NUM})\s*)?"
+    r"(?P<plus>\+|plus\b|or more\b)?\s*(?:years?|yrs?|ans?|ann[e\u00e9]es?)\b"
+    r"(?P<plus2>\s+(?:et|ou)\s+plus\b)?"
+    r"(?P<tail>[^.\n;]{0,60}?\bexp[e\u00e9]rience)?", re.I)
+_ABOUT_THE_COMPANY = re.compile(
+    r"\b(we|our|company|firm|founded|combined|collective|history|decades|legacy|nous|notre|nos|entreprise|fond[e\u00e9]e?|depuis)\b", re.I)
+_REQUIRING = re.compile(
+    r"\b(requires?|required|must|need|needs|seeking|looking for|minimum|at least|requis|requise|exige|doit|au moins|recherchons)\b", re.I)
+_OPTIONAL = re.compile(
+    r"\b(preferred|bonus|nice to have|a plus|an asset|desirable|ideally|atout|pr[e\u00e9]f[e\u00e9]r[e\u00e9]e?|souhait[e\u00e9]e?|id[e\u00e9]alement)\b", re.I)
+_REQUIRED_WORD = re.compile(
+    r"\b(required|requires?|must|mandatory|essential|minimum|requis|requise|exig[e\u00e9]e?|obligatoire)\b", re.I)
+_EXPERIENCE_LABEL = re.compile(r"\b(experience|exp[e\u00e9]rience|requirements?|qualifications?|exigences)\s*[:\-\u2013\u2014(]*\s*$", re.I)
+_FOLLOW_WORDS = re.compile(
+    r"\s*(?:(?:of|in|with|as|building|developing|designing|working|writing|using|deploying)\b|d['\u2019]|de\b|en\b|dans\b|comme\b)", re.I)
+_NOT_A_REQUIREMENT_LEAD = re.compile(
+    r"\b(past|last|next|within|every|for|after|in the|depuis|pendant|il y a|au cours de|dans les)\s+$", re.I)
 
 
 class YearsRequirement(NamedTuple):
@@ -288,8 +337,8 @@ class YearsRequirement(NamedTuple):
 
     @property
     def effective(self) -> int:
-        """The number to compare with a limit: the top of a range, else the minimum."""
-        return max(self.minimum, self.top)
+        """The number to compare with a limit: the MINIMUM stated ("2-5 years" is 2: a new grad can meet the low end)."""
+        return self.minimum
 
     @property
     def display(self) -> str:
@@ -313,7 +362,7 @@ def required_years(text: str) -> YearsRequirement:
         after = re.split(r"[.;\n]", after_full)[0]  # the rest of THIS clause only
         labelled = bool(_EXPERIENCE_LABEL.search(before))
         follows = bool(_FOLLOW_WORDS.match(after_full)) and not _NOT_A_REQUIREMENT_LEAD.search(before)
-        if not (m.group("lead") or m.group("plus") or m.group("rng") or m.group("tail") or labelled or follows):
+        if not (m.group("lead") or m.group("plus") or m.group("plus2") or m.group("rng") or m.group("tail") or labelled or follows):
             continue  # "3 years old", "for 5 years": not an experience requirement
         sentence_start = max(before.rfind("."), before.rfind("\n"), before.rfind(";"))
         sentence = before[sentence_start + 1:]
@@ -327,8 +376,8 @@ def required_years(text: str) -> YearsRequirement:
             continue  # "5+ years required, Kubernetes preferred" is NOT optional: 'required' comes first
         low = _num(m.group("a"))
         top = _num(m.group("b")) if m.group("b") else 0
-        cand = YearsRequirement(low, bool(m.group("plus")) and not top, top, text[m.start(): m.end()].strip())
-        if (cand.effective, cand.plus) > (best.effective, best.plus):
+        cand = YearsRequirement(low, bool(m.group("plus") or m.group("plus2")) and not top, top, text[m.start(): m.end()].strip())
+        if not best.wording or (cand.effective, cand.plus) > (best.effective, best.plus):
             best = cand
     return best
 
@@ -375,9 +424,10 @@ def stretch_flags(job: Job) -> list[str]:
 # requires being a student during or after the term. Vague wording ("students or recent graduates", "currently
 # pursuing a degree") is kept: the owner is still enrolled until May 2027. A missing description is kept.
 STUDENT_ONLY_PREFIX = "student only"
-_INTERN_WORD = re.compile(r"\b(intern|interns|internship|internships|co-?op|co-?ops|work[- ]term|student)\b", re.I)
+_INTERN_WORD = re.compile(r"\b(intern|interns|internship|internships|co-?op|co-?ops|work[- ]term|student|stagiaires?)\b", re.I)
 _WELCOMES_GRADS = re.compile(
     r"\b(recent|new|fresh)\s+(?:college\s+|university\s+)?grad(?:uate)?s?\b|\bnew[- ]?grads?\b|"
+    r"\bnouvea(?:u|ux|lle|lles)\s+dipl[o\u00f4]m[e\u00e9]e?s?\b|\bfinissant(?:e|es|s)?\b|\bjeunes?\s+dipl[o\u00f4]m[e\u00e9]e?s?\b|"
     r"\bgraduat(?:ing|e|es|ed)\s+(?:in|by|before)\s+(?:\w+\s+)?20(?:26|27)\b|"
     r"\bgraduated\s+within\b|\bopen to (?:recent )?graduates\b|\bgraduates? (?:are|is) (?:welcome|eligible)\b", re.I)
 _STUDENT_ONLY = re.compile(
@@ -435,7 +485,31 @@ def location_status(job: Job, criteria: Criteria) -> str:
     location = job.location.strip()
     if not location or _PLACEHOLDER_LOCATION.fullmatch(location):
         # Found through a Canada-only list query (Workday country facet): still Canada-scoped, just not named.
-        return "ok" if job.location_scope == CANADA_FACET else "provisional"
+        if job.location_scope == CANADA_FACET:
+            return "ok"
+        # Workday puts the primary location in the posting path ("/job/Toronto-ON/..."): when that names Canada, the
+        # role counts even though the list says "2 Locations". Never used to reject: other locations may be Canadian.
+        if (path_loc := workday_path_location(job)) and _location_match(path_loc, job, criteria) == "ok":
+            return "ok"
+        return "provisional"
+    return _location_match(location, job, criteria)
+
+
+def workday_path_location(job: Job) -> str:
+    """The primary location named in a Workday posting's own path ('' for other sources or no usable slug)."""
+    return path_location(job.source_job_id) if job.source == "workday" else ""
+
+
+def display_location(job: Job) -> str:
+    """The location to show: the stored one, or for a placeholder on Workday the one in the posting path."""
+    loc = (job.location or "").strip()
+    if loc and not _PLACEHOLDER_LOCATION.fullmatch(loc):
+        return loc
+    return workday_path_location(job) or loc
+
+
+def _location_match(location: str, job: Job, criteria: Criteria) -> str:
+    wanted = criteria.locations_include
     ambiguous = {a.strip().lower() for a in criteria.locations_ambiguous}
     for w in wanted:
         if w.strip().lower() in ambiguous:
@@ -445,7 +519,7 @@ def location_status(job: Job, criteria: Criteria) -> str:
     for w in wanted:
         if w.strip().lower() in ambiguous and matches_location_term(location, w):
             # needs a Canadian token beyond the ambiguous name itself
-            rest = _term_regex(w).sub(" ", location)
+            rest = _term_regex(fold(w)).sub(" ", fold(location))
             if any(matches_location_term(rest, x) for x in wanted if x.strip().lower() not in ambiguous):
                 return "ok"
     if job.remote == Remote.REMOTE and any(w.strip().lower() == "remote" for w in wanted):

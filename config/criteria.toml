@@ -18,11 +18,15 @@ title_include = [
   "data", "analytics", "machine learning", "ml", "ai", "llm", "mlops",
   "research scientist", "applied scientist",
   # quality, security, mobile, embedded
-  "qa", "sdet", "test automation", "security", "cybersecurity",
+  "qa", "sdet", "test automation", "security", "cybersecurity", "cyber",
   "mobile", "ios", "android", "embedded", "firmware",
   # families counted case by case (most also contain "engineer", listed so they survive an edit of that word)
   "support engineer", "systems analyst", "test engineer", "verification", "automation",
   "reliability", "solutions engineer", "technical analyst",
+  # French titles common in Canada (A61). Matching ignores accents ("Développeur" = "Developpeur"). "Stagiaire"
+  # (intern) and "nouveau diplômé" / "finissant" (new grad) are level words: they never decide on their own.
+  "développeur", "développeuse", "ingénieur", "ingénieure", "programmeur", "programmeuse", "analyste", "logiciel",
+  "informatique", "cybersécurité", "génie",
 ]
 
 # ---- Is the title really a technical role? (decision A19) -------------------------------------------------------
@@ -34,7 +38,7 @@ title_include = [
 #      evidence_min DISTINCT tech_evidence words; else NOT_TECHNICAL. With no description yet it is kept as
 #      PROVISIONAL ("technical evidence pending") and judged again when the description loads.
 #   4. none of the include words                   => TITLE_NOT_INCLUDED
-# Matching: whole words, any case, hyphen = space ("front-end" = "front end"), plain plurals. A trailing * means any
+# Matching: whole words, any case, accents ignored, hyphen = space ("front-end" = "front end"), plain plurals. A trailing * means any
 # word ending ("pharmac*"). Short ALL-CAPS terms ("IT", "C") are case-sensitive. Engineering disciplines (electrical,
 # photonic, structural, aerospace, mechanical...) and "technician", "project", "supervisor" are deliberately NOT in
 # nontech_family: they go through rule 3 and are judged case by case on the description.
@@ -46,16 +50,28 @@ title_strong = [
   "security engineer", "network engineer", "cloud engineer", "systems administrator", "sysadmin", "qa engineer",
   "test automation", "programmer analyst", "programmer-analyst", "web developer", "data science",
   "information security", "security analyst", "security specialist", "forward deployed engineer",
-  "research engineer", "incident response", "applied ai", "information technology", "it support", "help desk",
+  "cyber engineer", "cyber analyst", "cyber developer", "cyber architect", "research engineer", "incident response", "applied ai", "information technology", "it support", "help desk",
   "helpdesk", "desktop support", "network administrator", "network technician", "computer technician",
   "desktop technician", "it technician", "computer vision", "computer science", "computer engineer",
   "computer engineering", "computer architecture", "robotics software", "database", "growth engineer", "IT",
+  # French (A61): clearly technical on their own
+  "développeur", "développeuse", "programmeur", "programmeuse", "logiciel", "informatique", "cybersécurité",
+  "cyber sécurité", "analyste programmeur", "analyste-programmeur", "analyste de données", "analyste des données",
+  "analyste en données", "analyste en cybersécurité", "analyste en sécurité", "analyste sécurité",
+  "ingénieur de données", "ingénieure de données", "ingénieur des données", "ingénieure des données",
+  "ingénieur en données", "ingénieure en données", "ingénieur ia", "ingénieure ia", "science des données",
+  "scientifique de données", "scientifique des données", "apprentissage automatique",
+  "ingénieur réseau", "ingénieure réseau", "TI",
 ]
 title_weak = [
   "engineer", "engineering", "front end", "web", "platform", "sdk", "api", "infrastructure", "cloud", "systems",
   "data", "analytics", "ml", "ai", "qa", "security", "mobile", "verification", "automation", "reliability",
   "support engineer", "systems analyst", "test engineer", "solutions engineer", "technical analyst", "programmer",
   "computer", "robotics", "hardware", "electrical", "technician", "product engineer",
+  "ingénieur", "ingénieure", "analyste", "génie",
+  # "Cyber" alone (Cyber Risk Specialist, Cyber Implementation Specialist) is often a business role: weak (A65).
+  # Generic "Carrière en ..." career-page titles are weak too.
+  "cyber", "intelligence artificielle",
 ]
 nontech_family = [
   "cashier", "checkout", "store", "retail", "teller", "representative", "mortgage", "claims", "guard",
@@ -63,6 +79,10 @@ nontech_family = [
   "welder", "cnc", "coating", "actuarial", "investment", "annotation", "banker", "underwriter", "merchandis*",
   "stocker", "cook", "barista", "janitor", "custodian", "pharmac*", "bookkeep*", "accountant", "recruiter",
   "marketing", "translator", "housekeeper", "receptionist", "dishwasher", "bartender",
+  # French (A61)
+  "financier", "financière", "crédit", "conseiller", "conseillère", "comptable", "ventes", "vente",
+  "caissier", "caissière", "représentant*", "infirmier*", "magasin", "chauffeur", "entrepôt",
+  "cuisinier", "serveur", "serveuse", "paie", "juridique", "affaires",
 ]
 tech_evidence = [
   "python", "java", "javascript", "typescript", "c++", "c#", "C", "golang", "rust", "kotlin", "swift", "sql", "nosql",
@@ -86,9 +106,16 @@ evidence_min = 3
 title_exclude = [
   "senior", "sr", "staff", "principal", "manager", "director",
   "head of", "vp", "vice president", "chief", "distinguished",
-  # Levels: II, III, IV and "Level 3/4" are excluded outright. Intern, new grad, graduate, junior and entry
-  # never exclude a title.
-  "ii", "iii", "iv", "level 3", "level 4", "level iii", "level iv",
+  # Levels: III, IV and "Level 3/4" are excluded outright. Level II / 2 ("Software Engineer II", "Developer 2") is
+  # NOT excluded by title (A60; "Engineer-II" and "Engineer–II" count as II too): it goes to the years rule and is kept when the description asks max_required_years
+  # or fewer (or states no years); with no description yet it is PROVISIONAL ("Maybe" on the Board) until it loads.
+  # Intern (stagiaire), new grad (nouveau diplômé, finissant), graduate, junior and entry never exclude a title.
+  "iii", "iv", "level 3", "level 4", "level iii", "level iv", "niveau 3", "niveau 4", "niveau iii", "niveau iv",
+  # French seniority and management (A61). French non-software engineering disciplines are excluded exactly like the
+  # English ones below (owner rule; A92 supersedes the A87 French-only exception). "chef" stays (seniority).
+  "directeur", "directrice", "gestionnaire", "chef", "expert", "experte", "chef d'équipe", "vice-président", "vice-présidente",
+  "développeur des affaires", "développeuse des affaires", "développement des affaires", "développeur d'affaires",
+  "ressources humaines",
   # business and non-technical families
   "mba", "marketing", "sales", "account executive", "finance", "accounting",
   "legal", "counsel", "recruiter", "recruiting", "business development",
@@ -97,6 +124,7 @@ title_exclude = [
   "developer relations", "devrel",
   # engineering that is not software
   "mechanical", "civil", "chemical", "manufacturing", "industrial",
+  "mécanique", "génie civil", "chimique", "fabrication", "industriel", "industrielle",
   "facilities", "process engineer", "quality assurance specialist",
 ]
 
@@ -108,7 +136,9 @@ title_exclude = [
 # matches "Toronto, ON" but not "on-site". Codes that are also other countries
 # (SK Slovakia, NL Netherlands, PE Peru) are left out; their cities are listed.
 # Postings with no location, or a placeholder such as "2 Locations", cannot be judged: they are stored as
-# PROVISIONAL (location unconfirmed), never counted as matches and never auto-applied.
+# PROVISIONAL (location unconfirmed), never auto-applied, and shown under the Board's "Maybe" chip instead of
+# disappearing. A Workday posting whose own path names a Canadian place ("/job/Toronto-ON/...") counts as located
+# even when the list says "2 Locations" (A62); the rest are resolved from the posting detail on the next enrich.
 # locations_ambiguous: names that are also big non-Canadian cities; they count only with a Canadian token beside
 # them ("London, ON" yes, "London, UK" no).
 locations_include = [
@@ -136,6 +166,7 @@ allowed_remote = ["remote", "hybrid", "onsite", "unknown"]
 
 # Skip postings whose description mentions any of these.
 # Reject postings that REQUIRE more years of experience than this (a new grad can stretch to 3, not 8).
+# A range counts by its MINIMUM ("2-5 years" and "2 à 4 ans" are 2, so they pass); "N+" counts as more than N.
 # 0 turns it off. Run `./run refilter` after changing it.
 max_required_years = 3
 # "security clearance" / Controlled Goods are NOT rejects: the dashboard shows them as a stretch note.

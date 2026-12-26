@@ -32,7 +32,8 @@ from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, Queu
 from ..net import HttpClient
 from ..textutil import clean_title
 from ..netcheck import DEAD_DOMAIN_NOTE, is_connection_error, is_dns_only_error, is_outage_error
-from .filter import check_description, evaluate, listing_stage, location_status, reason_code, rule_block
+from .filter import (LEVEL_PENDING_PREFIX, LOCATION_UNCONFIRMED, TECH_PENDING_PREFIX, check_description, evaluate,
+                     is_placeholder_location, listing_stage, location_status, reason_code, rule_block, workday_path_location)
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +69,9 @@ class IngestReport:
     outage_aborted: bool = False  # most of the first attempts failed on the network: the run was stopped
     outage_skipped: list[str] = field(default_factory=list)  # never attempted because the run was aborted
     excluded: int = 0  # inactive or manual-only companies left alone
+    ok_ids: list[str] = field(default_factory=list)  # fetched fine (see ``empty_ok`` for the ones with zero jobs)
+    stopped: bool = False  # the owner (or a SIGTERM) asked the run to stop
+    stopped_ids: list[str] = field(default_factory=list)  # not attempted because the run was stopped
 
     def summary_lines(self) -> list[str]:
         lines = [
@@ -136,6 +140,38 @@ def _priority_rank(company: Company) -> int:
     return {"A": 0, "B": 1, "C": 2, "P1": 0, "P2": 1, "P3": 2}.get(company.priority.strip().upper(), 3)
 
 
+VALUE_DAYS = 60
+RECENT_RUNS = 5
+_PASSING = ("passed_filter", "scored", "shortlisted", "applied")
+
+
+def value_ranks(db: Database, now: datetime | None = None) -> dict[str, tuple[int, int]]:
+    """company_id -> (tier, recent failures). Tier 0: never fetched (new companies are read first); 1: produced a
+    passing role in the last 60 days; 2: has any jobs; 3: the rest. Failures = failed fetches among the company's
+    last 5 runs. Lower sorts first. A company missing from the result has no history at all: tier 0."""
+    now = now or datetime.now(timezone.utc)
+    since = (now - timedelta(days=VALUE_DAYS)).replace(microsecond=0).isoformat()
+    marks = ",".join("?" for _ in _PASSING)
+    good = {r[0] for r in db.conn.execute(
+        f"SELECT DISTINCT company_id FROM jobs WHERE stage IN ({marks}) AND first_seen >= ?", (*_PASSING, since))}
+    anyjobs = {r[0] for r in db.conn.execute("SELECT DISTINCT company_id FROM jobs")}
+    fails: dict[str, int] = {}
+    for r in db.conn.execute(
+            "SELECT company_id, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS f FROM (SELECT company_id, ok, ROW_NUMBER() OVER "
+            "(PARTITION BY company_id ORDER BY id DESC) AS n FROM fetch_runs) WHERE n <= ? GROUP BY company_id", (RECENT_RUNS,)):
+        fails[r[0]] = int(r[1] or 0)
+    fetched = {r[0] for r in db.conn.execute("SELECT DISTINCT company_id FROM fetch_runs")}
+    return {cid: (0 if cid not in fetched else 1 if cid in good else 2 if cid in anyjobs else 3, fails.get(cid, 0))
+            for cid in anyjobs | set(fails) | good | fetched}
+
+
+def order_by_value(db: Database, companies: list[Company], now: datetime | None = None) -> list[Company]:
+    """Most useful first, so a run cut short has already read the best companies: value tier, then fewest recent
+    failures, then API boards before browser-rendered sites, then the priority letter and name."""
+    ranks = value_ranks(db, now)
+    return sorted(companies, key=lambda c: (*ranks.get(c.company_id, (0, 0)), _is_browser(c), _priority_rank(c), c.name))
+
+
 def due_companies(
     db: Database, companies: list[Company], settings: IngestSettings, now: datetime
 ) -> tuple[list[Company], list[tuple[str, str]]]:
@@ -192,6 +228,7 @@ def _gate_for(fetcher: Fetcher | None, gates: dict[str, threading.Semaphore]):
 
 _DEFERRED = "__deferred__"
 _OUTAGE_STOP = "__outage_stop__"
+_STOPPED = "__stopped__"
 
 
 def _call_with_timeout(fn, timeout: float):
@@ -251,12 +288,16 @@ def ingest_all(
     now: datetime | None = None,
     force: bool = False,
     skip_ids: set[str] | frozenset[str] | None = None,
+    stop=None,
+    progress=None,
 ) -> IngestReport:
     """Fetch every active company that has a fetchable source (``force`` ignores the schedule; so does a run
     with explicit ``company_ids``, which is a subset by request). Each fetch is bounded by
     ``company_timeout_seconds``; ``max_run_seconds`` caps the whole run, and companies it cuts off are listed in
     ``report.deferred`` (never silently dropped). API boards go first, browser-rendered sites last. One summary
-    row per run goes to ``fetch_run_summaries``."""
+    row per run goes to ``fetch_run_summaries`` and one row per company to ``fetch_company_results``.
+    ``stop()`` (true = stop now) leaves the companies not yet started as ``report.stopped_ids``; ``progress(done,
+    total, new_jobs)`` is called after every company."""
     now = now or datetime.now(timezone.utc)
     run_started = _utc_iso()
     report = IngestReport()
@@ -277,8 +318,9 @@ def ingest_all(
         companies, report.skipped_schedule = due_companies(db, companies, ingest_settings, datetime.now(timezone.utc))
     companies, unfetchable = _split_unfetchable(companies)
     report.skipped_no_url = unfetchable
-    # API boards first (fast, rate-limit aware), browser-rendered careers sites last; priority companies first inside each.
-    companies.sort(key=lambda c: (_is_browser(c), _priority_rank(c), c.name))
+    # Most valuable companies first (passing roles in the last 60 days, then any jobs, then the rest; fewest recent
+    # failures breaks ties), so a run cut short has read the best ones. Per-host limits are kept by the fetch gates.
+    companies = order_by_value(db, companies, now)
     timeout = float(ingest_settings.company_timeout_seconds or 0)
     cap = float(ingest_settings.max_run_seconds or 0)
     t_start = time.monotonic()
@@ -293,7 +335,11 @@ def ingest_all(
     totals = {"n": 0, "net": 0}
     pending_dns: list[_Fetched] = []  # lone DNS failures: decided at the end (dead domain vs outage)
 
+    done = {"n": 0}
+
     def fetch(c: Company) -> _Fetched:
+        if stop is not None and stop():
+            return _Fetched(c, _safe_fetcher(c), error=_STOPPED)
         if outage.is_set():
             return _Fetched(c, _safe_fetcher(c), error=_OUTAGE_STOP)
         if over_cap():
@@ -328,6 +374,21 @@ def ingest_all(
         return True
 
     def apply(fetched: _Fetched, pool) -> None:
+        try:
+            apply_one(fetched, pool)
+        finally:
+            done["n"] += 1
+            if progress is not None:
+                try:
+                    progress(done["n"], len(companies), report.new_jobs)
+                except Exception:  # noqa: BLE001 - progress is only for show
+                    pass
+
+    def apply_one(fetched: _Fetched, pool) -> None:
+        if fetched.error == _STOPPED:
+            report.stopped = True
+            report.stopped_ids.append(fetched.company.company_id)
+            return
         if fetched.error == _DEFERRED:
             report.deferred.append(fetched.company.company_id)
             return
@@ -384,8 +445,8 @@ def ingest_all(
             f.error = f"{DEAD_DOMAIN_NOTE}"
             report.attempted += 1
             _safe_apply(db, http, criteria, ingest_settings, f, now, report, None)
-    if report.outage_aborted and not report.attempted:
-        return report  # nothing real happened: keep the last real summary instead of a row of zeros
+    if report.outage_aborted and not report.attempted and report.scope != "subset":
+        report.scope = "aborted"  # nothing real happened: kept apart so it never passes for a "last full check"
     _record_summary(db, report, started_at=run_started, active=n_active)
     return report
 
@@ -406,11 +467,14 @@ def _record_summary(db: Database, report: IngestReport, *, started_at: str, acti
             "unverified": report.unverified,
             "outage": {"failed": len(report.outage_companies), "not_attempted": len(report.outage_skipped),
                        "aborted": report.outage_aborted},
+            "stopped": report.stopped,
         }
         report.summary_id = db.record_fetch_summary(
             started_at=started_at, scope=report.scope, active=active, attempted=report.attempted,
             ok=report.companies_ok, empty=len(report.empty_ok), failed=len(report.companies_failed),
             skipped_no_source=len(detail["no_source"]), deferred=len(report.deferred), detail=detail)
+        from .. import checks
+        db.record_company_results(report.summary_id, checks.rows_from_report(db, report, report.summary_id))
     except Exception as e:  # noqa: BLE001
         log.warning("could not record the fetch run summary: %s", type(e).__name__)
 
@@ -494,6 +558,7 @@ def _apply_fetched(
             db.record_fetch_run(company.company_id, started_at=started, ok=False,
                                 error=f"{SUSPECT_ZERO}: returned 0 jobs (last good run: {prev})")
             report.companies_ok += 1
+            report.ok_ids.append(company.company_id)
             return
         # the board stayed empty for several runs in a row: believe it
     ratio = settings.canary_drop_ratio
@@ -533,6 +598,7 @@ def _apply_fetched(
         if prev or n >= EMPTY_STREAK_WARN:
             report.empty_fetches.append((company.company_id, n))
     report.companies_ok += 1
+    report.ok_ids.append(company.company_id)
     report.new_jobs += len(new_ids)
     report.closed_jobs += len(closed)
 
@@ -742,6 +808,35 @@ def _title_priority(title: str, terms: list[str]) -> int:
     return sum(1 for t in terms if t and t.lower() in low)
 
 
+ENRICH_BACKOFF_DAYS = 7  # a provisional role whose description read did not resolve it is not read again for this long
+BACKLOG_SHARE = 3  # the normal (passed-filter) backlog is guaranteed at least 1/BACKLOG_SHARE of the browser reads per run
+LOCATION_DETAIL_PER_RUN = 150  # Workday detail reads made only to find a location (the description is already stored)
+
+
+def _enrich_rank(state: JobState) -> int:
+    """0 location unconfirmed, 1 technical evidence pending, 2 level II pending, 3 everything else: the provisional
+    roles (hidden from the main Board count) are read first, so the Maybe chip drains before the backlog does."""
+    if state.stage != Stage.PROVISIONAL:
+        return 3
+    reason = (state.filter_reason or "").lower()
+    if reason.startswith(LOCATION_UNCONFIRMED):
+        return 0
+    if reason.startswith(TECH_PENDING_PREFIX):
+        return 1
+    if reason.startswith(LEVEL_PENDING_PREFIX.lower()):
+        return 2
+    return 3
+
+
+def _needs_location_detail(state: JobState) -> bool:
+    """A provisional Workday role that has its text but still no usable place: its detail page may list it."""
+    job = state.job
+    return (state.stage == Stage.PROVISIONAL and job.source == "workday"
+            and (state.filter_reason or "").lower().startswith(LOCATION_UNCONFIRMED)
+            and (not job.location.strip() or is_placeholder_location(job.location))
+            and not workday_path_location(job))
+
+
 def enrich_missing(
     db: Database,
     http: HttpClient,
@@ -771,9 +866,28 @@ def enrich_missing(
     cap = BROWSER_ENRICH_PER_RUN if browser_limit is None else max(0, browser_limit)
     terms = priority_terms or []
     fetchers: dict[str, Fetcher | None] = {}
-    pending = [s for s in db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.PROVISIONAL, Stage.SCORED, Stage.SHORTLISTED])
-               if not s.job.description_text.strip()]
-    pending.sort(key=lambda s: (-_title_priority(s.job.title, terms), s.job.company_id, _neg(s.last_seen)))
+    live = db.list_jobs(stages=[Stage.PASSED_FILTER, Stage.PROVISIONAL, Stage.SCORED, Stage.SHORTLISTED])
+    since = _iso(now - timedelta(days=ENRICH_BACKOFF_DAYS))
+    waiting = db.recent_enrich_attempts(since)  # tried lately and still provisional: not again yet
+
+    def due(s: JobState) -> bool:
+        return not (s.stage == Stage.PROVISIONAL and s.job.job_id in waiting)
+
+    pending = [s for s in live if not s.job.description_text.strip() and due(s)]
+    location_only = [s for s in live if s.job.description_text.strip() and _needs_location_detail(s) and due(s)]
+    location_only.sort(key=lambda s: (s.job.company_id, _neg(s.last_seen)))
+    pending += location_only[:LOCATION_DETAIL_PER_RUN]
+    pending.sort(key=lambda s: (_enrich_rank(s), -_title_priority(s.job.title, terms), s.job.company_id, _neg(s.last_seen)))
+    # The provisional roles go first, but the normal backlog keeps a guaranteed share of the browser reads.
+    normal_browser = sum(1 for s in pending if _enrich_rank(s) == 3 and s.job.source == "browser")
+    reserve = min(-(-cap // BACKLOG_SHARE), normal_browser)
+    provisional_limit = cap - reserve
+    provisional_browser = 0
+
+    def tried(st: JobState) -> None:
+        if st.stage == Stage.PROVISIONAL:
+            db.record_enrich_attempt(st.job.job_id, _iso(now))
+
     shared_urls: dict[str, int] = {}
     for s in pending:  # one URL for many jobs is a list of openings, not a posting
         shared_urls[s.job.url] = shared_urls.get(s.job.url, 0) + 1
@@ -800,6 +914,11 @@ def enrich_missing(
             if shared_urls.get(job.url, 0) > 1 and not _has_own_page(job):
                 rep.count("listing")
                 continue
+            if _enrich_rank(state) < 3:
+                if provisional_browser >= provisional_limit:
+                    rep.count("over_cap")
+                    continue
+                provisional_browser += 1
             rep.browser_attempts += 1
         new = None
         if company.ats_type == AtsType.WORKDAY:
@@ -809,7 +928,10 @@ def enrich_missing(
                 new = fetcher.enrich(job, company, http)
             except Exception as e:
                 log.warning("enrich failed for %s: %s", job.job_id, e)
-                rep.count("rate_limited" if "429" in str(e) else "no_text")
+                limited = "429" in str(e)
+                rep.count("rate_limited" if limited else "no_text")
+                if not limited:
+                    tried(state)
                 continue
         else:
             reason = "no_text"
@@ -825,13 +947,17 @@ def enrich_missing(
                         break
             if new is None:
                 rep.count(reason)
+                if reason != "rate_limited":
+                    tried(state)
                 continue
         if not new.description_text.strip():  # the fetcher returned the job unchanged
             rep.count("no_text")
+            tried(state)
             continue
+        tried(state)  # if the new text does not resolve it (see _refilter_changed), it waits before the next read
         db.upsert_seen_jobs([new], now=_iso(now))
         rep.enriched += 1
-        if state.score_json:  # scored without a description: discard the score
+        if state.score_json and not job.description_text.strip():  # scored without a description: discard the score
             db.clear_score(job.job_id)
     if criteria is not None and rep.enriched:
         _refilter_changed(db, criteria, now)

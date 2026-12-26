@@ -360,11 +360,11 @@ class VaultAccountTests(unittest.TestCase):
 class SettingsTests(unittest.TestCase):
     def test_defaults(self):
         a = AccountsSettings()
-        self.assertEqual((a.allowed, a.auto_create, a.max_new_per_day), (True, True, 30))
+        self.assertEqual((a.allowed, a.auto_create, a.max_new_per_day), (True, True, 10))
 
     def test_login_config_follows_settings(self):
         prof = SimpleNamespace(email=EMAIL, name="Alex Rivera", phone=PHONE)
-        for acct, want in ((AccountsSettings(), (True, True, 30)), (AccountsSettings(auto_create=False, max_new_per_day=5), (False, True, 5))):
+        for acct, want in ((AccountsSettings(), (True, True, 10)), (AccountsSettings(auto_create=False, max_new_per_day=5), (False, True, 5))):
             with tempfile.TemporaryDirectory() as d:
                 ctx = SimpleNamespace(settings=SimpleNamespace(data_dir=Path(d), accounts=acct), profile=lambda: prof)
                 cfg = cli._login_config(ctx)

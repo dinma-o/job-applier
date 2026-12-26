@@ -273,7 +273,7 @@ def _to_job(company: Company, host: str, site: str, p: dict, today: date, scope:
     if not title or not _PATH_RE.fullmatch(path) or ".." in path:
         log.warning("workday %s: skipping posting with bad title/path %r", company.company_id, path)
         return None
-    location = as_str(p.get("locationsText"))
+    location = _list_location(p)
     return Job(
         job_id=Job.make_id(company.company_id, AtsType.WORKDAY.value, path),
         company_id=company.company_id,
@@ -288,19 +288,56 @@ def _to_job(company: Company, host: str, site: str, p: dict, today: date, scope:
     )
 
 
+_PLACEHOLDER = re.compile(r"^(?:\d+\s+locations?|(?:multiple|various|several|many)\s+locations?|locations?|n/?a|tbd|tba|-+)$", re.I)
+_REQ_ID = re.compile(r"^[A-Za-z]{0,5}[-_ ]?\d[\w-]*$")
+_CANADA_HINT = re.compile(
+    r"(?i:\b(?:canada|canadian|ontario|qu[e\u00e9]bec|british columbia|alberta|manitoba|saskatchewan|nova scotia|new brunswick|"
+    r"newfoundland|prince edward island)\b)|,\s*(?:ON|BC|AB|QC|MB|NS|NB)\b")
+
+
+def _list_location(p: dict) -> str:
+    """The list row's own location text. A placeholder ('2 Locations', empty) is looked up in ``bulletFields`` (some
+    tenants put the place there next to the requisition id) but only when that names Canada, so a guess can never
+    turn a posting into a rejection. The posting path is read by the filter itself (``textutil.path_location``)."""
+    text = as_str(p.get("locationsText"))
+    if text.strip() and not _PLACEHOLDER.fullmatch(text.strip()):
+        return text
+    bullets = p.get("bulletFields")
+    if isinstance(bullets, list):
+        for b in bullets:
+            b = as_str(b).strip()
+            if b and not _REQ_ID.fullmatch(b) and _CANADA_HINT.search(b):
+                return b
+    return text
+
+
+def _descriptor(x) -> str:
+    if isinstance(x, dict):
+        return as_str(x.get("descriptor"))
+    return as_str(x)
+
+
 def _detail_location(info: dict) -> str:
     """Primary + additional locations joined with '; '. The posting's country is appended to the primary one
-    when its name does not already say it ('Toronto, ON' -> 'Toronto, ON, Canada')."""
-    primary = as_str(info.get("location"))
+    when its name does not already say it ('Toronto, ON' -> 'Toronto, ON, Canada'). Falls back to
+    ``jobRequisitionLocation`` when ``location`` is empty; ``additionalLocations`` may hold strings or
+    {descriptor} objects."""
+    req = info.get("jobRequisitionLocation")
+    primary = as_str(info.get("location")) or (_descriptor(req.get("descriptor")) if isinstance(req, dict) else "")
     country = info.get("country")
-    country = as_str(country.get("descriptor")) if isinstance(country, dict) else as_str(country)
+    if not country and isinstance(req, dict):
+        country = req.get("country")
+    country = _descriptor(country)
+    if _PLACEHOLDER.fullmatch(primary.strip()):
+        primary = ""  # "2 Locations" names nothing: the additional locations do
     if primary and country and country.lower() not in primary.lower():
         primary = f"{primary}, {country}"
     names = [primary]
     extra = info.get("additionalLocations")
     if isinstance(extra, list):
-        names += [as_str(x) for x in extra]
-    return "; ".join(dict.fromkeys(n for n in names if n))
+        names += [_descriptor(x) for x in extra]
+    names = [n for n in names if n and not _PLACEHOLDER.fullmatch(n.strip())]
+    return "; ".join(dict.fromkeys(names))
 
 
 detail_location = _detail_location  # public name for pipeline.relocate

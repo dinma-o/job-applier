@@ -72,3 +72,22 @@ def skip_ids(db, settings) -> set[str]:
     except Exception:  # noqa: BLE001
         pass
     return ids
+
+
+def add_manual_only(path: Path | str, company: str, website: str = "", note: str = "Added from Needs you: no working careers page") -> bool:
+    """Add one company to the manual-only list (a .bak of the file is kept). False when it is already listed."""
+    import shutil
+    from datetime import datetime
+
+    path = Path(path)
+    rows = load_manual_only(path)
+    if slugify(company) in ids_of(rows):
+        return False
+    if path.is_file():
+        bak = path.with_name(f"{path.name}.bak-before-needs-{datetime.now().strftime('%Y%m%d')}")
+        if not bak.exists():
+            shutil.copy2(path, bak)
+    rows.append({"company": company, "status": "manual only", "location_note": "", "website_or_contact_page": website,
+                 "email": "", "note": note})
+    csvio.write_csv(path, list(MANUAL_COLUMNS), [[r[c] for c in MANUAL_COLUMNS] for r in rows])
+    return True

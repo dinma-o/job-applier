@@ -41,7 +41,7 @@ class YearsTests(unittest.TestCase):
 
     def test_structured_result(self):
         r = required_years("2-4 years of experience")
-        self.assertEqual((r.minimum, r.top, r.plus, r.effective), (2, 4, False, 4))
+        self.assertEqual((r.minimum, r.top, r.plus, r.effective), (2, 4, False, 2))  # a range counts by its minimum
         r = required_years("3+ years of experience")
         self.assertEqual((r.minimum, r.top, r.plus), (3, 0, True))
         self.assertEqual(required_years("Minimum 3 years").display, "Minimum 3 years")
@@ -49,7 +49,7 @@ class YearsTests(unittest.TestCase):
         self.assertFalse(required_years("").stated)
 
     def test_rejected(self):
-        for t in ("3+ years of experience", "2-4 years of experience", "3-5 years", "4-5 years", "4+ years",
+        for t in ("3+ years of experience", "4-5 years", "4-6 years of experience", "4+ years",
                   "5 years of experience", "5+ years", "five years of experience", "Five (5) years of experience",
                   "5 yrs of experience", "Experience: 5+ years", "Experience: 5 years",
                   "5+ years building distributed systems", "5+ years required, Kubernetes preferred",
@@ -60,7 +60,8 @@ class YearsTests(unittest.TestCase):
 
     def test_accepted(self):
         for t in ("3 years of experience", "minimum 3 years", "Minimum 3 years of experience", "at least 3 years",
-                  "2+ years of experience", "1-3 years of experience", "0-2 years", "three years of experience",
+                  "2+ years of experience", "1-3 years of experience", "0-2 years", "2-4 years of experience", "2-5 years",
+                  "3-5 years", "2 \u00e0 4 ans d'exp\u00e9rience", "three years of experience",
                   "No experience required", "", "New grad welcome", "5+ years preferred",
                   "Preferred: 5+ years of experience", "Our company has 20 years of experience in logistics",
                   "We have been building tools for 10 years", "The product is 5 years old",
@@ -70,7 +71,7 @@ class YearsTests(unittest.TestCase):
 
     def test_tuple_wrapper_matches(self):
         from job_applier.pipeline.filter import required_years_info
-        self.assertEqual(required_years_info("2-4 years of experience")[:2], (4, False))
+        self.assertEqual(required_years_info("2-4 years of experience")[:2], (2, False))
 
 
 class LocationTests(unittest.TestCase):
@@ -285,7 +286,7 @@ class RefilterChangedTests(DbCase):
         self.assertEqual(res.codes, {"TITLE_EXCLUDED": 1})
 
     def test_rule_block_still_gates(self):
-        self.assertTrue(rule_block(mk("Software Engineer II"), self.c))
+        self.assertTrue(rule_block(mk("Software Engineer III"), self.c))
         self.assertTrue(rule_block(mk(desc="5 years of experience"), self.c))
         self.assertEqual(rule_block(mk(desc="3 years of experience"), self.c), "")
 

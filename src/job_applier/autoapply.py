@@ -198,6 +198,6 @@ def _cover_text(folder: Path) -> str:
         return ""
 
 
-def record_applied(db: Database, state: JobState, prepared: Prepared, note: str) -> None:
+def record_applied(db: Database, state: JobState, prepared: Prepared, note: str, followup_days: int = 7) -> None:
     version = prepared.pdf and f"{prepared.pdf}"
-    mark_applied(db, state.job.job_id, resume_version=version or "", notes=note)
+    mark_applied(db, state.job.job_id, resume_version=version or "", notes=note, followup_days=followup_days)

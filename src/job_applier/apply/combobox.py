@@ -740,6 +740,34 @@ def read_values(frame, snapshot: FormSnapshot) -> dict[str, str]:
     return {k: _collapse_repeat(clean_text(v, 2000)) for k, v in raw.items()} if isinstance(raw, dict) else {}
 
 
+_STATES_JS = r"""
+(specs) => {
+  const out = {};
+  specs.forEach(s => {
+    let nodes = [];
+    try { nodes = Array.from(document.querySelectorAll(s.selector)); } catch (e) {}
+    if (!nodes.length) return;
+    if (s.kind === 'file') {
+      out[s.selector] = nodes.map(n => Array.from(n.files || []).map(f => f.name).join(',')).join('|');
+    } else {
+      out[s.selector] = nodes.map(n => (n.checked || n.getAttribute('aria-checked') === 'true') ? '1' : '0').join('');
+    }
+  });
+  return out;
+}
+"""
+
+
+def read_states(frame, snapshot: FormSnapshot) -> dict[str, str]:
+    """Checked state of every checkbox and the file names of every file input, keyed by selector."""
+    specs = [{"selector": f.selector, "kind": f.kind} for f in snapshot.fields if f.kind in ("file", "checkbox")]
+    try:
+        raw = frame.evaluate(_STATES_JS, specs)
+    except Exception:
+        return {}
+    return {k: clean_text(v, 2000) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
 def _collapse_repeat(text: str) -> str:
     """Workday shows a chosen item twice in one string ("Canada (+1) Canada (+1)"): keep one copy."""
     words = text.split()

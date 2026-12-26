@@ -4,6 +4,8 @@ A local job-search pipeline. It reads a list of companies, fetches their open jo
 
 Sign-in, account creation, CAPTCHAs and emailed codes always stay with you. Everything runs on your machine, and the pipeline itself uses only the Python standard library.
 
+Employer account passwords the tool generates are saved only in the macOS Keychain (never in files or the database). Turning on iCloud Keychain backup is a good idea so you can still sign in if this Mac is lost.
+
 ```text
 companies sheet ──► validate ──► fetch ──► rule filter ──► score (Fit / Stretch / Skip)
                                                               │

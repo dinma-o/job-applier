@@ -47,3 +47,6 @@ config/resume_template.pdf
 
 # personal notes for the AI assistant
 CLAUDE.md
+
+# stray databases anywhere (the real one lives in data/)
+*.db

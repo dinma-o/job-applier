@@ -1,0 +1,49 @@
+{
+ "total": 6,
+ "jobPostings": [
+  {
+   "title": "Software Developer",
+   "externalPath": "/job/Toronto-ON/Software-Developer_R1001",
+   "locationsText": "2 Locations",
+   "postedOn": "Posted 3 Days Ago",
+   "bulletFields": ["R1001"]
+  },
+  {
+   "title": "Data Engineer",
+   "externalPath": "/job/Canada---Oakville-ON-1335-North-Service-Road-East/Data-Engineer_R1002",
+   "locationsText": "Multiple Locations",
+   "postedOn": "Posted Today",
+   "bulletFields": ["R1002"]
+  },
+  {
+   "title": "DevOps Engineer",
+   "externalPath": "/job/Montral-Quebec-CAN/DevOps-Engineer_R1003",
+   "locationsText": "3 Locations",
+   "postedOn": "Posted Yesterday",
+   "bulletFields": ["R1003"]
+  },
+  {
+   "title": "Backend Developer",
+   "externalPath": "/job/2-Locations/Backend-Developer_R1004",
+   "locationsText": "2 Locations",
+   "postedOn": "Posted 5 Days Ago",
+   "bulletFields": ["R1004", "Halifax, Nova Scotia"]
+  },
+  {
+   "title": "Software Engineer",
+   "externalPath": "/job/US-PA-Cheswick-EMD/Software-Engineer_R1005",
+   "locationsText": "2 Locations",
+   "postedOn": "Posted 2 Days Ago",
+   "bulletFields": ["R1005"]
+  },
+  {
+   "title": "Cloud Engineer",
+   "externalPath": "/job/Vancouver-BC/Cloud-Engineer_R1006",
+   "locationsText": "Vancouver, BC",
+   "postedOn": "Posted 9 Days Ago",
+   "bulletFields": ["R1006"]
+  }
+ ],
+ "facets": [],
+ "userAuthenticated": false
+}
