@@ -93,6 +93,30 @@ class DataTests(unittest.TestCase):
         self.assertEqual(out["total"], 1)
         self.assertEqual(len(out["weeks"]), 12)
 
+    def test_skills_demand_counts_once_per_role_marks_status_and_filters_groups(self):
+        for i, text in enumerate(("Python, Python and Docker", "Python and Docker", "Python only", "We love Go programming and Python")):
+            self.n += 1
+            jid = Job.make_id("acme", "greenhouse", str(self.n))
+            self.db.upsert_seen_jobs([Job(jid, "acme", "greenhouse", str(self.n), f"Dev {i}", description_text=text)])
+        self.db.conn.execute("UPDATE jobs SET stage='passed_filter'")
+        self.db.conn.commit()
+        from job_applier.models import Profile
+        skills.refresh(self.db, tax=skills.load_taxonomy(), profile=Profile(name="Alex", skills={"languages": ["Python"]}), resume_tex="Python")
+        out = d.skills_demand(self.db, date.today())
+        rows = {r["id"]: r for r in out["rows"]}
+        self.assertEqual(out["n"], 4)
+        self.assertEqual((rows["python"]["n"], rows["python"]["status"]), (4, "have"))
+        self.assertEqual((rows["docker"]["n"], rows["docker"]["status"], rows["docker"]["verb"]), (2, "gap", "Learn Docker"))
+        self.assertEqual(rows["python"]["share"], 1.0)
+        self.assertEqual({r["id"] for r in d.skills_demand(self.db, date.today(), group="cloud")["rows"]}, {"docker"})
+        self.assertEqual(rows["docker"]["trend"], "")  # period "all": no arrow
+        self.assertIn("Learn Docker", out["takeaway"])
+
+    def test_skills_demand_is_empty_without_tables(self):
+        out = d.skills_demand(self.db, date.today())
+        self.assertFalse(out["ready"])
+        self.assertEqual(out["rows"], [])
+
     def test_periods_fall_back_to_eight_weeks(self):
         self.assertEqual(d.period_key("3m"), "3m")
         self.assertEqual(d.period_key("nonsense"), "8w")

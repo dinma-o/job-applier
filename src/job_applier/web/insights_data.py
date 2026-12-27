@@ -512,3 +512,90 @@ def weekly_focus(db: Database, today: date, target: int, needs_n: int = 0) -> di
     wk = data_week(db, target, today, now)
     ap = data_apply(db, today)
     return data_focus(wk, ap, {"rows": []}, {"total": 0}, ap["closing7"], needs_n)
+
+
+# ------------------------------------------------------------------ hero: skills employers ask for
+
+SKILL_GROUPS = (("language", "Languages"), ("framework", "Frameworks"), ("cloud", "Cloud / DevOps"), ("data", "Data"),
+                ("tools", "Tools"), ("other", "Other"))
+_DATA_IDS = {"spark", "kafka", "airflow", "dbt", "hadoop", "etl", "pandas", "scikit", "pytorch", "tensorflow", "ml", "nlp", "llm",
+             "cv", "statistics", "data-analysis", "tableau", "ai", "mlops-tools", "spark-streaming", "etl-tools", "threejs",
+             "vector-db", "neo4j"}
+_GROUP_OF_CAT = {"language": "language", "framework": "framework", "cloud": "cloud", "db": "data", "tool": "tools"}
+
+
+def skill_group(skill_id: str, category: str) -> str:
+    if skill_id in _DATA_IDS:
+        return "data"
+    return _GROUP_OF_CAT.get(category, "other")
+
+
+def skill_status(req: dict[str, int], in_profile: bool, on_resume: bool, have_profile: bool) -> str:
+    """have / partial / gap / unknown for one skill. ``req`` = counts of the scorer's met/partial/gap over the roles."""
+    n = sum(req.values())
+    if n:
+        if req.get("met", 0) / n >= 0.6:
+            return "have"
+        if req.get("gap", 0) / n >= 0.5:
+            return "partial" if in_profile else "gap"
+        return "partial"
+    if not have_profile:
+        return "unknown"
+    return "have" if (in_profile and on_resume) else "partial" if in_profile else "gap"
+
+
+def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20) -> dict:
+    """The hero panel: the skills open, passing roles ask for, most asked first. Each row has the count and share of the
+    n roles, a have/partial/gap mark against the resume and the scorer, and a trend arrow against the previous period
+    (only when that period has enough roles). Counted once per role; read from the cached job_skills table."""
+    days = period_days(period) if period != "all" else 0
+    jobs = {}
+    for r in db.conn.execute(f"SELECT j.job_id, j.first_seen FROM jobs j WHERE {POOL} AND j.description_text != ''"):
+        jobs[r["job_id"]] = _local_day(r["first_seen"])
+    cutoff = today - timedelta(days=days) if days else None
+    prev_cut = today - timedelta(days=2 * days) if days else None
+    cur = {j for j, d in jobs.items() if cutoff is None or (d is not None and d >= cutoff)}
+    prev = {j for j, d in jobs.items() if days and d is not None and prev_cut <= d < cutoff}
+    out = {"n": len(cur), "rows": [], "ready": skills.has_data(db), "period": period, "group": group, "takeaway": "",
+           "prev_n": len(prev)}
+    if not out["ready"] or not cur:
+        return out
+    meta = {r["skill_id"]: (r["name"], r["category"]) for r in db.conn.execute("SELECT skill_id, name, category FROM skills WHERE category != 'meta'")}
+    prof = {r["skill_id"]: bool(r["on_resume"]) for r in db.conn.execute("SELECT skill_id, on_resume FROM profile_skills")}
+    n_cur: dict[str, int] = {}
+    n_prev: dict[str, int] = {}
+    for r in db.conn.execute("SELECT job_id, skill_id FROM job_skills WHERE source = 'desc' AND skill_id NOT LIKE 'x:%'"):
+        if r["job_id"] in cur:
+            n_cur[r["skill_id"]] = n_cur.get(r["skill_id"], 0) + 1
+        elif r["job_id"] in prev:
+            n_prev[r["skill_id"]] = n_prev.get(r["skill_id"], 0) + 1
+    reqs: dict[str, dict[str, int]] = {}
+    for r in db.conn.execute("SELECT job_id, skill_id, status FROM job_skills WHERE source = 'req' AND skill_id NOT LIKE 'x:%'"):
+        if r["job_id"] in cur and r["status"]:
+            c = reqs.setdefault(r["skill_id"], {})
+            c[r["status"]] = c.get(r["status"], 0) + 1
+    generic = skills.default_taxonomy().generic
+    rows = []
+    for sid, n in n_cur.items():
+        if sid not in meta:
+            continue
+        name, cat = meta[sid]
+        grp = skill_group(sid, cat)
+        if (group and grp != group) or (sid in generic and group != "other"):
+            continue
+        trend = ""
+        if days and len(prev) >= 20:
+            delta = n / len(cur) - n_prev.get(sid, 0) / len(prev)
+            trend = "up" if delta >= 0.03 else "down" if delta <= -0.03 else "flat"
+        st = skill_status(reqs.get(sid, {}), sid in prof, prof.get(sid, False), bool(prof))
+        rows.append({"id": sid, "name": name, "group": grp, "n": n, "share": n / len(cur), "status": st, "trend": trend,
+                     "verb": ("" if st == "have" else f"Add {name} to your resume if true" if sid in prof else f"Learn {name}")})
+    rows.sort(key=lambda r: (-r["n"], r["name"]))
+    out["rows"] = rows[:limit]
+    gaps = [r for r in rows if r["status"] in ("gap", "partial") and r["verb"]]
+    if gaps:
+        g = gaps[0]
+        out["takeaway"] = f"{g['verb']}: {g['n']} of {len(cur)} roles ask for {g['name']}."
+    elif rows:
+        out["takeaway"] = "Your resume covers the skills asked most. Keep applying to Strong roles."
+    return out

@@ -11,8 +11,10 @@ re-run gives the same rows. Pseudo-skills ``x:degree`` / ``x:authorization`` / `
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +22,8 @@ from pathlib import Path
 
 from .db import Database
 
+FP_KEY = "skills_fingerprint"  # meta row: what the tables were built from
+_lock = threading.Lock()
 META_ID = "_meta"  # a row in `skills` (category 'meta') holding the time of the last refresh
 DEALBREAKERS = {"x:degree": "Degree", "x:authorization": "Work authorization", "x:years": "Years of experience"}
 JOB_STAGES = ("passed_filter", "scored", "shortlisted")
@@ -74,6 +78,7 @@ def _trie_regex(words: list[str]) -> str:
 class Taxonomy:
     def __init__(self, data: dict):
         self.skills: dict[str, Skill] = {}
+        self.generic: set[str] = {s["id"] for s in data.get("skills", []) if s.get("generic")}
         self._plain: dict[str, str] = {}  # lowercase alias -> skill id
         self._cs: dict[str, tuple[str, re.Pattern | None, re.Pattern | None]] = {}  # exact alias -> (id, ctx, nb)
         for s in data.get("skills", []):
@@ -129,6 +134,16 @@ def load_taxonomy(path: Path | None = None) -> Taxonomy:
     path = path or Path(__file__).resolve().parents[2] / "config" / "skills.toml"
     with open(path, "rb") as f:
         return Taxonomy(tomllib.load(f))
+
+
+_default: Taxonomy | None = None
+
+
+def default_taxonomy() -> Taxonomy:
+    global _default
+    if _default is None:
+        _default = load_taxonomy()
+    return _default
 
 
 def taxonomy_for(settings) -> Taxonomy:
@@ -304,5 +319,42 @@ def refresh(db: Database, settings=None, tax: Taxonomy | None = None, *, profile
                             [(a, s.id) for s in tax.skills.values() for a in s.aliases])
         db.conn.executemany("INSERT INTO job_skills (job_id, skill_id, source, status, required) VALUES (?, ?, ?, ?, ?)", js)
         db.conn.executemany("INSERT INTO profile_skills (skill_id, bucket, on_resume) VALUES (?, ?, ?)", ps)
+    db.set_meta(FP_KEY, fingerprint(db, settings))
     return {"skills": len(tax.skills), "jobs_with_text": n_desc, "jobs_with_score": n_req, "job_skill_rows": len(js),
             "profile_skills": len(ps)}
+
+
+def _file_stamp(p: Path | None) -> str:
+    try:
+        return f"{p.stat().st_mtime_ns}" if p is not None and p.exists() else "-"
+    except OSError:
+        return "-"
+
+
+def fingerprint(db: Database, settings=None) -> str:
+    """Cheap summary of what the skills tables depend on: the open passing roles (count and newest first_seen), the
+    taxonomy file and the profile and resume files. A different value means the tables are stale."""
+    qs = ",".join("?" for _ in JOB_STAGES)
+    r = db.conn.execute(f"SELECT COUNT(*) AS n, COALESCE(MAX(first_seen), '') AS m, "
+                        f"SUM(CASE WHEN score_json != '' THEN 1 ELSE 0 END) AS s FROM jobs WHERE is_open = 1 AND stage IN ({qs})",
+                        JOB_STAGES).fetchone()
+    tax = settings.path("config/skills.toml") if settings is not None else Path(__file__).resolve().parents[2] / "config" / "skills.toml"
+    prof = resume = None
+    if settings is not None:
+        prof, resume = settings.path(settings.paths.profile), settings.path("config/resume_template.tex")
+    return "|".join([str(r["n"]), r["m"], str(r["s"] or 0), _file_stamp(tax), _file_stamp(prof), _file_stamp(resume)])
+
+
+def is_stale(db: Database, settings=None) -> bool:
+    return db.get_meta(FP_KEY) != fingerprint(db, settings)
+
+
+def ensure_fresh(db: Database, settings=None) -> bool:
+    """Rebuild the tables only when the fingerprint changed (about a second, once per change). True if it rebuilt."""
+    if not is_stale(db, settings):
+        return False
+    with _lock:
+        if not is_stale(db, settings):
+            return False
+        refresh(db, settings)
+        return True

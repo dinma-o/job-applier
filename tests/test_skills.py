@@ -39,6 +39,18 @@ class MatchTests(unittest.TestCase):
         self.assertIn("excel", TAX.match("Proficient in Microsoft Excel"))
         self.assertNotIn("rust", TAX.match("Metal will rust"))
 
+    def test_aliases_and_tricky_names(self):
+        self.assertEqual(TAX.match("Postgres, k8s and JS"), {"postgres", "kubernetes", "javascript"})
+        self.assertIn("nodejs", TAX.match("Built with Node.js and Express"))
+        self.assertIn("dotnet", TAX.match("ASP.NET Core"))
+        self.assertEqual(TAX.match("C, C++ and C#"), {"c", "cpp", "csharp"})
+        self.assertNotIn("go", TAX.match("Go above and beyond; go further with us"))
+        self.assertNotIn("go", TAX.match("A go-to-market role in programming"))
+        self.assertNotIn("ai", TAX.match("Say AI to Alex"))  # no ML context nearby
+        self.assertIn("ai", TAX.match("Applied AI and machine learning models"))
+        self.assertNotIn("security", TAX.match("Job security and benefits"))  # the bare word is not a skill
+        self.assertIn("security", TAX.match("Application security and threat modeling"))
+
     def test_trusted_items_skip_context(self):
         self.assertEqual(TAX.match("Go"), set())
         self.assertEqual(TAX.match("Go", trusted=True), {"go"})
@@ -137,3 +149,24 @@ class RefreshTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FreshnessTests(unittest.TestCase):
+    def test_fingerprint_changes_only_when_jobs_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "jobs.db")
+            self.addCleanup(db.close)
+            db.upsert_company(Company(company_id="acme", name="Acme"))
+            j = Job(Job.make_id("acme", "greenhouse", "1"), "acme", "greenhouse", "1", "Dev", description_text="Python")
+            db.upsert_seen_jobs([j])
+            db.conn.execute("UPDATE jobs SET stage='passed_filter'")
+            db.conn.commit()
+            self.assertTrue(skills.is_stale(db))
+            self.assertTrue(skills.ensure_fresh(db))
+            self.assertFalse(skills.ensure_fresh(db))  # nothing changed: no rebuild
+            j2 = Job(Job.make_id("acme", "greenhouse", "2"), "acme", "greenhouse", "2", "Dev 2", description_text="Go and Python programming")
+            db.upsert_seen_jobs([j2])
+            db.conn.execute("UPDATE jobs SET stage='passed_filter'")
+            db.conn.commit()
+            self.assertTrue(skills.ensure_fresh(db))
+            self.assertEqual(db.conn.execute("SELECT COUNT(DISTINCT job_id) FROM job_skills WHERE source='desc'").fetchone()[0], 2)
