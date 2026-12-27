@@ -743,6 +743,11 @@ def _record_summary(db: Database, report: IngestReport, *, started_at: str, acti
             "wall_capped": report.wall_capped,
             "slept_seconds": report.slept_seconds,
         }
+        from .. import fetch_health  # maintenance info only: nothing owner-facing reads detail["health"]
+        health = fetch_health.health_for_db(db)
+        if health:
+            detail["health"] = health
+            log.info("fetch health: %s; expected-but-empty: %s", health["counts"], health["expected_empty"])
         counts = dict(attempted=report.attempted, ok=report.companies_ok, empty=len(report.empty_ok),
                       failed=len(report.companies_failed), skipped_no_source=len(detail["no_source"]),
                       deferred=len(report.deferred))

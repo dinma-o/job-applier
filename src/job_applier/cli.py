@@ -2020,6 +2020,18 @@ def cmd_links(ctx: Context) -> int:
     return 0
 
 
+def cmd_health(ctx: Context) -> int:
+    """`health`: companies that read 0 jobs although they should have some. Maintenance only, no network."""
+    from . import fetch_health
+
+    items = fetch_health.analyse(ctx.db)
+    if getattr(ctx.args, "json", False):
+        print(fetch_health.to_json(items))
+    else:
+        print(fetch_health.format_report(items, verbose=not getattr(ctx.args, "brief", False)))
+    return 0
+
+
 # ------------------------------------------------------------------------ parser
 
 
@@ -2075,6 +2087,9 @@ def build_parser() -> argparse.ArgumentParser:
     lsub = sp.add_subparsers(dest="links_cmd", required=True, metavar="<action>")
     lp = lsub.add_parser("report", help="write data/link_report.csv")
     lp.add_argument("--csv", help="write the report here instead of data/link_report.csv")
+    sp = add("health", cmd_health, "maintenance: companies that read 0 jobs although they should have some, by job system (no network)")
+    sp.add_argument("--json", action="store_true", help="machine-readable output")
+    sp.add_argument("--brief", action="store_true", help="counts only, no company lists")
     add("track-sync", cmd_track_sync, "read job emails from your Gmail tracker feed and update application status")
     add("track-review", cmd_track_review, "list tracker emails that matched no job, and the last sync status")
     sp = add("track-match", cmd_track_match, "link one tracker email to a job")
