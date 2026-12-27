@@ -17,7 +17,7 @@ def app_row(ref, **kw):
     return {**BASE, "ref": ref, **kw}
 
 
-QUESTION = app_row("aaaa0001", waiting=True, reason="needs_input", needs_kind="needs_input", text="2 questions only you can answer", fields=[{"id": 1}])
+QUESTION = app_row("aaaa0001", waiting=True, reason="needs_input", needs_kind="needs_input", text="2 questions only you can answer", fields=[{"id": "f1", "kind": "text", "label": "Expected salary"}])
 SIGNIN = app_row("aaaa0002", waiting=True, reason="sign_in_needed", needs_kind="sign_in_needed")
 CONFIRM = app_row("aaaa0003", waiting=True, reason="create_account_confirm", needs_kind="create_account_confirm")
 CODE = app_row("aaaa0004", waiting=True, reason="email_code", needs_kind="email_code")
@@ -94,6 +94,44 @@ class GroupTests(unittest.TestCase):
         h = body([SIGNIN], counts=counts)
         for want in ("Add a company", "/suggestions", 'id="needsboardtoggle"', 'data-refs="aaaa0002"', 'id="msg"'):
             self.assertIn(want, h)
+
+
+class HeroAndPreviewTests(unittest.TestCase):
+    def test_hero_has_count_sentence_and_chip_links(self):
+        h = body([QUESTION, SIGNIN], READY, EMAIL)
+        self.assertIn('<span class=nbig>6</span>', h)
+        self.assertIn("6 things are waiting on you. Do the top one first.", h)
+        self.assertIn("<h1 class=\"ph\">Needs you", h)
+        self.assertIn('<a class="gchip" href="#g-questions">1 Answer questions</a>', h)
+        self.assertIn('<a class="gchip" href="#g-ready">2 Ready to check</a>', h)
+        self.assertNotIn("nbig", body())
+
+    def test_rows_are_cards_with_avatar_and_first_is_top(self):
+        h = body([SIGNIN, NOFORM])
+        self.assertEqual(h.count('class="ncard'), 2)
+        self.assertEqual(h.count('class="ncard top"'), 1)
+        self.assertIn('class="av c', h)
+        self.assertIn("js-login", h)
+
+    def test_preview_shows_answers_form_for_open_questions(self):
+        h = body([QUESTION, SIGNIN])
+        pv = re.search(r'<aside class="npreview".*?</aside>', h, re.S).group(0)
+        self.assertIn('id="answers"', pv)
+        self.assertIn("Expected salary", pv)
+        self.assertIn('href="/live/aaaa0001">See the page<', pv)
+        self.assertEqual(h.count('id="answers"'), 1)
+
+    def test_preview_summary_for_other_items_and_none_when_empty(self):
+        pv = re.search(r'<aside class="npreview".*?</aside>', body([SIGNIN]), re.S).group(0)
+        self.assertIn("js-login", pv)
+        self.assertIn("See the page", pv)
+        self.assertIn("Check and send", re.search(r'<aside class="npreview".*?</aside>', body(ready=READY), re.S).group(0))
+        self.assertNotIn("npreview", body())
+
+    def test_add_company_moved_down_and_toggle_label(self):
+        h = body([SIGNIN])
+        self.assertLess(h.index('id="g-signin"'), h.index("Add a company"))
+        self.assertIn("Hide Needs you on Home", h)
 
 
 class LivePageBackLinks(unittest.TestCase):

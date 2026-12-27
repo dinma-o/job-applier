@@ -7,7 +7,8 @@ from __future__ import annotations
 from html import escape
 
 from . import board, views
-from .pages_board import needs_row
+from .pages_answers import answers_block
+from .pages_board import action_buttons, needs_row
 from .pagectx import PageCtx
 
 _SIGNIN_KINDS = ("signin", "confirm", "account", "consent")
@@ -28,11 +29,16 @@ def group_of(r: dict) -> str:
 
 def _head(title: str, n: int, key: str, note: str = "") -> str:
     return (f'<div class="ghead"><i class="gdot g-{key}" aria-hidden="true"></i><h2>{escape(title)}</h2>'
-            f'<span class="nbadge">{n}</span>' + (f'<span class="mut small gnote">{escape(note)}</span>' if note else "") + "</div>")
+            f'<span class="nbadge">{n}</span></div>')
 
 
 def _group(key: str, title: str, n: int, inner: str, note: str = "") -> str:
     return f'<section class="ngrp" id="g-{key}" data-group="{key}" aria-label="{escape(title)}">{_head(title, n, key, note)}{inner}</section>'
+
+
+def card(inner: str, company: str, top: bool = False) -> str:
+    """A light row card: the avatar, then the row (needs_row / ready_row / email_row) unchanged inside it."""
+    return f'<div class="ncard{" top" if top else ""}">{views.avatar(company)}{inner}</div>'
 
 
 def email_row(e: dict) -> str:
@@ -66,6 +72,32 @@ GROUPS = (("questions", "Answer questions", "Questions only you can answer."),
           ("form", "Form problems", "No form found, or the form closed part way."))
 
 
+def preview(top: tuple[str, dict] | None) -> str:
+    """Desktop right column: the first item. Open questions show the same answers form as /live."""
+    if not top:
+        return ""
+    kind, r = top
+    ref = escape(r.get("ref") or "")
+    who = f'{escape(r.get("title") or "")} &middot; {escape(r.get("company") or "")}'.strip(" &middot;")
+    if kind == "app" and r.get("fields"):
+        n = len(r["fields"])
+        inner = (f'<h2 class="pvt">Answer {n} question{"" if n == 1 else "s"}</h2><p class="mut pvwho">{who}</p>'
+                 + answers_block(r["ref"], r["company"], r["fields"])
+                 + f'<p class="pvlinks"><a class="textlink" href="/live/{ref}">See the page</a></p>'
+                 '<p class="mut small">New answers can be saved to your answer bank for next time.</p>')
+    elif kind == "app":
+        inner = (f'<h2 class="pvt">{escape(board.needs_kind(r)["chip"])}</h2><p class="mut pvwho">{who}</p>'
+                 f'<p class="pvtext">{escape(r.get("text") or "")}</p><div class="nact pvact">{action_buttons(r, full=False)}</div>'
+                 f'<p class="pvlinks"><a class="textlink" href="/live/{ref}">See the page</a></p>')
+    elif kind == "ready":
+        inner = (f'<h2 class="pvt">Ready to check</h2><p class="mut pvwho">{who}</p>'
+                 '<p class="pvtext">Filled and tailored. Look it over, then send.</p>'
+                 f'<div class="nact pvact"><a class="btn primary" href="/review/{ref}">{"Re-open" if r.get("needs_reopen") else "Check and send"}</a></div>')
+    else:
+        inner = (f'<h2 class="pvt">Email asks you</h2><p class="mut pvwho">{who}</p><p class="pvtext">{escape(r.get("text") or "")}</p>')
+    return f'<aside class="npreview" aria-label="Top item"><div class="pvhead"><span class="pvchip">Top item</span></div>{inner}</aside>'
+
+
 def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, csrf: str, counts: dict | None) -> str:
     ch = (counts or {}).get("checks") or {}
     unread = ch.get("unread", 0)
@@ -73,18 +105,35 @@ def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, 
     by: dict[str, list[dict]] = {"questions": [], "signin": [], "form": [], "other": []}
     for r in rows:
         by[group_of(r)].append(r)
-    parts = []
+    parts, chips = [], []
+    top: tuple[str, dict] | None = None
+    first = True
     for key, title, note in GROUPS:
         if by[key]:
-            parts.append(_group(key, title, len(by[key]), f'<div class="nlist full">{"".join(needs_row(r, full=True) for r in by[key])}</div>', note))
+            cards = "".join(card(needs_row(r, full=True), r["company"], top=first and i == 0) for i, r in enumerate(by[key]))
+            if first:
+                top = ("app", by[key][0])
+            first = False
+            parts.append(_group(key, title, len(by[key]), f'<div class="nlist full">{cards}</div>'))
+            chips.append((key, title, len(by[key])))
     if email_rows:
-        parts.append(_group("email", "Email asks you", len(email_rows), f'<div class="nlist full">{"".join(email_row(e) for e in email_rows)}</div>',
-                            "Something an email says needs your answer."))
+        cards = "".join(card(email_row(e), e.get("company") or "", top=first and i == 0) for i, e in enumerate(email_rows))
+        top = top or ("email", email_rows[0])
+        first = False
+        parts.append(_group("email", "Email asks you", len(email_rows), f'<div class="nlist full">{cards}</div>'))
+        chips.append(("email", "Email asks you", len(email_rows)))
     if ready:
-        parts.append(_group("ready", "Ready to check", len(ready), f'<div class="nlist full">{"".join(ready_row(r) for r in ready)}</div>',
-                            "Filled and waiting for your look."))
+        cards = "".join(card(ready_row(r), r["company"], top=first and i == 0) for i, r in enumerate(ready))
+        top = top or ("ready", ready[0])
+        first = False
+        parts.append(_group("ready", "Ready to check", len(ready), f'<div class="nlist full">{cards}</div>'))
+        chips.append(("ready", "Ready to check", len(ready)))
     if by["other"]:
-        parts.append(_group("other", "Other", len(by["other"]), f'<div class="nlist full">{"".join(needs_row(r, full=True) for r in by["other"])}</div>'))
+        cards = "".join(card(needs_row(r, full=True), r["company"], top=first and i == 0) for i, r in enumerate(by["other"]))
+        top = top or ("app", by["other"][0])
+        parts.append(_group("other", "Other", len(by["other"]), f'<div class="nlist full">{cards}</div>'))
+        chips.append(("other", "Other", len(by["other"])))
+    items = len(rows) + len(email_rows) + len(ready)
     bits = []
     if rows:
         bits.append(f"{views._plural(len(rows), 'application needs', 'applications need')} you.")
@@ -101,18 +150,23 @@ def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, 
     if link_only:
         bits.append(f"{link_only} {'company needs' if link_only == 1 else 'companies need'} a new link.")
     empty = "" if (parts or unread or link_only) else '<p class="mut empty">Nothing needs you right now.</p>'
+    waiting = (f'{items} thing{" is" if items == 1 else "s are"} waiting on you. Do the top one first.' if items else "")
     sub = f'<p class="mut">{escape(" ".join(bits))}</p>' if bits else '<p class="mut">Each one says what to do. When you finish, it goes back to Applications.</p>'
-    sug = (counts or {}).get("suggestions", 0)
-    add = ('<p class="addrow"><a class="btn ghostlink" href="/companies/add">Add a company</a>'
-           + (f' <a class="sugglink" href="/suggestions">{views._plural(sug, "suggestion", "suggestions")}</a>' if sug else "") + "</p>")
     nc = (counts or {}).get("needs", len(rows))
     total = (f'<small>{nc}: {views._plural((counts or {}).get("needs_apps", len(rows)), "application", "applications")}, '
              f'{views._plural((counts or {}).get("needs_cos", nc - len(rows)), "company", "companies")}</small>') if nc else ""
+    chiphtml = "".join(f'<a class="gchip" href="#g-{k}">{n} {escape(t)}</a>' for k, t, n in chips)
+    hero = (f'<div class="nhero">{f"<span class=nbig>{items}</span>" if items else ""}<div class="nherotx">'
+            f'<h1 class="ph">Needs you {total}</h1>' + (f'<p class="herosay">{escape(waiting)}</p>' if waiting else "") + f'{sub}</div>'
+            + (f'<nav class="gchips" aria-label="Groups">{chiphtml}</nav>' if chips else "") + "</div>")
+    sug = (counts or {}).get("suggestions", 0)
+    add = ('<p class="addrow small"><a class="textlink" href="/companies/add">Add a company</a>'
+           + (f' <a class="textlink" href="/suggestions">{views._plural(sug, "suggestion", "suggestions")}</a>' if sug else "") + "</p>")
     refs = escape(" ".join(r["ref"] for r in rows))
     toggle = (f'<p class="boardtoggle"><button type="button" class="quietbtn" id="needsboardtoggle" data-refs="{refs}">'
-              'Hide Needs you on the Board</button></p>')
-    return (f'<h1 class="ph">Needs you {total}</h1>{sub}{add}{empty}<div class="ngroups">{"".join(parts)}</div>'
-            f'{views._unchecked(ch)}{toggle}<p id="msg" role="status"></p>')
+              'Hide Needs you on Home</button></p>')
+    grid = (f'<div class="needsgrid"><div class="ngroups">{"".join(parts)}</div>{preview(top)}</div>') if parts else ""
+    return (f'{hero}{empty}{grid}{views._unchecked(ch)}{add}{toggle}<p id="msg" role="status"></p>')
 
 
 def render(ctx: PageCtx):
