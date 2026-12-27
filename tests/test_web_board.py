@@ -25,7 +25,7 @@ class BoardTests(WebBase):
         self.token, self.csrf = self.pair()
 
     def refs_on_page(self):
-        _, _, body = self.request("GET", "/", cookie=self.token)
+        _, _, body = self.request("GET", "/discover", cookie=self.token)
         import re
         return set(re.findall(rb'<li class="job" data-ref="([0-9a-f]{8})"', body))
 

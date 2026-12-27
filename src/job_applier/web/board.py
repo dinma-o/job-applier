@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -57,7 +58,24 @@ def _board_row(r: dict, status: dict) -> dict:
             "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
             "intern": is_internship(r["state"].job), "maybe": r.get("maybe", ""),
             "rank": r.get("rank_score", -1), "band": BAND_WORDS.get(r.get("rank_band", ""), ""),
-            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "marked": bool(r.get("marked")), "gave_up": bool(r.get("gave_up"))}
+            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "marked": bool(r.get("marked")), "gave_up": bool(r.get("gave_up")),
+            "closes": r.get("closes", ""), "remote": _is_remote(r["state"].job), "reqs": _requirements(r["state"])}
+
+
+def _is_remote(job) -> bool:
+    return getattr(job.remote, "value", job.remote) == "remote" or "remote" in (job.location or "").lower()
+
+
+def _requirements(state) -> list[list]:
+    """[[requirement, met|partial|gap, dealbreaker], ...] from the stored score (already loaded with the job row);
+    [] when the role was not scored or the JSON cannot be read."""
+    if not state.score_json:
+        return []
+    try:
+        reqs = json.loads(state.score_json)["assessment"]["requirements"]
+        return [[str(x["requirement"]), str(x["status"]), bool(x.get("dealbreaker"))] for x in reqs][:12]
+    except (ValueError, KeyError, TypeError):
+        return []
 
 
 def _seen_day(state) -> str:

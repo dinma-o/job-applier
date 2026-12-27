@@ -473,14 +473,17 @@ def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> st
     return pages_apps.needs_page(rows, csrf=csrf, counts=counts)
 
 
+BACK_TO_NEEDS = '<p class="backrow"><a class="backlink" href="/needs">Back to Needs you</a></p>'
+
+
 def review_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:
     li = "".join(f'<li class="card qrow">{avatar(r["company"])}<div class="qb"><span class="co">{escape(r["company"])}</span><b>{escape(r["title"])}</b>'
                  f'{"<span class='mut small'>Form closed; re-open it first.</span>" if r.get("needs_reopen") else ""}'
                  f'<div class="btnrow"><a class="btn primary" href="/review/{escape(r["ref"])}">{"Re-open" if r.get("needs_reopen") else "Check and send"}</a></div></div></li>' for r in rows)
-    body = ('<h1 class="ph">Check and send</h1><p class="mut">Filled applications waiting for you. Nothing is sent until you type submit.</p>'
+    body = (BACK_TO_NEEDS + '<h1 class="ph">Check and send</h1><p class="mut">Filled applications waiting for you. Nothing is sent until you type submit.</p>'
             '<p class="btnrow"><a class="btn ghostlink" href="/applications?tab=sent">Sent applications</a><a class="btn ghostlink" href="/settings#devices">Devices</a></p>'
             + (f'<ul class="cards">{li}</ul>' if rows else '<p class="mut">Nothing to review yet.</p>'))
-    return layout("Check and send", body, csrf=csrf, active="/review", counts=counts)
+    return layout("Check and send", body, csrf=csrf, active="/review", counts=counts, styles=("needs.css",))
 
 
 def _lost_buttons(ref_e: str, kind: str, url: str, skip_label: str) -> str:
@@ -508,17 +511,17 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
     if closed:
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="warn">This posting has closed, so there is nothing to start again. It was removed from your lists.</p>'
                 '<p><a class="btn primary" href="/needs">Back to Needs you</a></p>')
-        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts)
+        return layout("Live view", BACK_TO_NEEDS + body, csrf=csrf, active="/needs", counts=counts, page="live", styles=("needs.css",))
     if lost:  # nothing is parked: no live view, no typing, no keys, no Continue
         block = (f'<p class="warn">{escape(reason)}</p><p class="warn">Viewing only: the worker is off, so it cannot be started from here.</p>'
                  if viewonly else _again_block(ref_e, reason, kind=kind, url=url))
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p>' + block
                 + '<p><a href="/needs">Back</a></p>')
-        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "formlink.js"))
+        return layout("Live view", BACK_TO_NEEDS + body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "formlink.js"), page="live", styles=("needs.css",))
     if not interactive:
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="mut">This job is not waiting at a step right now.</p>'
                 '<p><a class="btn primary" href="/needs">Back to Needs you</a></p>')
-        return layout("Live view", body, csrf=csrf, active="/needs", counts=counts)
+        return layout("Live view", BACK_TO_NEEDS + body, csrf=csrf, active="/needs", counts=counts, page="live", styles=("needs.css",))
     keys = "".join(f'<button type="button" class="ghost js-key" data-key="{k}">{t}</button>'
                    for k, t in (("Enter", "Enter"), ("Tab", "Tab"), ("Backspace", "Backspace"), ("ScrollUp", "Scroll up"),
                                 ("ScrollDown", "Scroll down"), ("Back", "Back")))
@@ -544,7 +547,7 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
             f'<button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref_e}">Skip this job</button></p>'
             '<p id="msg" role="status"></p></div>' + ('</details>' if fields else '')
             + _again_block(ref_e, review_mod.LOST_LINE, hidden=True) + '<p><a href="/needs">Back</a></p>')
-    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts,
+    return layout("Live view", BACK_TO_NEEDS + body, csrf=csrf, active="/needs", counts=counts, page="live", styles=("needs.css",),
                   scripts=("ui.js", "again.js", "signin.js", "live.js", "answers.js"))
 
 
@@ -623,7 +626,7 @@ def review_detail_page(ref: str, company: str, title: str, view: dict, *, status
                       f'<div class="shots panelbox shots-old">{shots}</div><p class="mut small">This is only a picture. The form is closed.</p></details>')
     else:
         shots_html = f'<details class="shotbox"><summary>See the filled form</summary><div class="shots panelbox">{shots}</div></details>'
-    body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p>'
+    body = (BACK_TO_NEEDS + f'<h1>{escape(company)}</h1><p>{escape(title)}</p>'
             f'<p id="outcome" role="status" class="outcome" data-status="{escape(status)}">{escape(message)}</p>{note}{summary}'
             f'<div id="rv" data-ref="{ref_e}" data-plan="{escape(view.get("plan_hash") or "")}" data-blocked="{1 if empty else 0}">'
             + ("" if reopen and can_act else f"{gate}{acks}")
@@ -631,7 +634,7 @@ def review_detail_page(ref: str, company: str, title: str, view: dict, *, status
             + f'<h2>What was filled</h2>{table}'
             + f'<h2 id="leftforyou">Left for you</h2>' + (f'<ul>{manual}</ul>' if manual else '<p class="mut">Nothing left for you.</p>')
             + f'<p class="btnrow">{" ".join(links)}</p>' + shots_html + '</div>' + sheet)
-    return layout("Check and send", body, csrf=csrf, active="/review", counts=counts, scripts=("ui.js", "review.js"))
+    return layout("Check and send", body, csrf=csrf, active="/review", counts=counts, scripts=("ui.js", "review.js"), styles=("needs.css",))
 
 
 def _when(iso: str) -> str:

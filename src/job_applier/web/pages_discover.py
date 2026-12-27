@@ -1,19 +1,21 @@
-"""Discover /discover (UI reorg, A-IA): every open role worth seeing, in fit order. Views: Open (default), Maybe,
+"""Discover /discover (UI reorg, A-IA): every open role worth seeing, in fit order. Views: Open (default), Maybe, Hidden,
 Filtered out (?view=filtered, the old /rejected), Location unconfirmed (?view=unconfirmed, the old /unconfirmed)."""
 
 from __future__ import annotations
 
 from .. import manual_only
-from . import board, outcomes, pages_rejected, views
+from . import board, outcomes, pages_board, pages_rejected, stats, views
 from .pagectx import PageCtx
 
 
-def board_data(ctx: PageCtx) -> dict:
+def board_data(ctx: PageCtx, *, overview: bool = True) -> dict:
     """The Board's rows and panels (shared by Discover and, for now, Home)."""
     app, db = ctx.app, ctx.db
     crit = app.criteria()
     gu = app.settings.ingest.enrich_giveup_attempts
     rows, d = board.board_rows(db, crit, scorer=board.profile_scorer(app.settings), giveup_attempts=gu)
+    if not overview:  # Discover only lists roles: skip the Home-only numbers
+        return {"rows": rows, "d": d, "crit": crit, "giveup": gu}
     try:
         s = app.settings
         manual_n = len(manual_only.load_manual_only(s.path(s.paths.manual_only)))
@@ -37,6 +39,15 @@ def board_page(ctx: PageCtx, active: str) -> str:
                             name=getattr(app.settings.web, "greeting_name", ""), giveup_attempts=b["giveup"], active=active)
 
 
+def discover_page(ctx: PageCtx) -> str:
+    """The new Discover list: bands, filters, details pane and pick bar (pages_board.discover). No Home parts."""
+    b = board_data(ctx, overview=False)
+    view = {"picked": "selected"}.get(ctx.query.get("view", ""), ctx.query.get("view", ""))
+    return pages_board.discover(b["rows"], b["d"], csrf=ctx.csrf, worker=ctx.worker, counts=ctx.counts,
+                                max_years=getattr(b["crit"], "max_required_years", 0), giveup_attempts=b["giveup"],
+                                filtered=stats.filtered_out_today(ctx.db), view=view if view in pages_board.VIEWS else "all")
+
+
 def render(ctx: PageCtx):
     view = ctx.query.get("view", "")
     if view == "filtered":
@@ -44,4 +55,4 @@ def render(ctx: PageCtx):
     if view == "unconfirmed":
         from .. import dashboard
         return views.unconfirmed_page(dashboard.counted_roles(ctx.db, ctx.app.criteria()), csrf=ctx.csrf, counts=ctx.counts)
-    return board_page(ctx, "/discover")
+    return discover_page(ctx)
