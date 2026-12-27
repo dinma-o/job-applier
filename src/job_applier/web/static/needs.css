@@ -1,0 +1,16 @@
+/* Needs you (UI reorg): grouped rows, back links, live page without the phone tab bar. */
+.ngroups{display:flex;flex-direction:column;gap:18px;margin:14px 0 18px;max-width:64rem}
+.ngrp{background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:16px 18px}
+.ghead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.ghead h2{font:600 1.1rem var(--disp);margin:0}
+.ghead .nbadge{margin-left:0}
+.gnote{flex:1 1 12rem}
+.gdot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none;background:var(--pd)}
+.gdot.g-ready{background:var(--yd)}.gdot.g-email{background:var(--bd)}.gdot.g-other{background:var(--gd)}
+.ngrp .nlist .nrow{background:var(--row);border:0;border-radius:18px;margin-bottom:8px}
+.ngrp .nlist .nrow:last-child{margin-bottom:0}
+.ngrp .btn.primary,.ngrp button.primary{min-height:44px}
+.ngrp .nact .ghost,.ngrp .nact .btn{min-height:44px}
+.backlink{display:inline-flex;align-items:center;min-height:44px;margin:.2rem 0 .4rem;font-weight:500;text-decoration:underline;text-underline-offset:3px}
+.backlink:focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:8px}
+@media (max-width:899px){.pg-live .tabs{display:none}.ngrp{padding:14px}}
