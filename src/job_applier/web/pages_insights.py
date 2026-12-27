@@ -1,8 +1,8 @@
-"""Insights /insights (UI reorg P3). What to do differently this week, as small cards. Each card is one ``data_*``
+"""Insights /insights (UI reorg P3). What to do differently this week, as panels. Each panel is one ``data_*``
 function (reads the database) and one ``card_*`` function (returns HTML); the set and order live in ``render``.
-The page only reads: skills come from the precomputed tables (``./run skills``) or, when those are empty, from the
-stored scores matched with the taxonomy at request time. No LLM, no network. Every value is escaped; every card
-states its n; no "0%"."""
+Every panel ends with a "Do this:" line computed from its data. The page only reads: skills come from the
+precomputed tables (``./run skills``) or, when those are empty, from the stored scores matched with the taxonomy at
+request time. No LLM, no network. Every value is escaped; every panel states its n; never "0%" or a flat chart."""
 
 from __future__ import annotations
 
@@ -17,234 +17,102 @@ from ..db import Database
 from ..models import AppStatus
 from . import board, outcomes, pages_board, stats, views
 from .pagectx import PageCtx
-
-POOL = "j.is_open = 1 AND j.stage IN ('passed_filter', 'scored', 'shortlisted')"
-MIN_SCORED = 20          # skills card: need this many scored roles
-MIN_RATE_SENT = 30       # outcome rates show from here
-MIN_SOURCE_N = 10        # time-to-close rows need this many closed roles
-FILTER_WORDS = {
-    "YEARS_OVER": "Asks for more years than you have", "YEARS_OVER_3": "Asks for more than 3 years",
-    "LOCATION_UNCONFIRMED": "Location not confirmed", "NON_CANADA": "Not in Canada", "TOO_OLD": "Posted too long ago",
-    "TITLE_EXCLUDED": "Title excluded (senior, manager and the like)", "NOT_TECHNICAL": "Does not look like a software role",
-    "TECH_PENDING": "Waiting for a closer look", "LEVEL_PENDING": "Waiting for a closer look at the level",
-    "REMOTE_NOT_ALLOWED": "Remote only", "STUDENT_ONLY": "Students only", "DESC_EXCLUDED": "The description rules it out"}
-HEARD = (AppStatus.SCREEN, AppStatus.ASSESSMENT, AppStatus.INTERVIEW, AppStatus.OFFER, AppStatus.REJECTED)
-_tax_cache: dict = {}
-
-
-def _plural(n: int, one: str, many: str | None = None) -> str:
-    return f"{n} {one if n == 1 else (many or one + 's')}"
+from .insights_data import (  # noqa: F401 - the data layer lives in insights_data
+    FILTER_WORDS, HEARD, MIN_POST_SENT, MIN_RATE_SENT,
+    MIN_SCORED, MIN_SOURCE_N, MORE_IDEAS, NEEDS_ST,
+    PERIODS, POOL, _apps, _ever,
+    _gaps, _local_day, _parse_day, _plural,
+    _seen, _taxonomy, apply_before_close, data_apply,
+    data_coverage, data_dealbreakers, data_filters, data_focus,
+    data_followups, data_funnel, data_near, data_open,
+    data_postsent, data_prep, data_response, data_resume,
+    data_sources, data_strong_days, data_trend, data_unlock,
+    data_week, period_days, period_key, response_by_segment,
+    scored_roles, sends_per_week, speed_vs_reply, streak,
+    strong_per_week, week_starts, week_take, weekly_focus)
 
 
-def _taxonomy(settings) -> skills.Taxonomy:
-    key = id(settings)
-    if key not in _tax_cache:
-        _tax_cache.clear()
-        _tax_cache[key] = skills.taxonomy_for(settings)
-    return _tax_cache[key]
 
 
-def _parse_day(s: str) -> date | None:
-    try:
-        return date.fromisoformat(str(s or "")[:10])
-    except ValueError:
-        return None
+
+
+
+
+
+
 
 
 # ------------------------------------------------------------------ shared reads
 
-def scored_roles(db: Database) -> list[dict]:
-    """Open pool roles that have a stored score: tier plus the parsed requirements."""
-    out = []
-    q = (f"SELECT j.job_id, j.title, j.tier, j.match_pct, j.score_json, j.closes_at, j.first_seen, j.url, c.name AS company "
-         f"FROM jobs j LEFT JOIN companies c ON c.company_id = j.company_id WHERE {POOL} AND j.score_json != ''")
-    for r in db.conn.execute(q):
-        try:
-            reqs = json.loads(r["score_json"])["assessment"]["requirements"] or []
-        except (ValueError, KeyError, TypeError):
-            continue
-        out.append({"job_id": r["job_id"], "title": r["title"], "company": r["company"] or "", "tier": r["tier"] or "",
-                    "pct": r["match_pct"] or 0.0, "reqs": reqs, "url": r["url"], "closes": r["closes_at"] or "",
-                    "first_seen": r["first_seen"] or ""})
-    return out
 
 
-def _gaps(role: dict, status: str) -> list[dict]:
-    return [q for q in role["reqs"] if str(q.get("status", "")).lower() == status]
 
 
-# ------------------------------------------------------------------ 1 Apply before they close
-
-def data_apply(db: Database, today: date, limit: int = 3) -> dict:
-    taken = {r["job_id"] for r in db.conn.execute("SELECT job_id FROM selections WHERE status != 'cancelled'")}
-    taken |= {r["job_id"] for r in db.conn.execute("SELECT job_id FROM applications")}
-    taken |= db.hidden_ids()
-    q = (f"SELECT j.job_id, j.title, j.closes_at, j.first_seen, c.name AS company FROM jobs j "
-         f"LEFT JOIN companies c ON c.company_id = j.company_id WHERE {POOL} AND j.tier = 'fit'")
-    rows = [dict(r) for r in db.conn.execute(q) if r["job_id"] not in taken]
-    horizon = today + timedelta(days=14)
-
-    def key(r):
-        d = _parse_day(r["closes_at"])
-        soon = d is not None and today <= d <= horizon
-        return (0 if soon else 1, d.isoformat() if soon else "", r["first_seen"] or "")
-    rows.sort(key=key)
-    for r in rows:
-        d = _parse_day(r["closes_at"])
-        r["closing"] = d is not None and today <= d <= horizon
-        r["ref"] = board.job_ref(r["job_id"])
-    return {"rows": rows[:limit], "total": len(rows)}
+def _take(text: str) -> str:
+    return f'<p class="in-take"><b>Do this:</b> <span>{escape(text)}</span></p>'
 
 
-def card_apply(d: dict) -> str:
-    rows = d["rows"]
-    foot = ""
-    if not rows:
-        body = '<p class="in-empty">No Strong roles are open right now. Check Needs you, or look at near misses below.</p>'
-    else:
-        items = ""
-        for r in rows:
-            when = f'<span class="in-tag">Closes {escape(outcomes.short_date(r["closes_at"]))}</span>' if r["closing"] else ""
-            t = escape(r["title"])
-            items += (f'<li class="in-row"><div class="in-main"><b>{t}</b><span class="in-mut">{escape(r["company"])}</span>{when}</div>'
-                      f'<div class="in-act"><a class="btn ghost" href="/discover">Open<span class="sr"> {t} in Discover</span></a> '
-                      f'<button type="button" class="primary js-pick" data-ref="{escape(r["ref"])}">Pick<span class="sr"> {t}</span></button></div></li>')
-        body = f'<ul class="in-list">{items}</ul><p class="in-msg in-mut" id="pickmsg" role="status"></p>'
-        if d["total"] > len(rows):
-            foot = f'<a class="in-more" href="/discover">See all {d["total"]} on Discover</a>'
-    return _card("apply", "Apply before they close", "Which roles to apply to today. Closing dates first, then the oldest.", body,
-                 n=f"showing {len(rows)} of {d['total']} Strong roles not yet picked", foot=foot)
+def _card(key: str, title: str, sub: str, body: str, *, n: str = "", foot: str = "", take: str = "", nxt: bool = False) -> str:
+    tag = '<span class="in-ntag">Next</span>' if nxt else ""
+    npill = f'<span class="in-n">{escape(n)}</span>' if n else ""
+    subp = f'<p class="in-sub">{escape(sub)}</p>' if sub else ""
+    return (f'<section class="in-card in-{key}{" in-next" if nxt else ""}" aria-labelledby="in-h-{key}">'
+            f'<div class="in-head"><h2 id="in-h-{key}">{escape(title)}</h2><span class="in-tags">{npill}{tag}</span></div>'
+            f'{subp}{body}{foot}{_take(take) if take else ""}</section>')
 
 
-# ------------------------------------------------------------------ 2 Near misses
-
-def data_near(scored: list[dict], limit: int = 5) -> dict:
-    stretch = [r for r in scored if r["tier"] == "stretch"]
-    rows = []
-    for r in stretch:
-        g = _gaps(r, "gap")
-        if len(g) == 1 and not g[0].get("dealbreaker"):
-            rows.append({"title": r["title"], "company": r["company"], "gap": str(g[0].get("requirement", "")), "pct": r["pct"]})
-    rows.sort(key=lambda x: -x["pct"])
-    return {"rows": rows[:limit], "total": len(rows), "stretch": len(stretch), "scored": len(scored)}
-
-
-def card_near(d: dict) -> str:
-    if not d["rows"]:
-        body = f'<p class="in-empty">No role is blocked by just one gap yet. {_plural(d["scored"], "role")} scored so far.</p>'
-    else:
-        items = "".join(f'<li class="in-row"><div class="in-main"><b>{escape(r["title"])}</b><span class="in-mut">{escape(r["company"])}</span>'
-                        f'<span class="in-gap">Gap: {escape(r["gap"][:160])}</span></div></li>' for r in d["rows"])
-        body = f'<ul class="in-list">{items}</ul>'
-    return _card("near", "Near misses: one gap away", "Which role to tailor hardest for, because one thing is in the way.", body,
-                 n=f"{d['total']} of {_plural(d['stretch'], 'Stretch role')} have exactly one gap")
+def _bars(items: list[tuple]) -> str:
+    """Rows of (label, value, top, value text, tone[, note]): the label above a rounded bar drawn in SVG."""
+    rows = ""
+    for it in items:
+        label, v, top, text, tone = it[:5]
+        note = escape(it[5]) if len(it) > 5 and it[5] else ""
+        w = max(3, round(100 * v / top)) if top else 3
+        rows += (f'<li class="in-bar"><div class="in-bl"><span>{escape(label)}</span><b>{escape(text)}<small>{note}</small></b></div>'
+                 f'<svg width="100%" height="12" role="img" aria-label="{escape(label)}: {escape(text)}">'
+                 f'<rect width="100%" height="12" rx="6" class="trk"/><rect width="{w}%" height="12" rx="6" class="t-{tone}"/></svg></li>')
+    return f'<ul class="in-bars">{rows}</ul>'
 
 
-# ------------------------------------------------------------------ 3 Skills that unlock the most roles
-
-def data_unlock(db: Database, scored: list[dict], tax: skills.Taxonomy, limit: int = 6) -> dict:
-    out = {"n_scored": len(scored), "rows": [], "eligible": 0, "ready": len(scored) >= MIN_SCORED}
-    if not out["ready"]:
-        return out
-    elig = [r for r in scored if r["tier"] in ("stretch", "skip") and len(_gaps(r, "gap")) + len(_gaps(r, "partial")) <= 2]
-    out["eligible"] = len(elig)
-    ids = {r["job_id"] for r in elig}
-    per_job: dict[str, set[str]] = {}
-    if skills.has_data(db):
-        for r in db.conn.execute("SELECT job_id, skill_id FROM job_skills WHERE source = 'req' AND status IN ('gap', 'partial')"):
-            if r["job_id"] in ids and not r["skill_id"].startswith("x:"):
-                per_job.setdefault(r["job_id"], set()).add(r["skill_id"])
-        names = {r["skill_id"]: r["name"] for r in db.conn.execute("SELECT skill_id, name FROM skills WHERE category != 'meta'")}
-    else:
-        names = {s.id: s.name for s in tax.skills.values()}
-        for r in elig:
-            for q in _gaps(r, "gap") + _gaps(r, "partial"):
-                if q.get("dealbreaker"):
-                    continue
-                for sid in tax.match(str(q.get("requirement", ""))):
-                    per_job.setdefault(r["job_id"], set()).add(sid)
-    counts: dict[str, int] = {}
-    for sids in per_job.values():
-        for s in sids:
-            counts[s] = counts.get(s, 0) + 1
-    prof = {r["skill_id"] for r in db.conn.execute("SELECT skill_id FROM profile_skills")}
-    for sid, n in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0])))[:limit]:
-        nm = names.get(sid, sid)
-        out["rows"].append({"id": sid, "name": nm, "n": n,
-                            "verb": f"Add {nm} to your resume if true" if sid in prof else f"Learn {nm}"})
-    return out
+def _nothing(text: str) -> str:
+    return f'<p class="in-empty">{escape(text)}</p>'
 
 
-def card_unlock(d: dict) -> str:
-    if not d["ready"]:
-        body = f'<p class="in-empty">Not enough scored roles to compare yet (need {MIN_SCORED}; have {d["n_scored"]}).</p>'
-    elif not d["rows"]:
-        body = '<p class="in-empty">No single skill stands out among the roles that are one or two gaps away.</p>'
-    else:
-        top = max(r["n"] for r in d["rows"])
-        body = _bars([(r["verb"], r["n"], top, _plural(r["n"], "role"), "gap") for r in d["rows"]])
-    return _card("unlock", "Skills that unlock the most roles",
-                 "What to learn, or add to your resume, this month. Degree, years and citizenship are left out.", body,
-                 n=f"of {_plural(d['n_scored'], 'scored role')}; {d['eligible']} are at most two gaps away")
+# ------------------------------------------------------------------ Your week
 
 
-# ------------------------------------------------------------------ 4 Filters that cost you roles
 
-def data_filters(db: Database, limit: int = 5) -> dict:
-    rows = db.conn.execute("SELECT filter_code AS code, COUNT(*) AS n FROM jobs WHERE is_open = 1 AND stage = 'filtered_out' "
-                           "AND filter_code != '' AND filter_code != 'TITLE_NOT_INCLUDED' GROUP BY filter_code ORDER BY n DESC").fetchall()
-    return {"rows": [(r["code"], r["n"]) for r in rows[:limit]], "total": sum(r["n"] for r in rows)}
-
-
-def card_filters(d: dict) -> str:
-    foot = ""
-    if not d["rows"]:
-        body = '<p class="in-empty">Nothing is being filtered out for these reasons.</p>'
-    else:
-        top = d["rows"][0][1]
-        body = _bars([(FILTER_WORDS.get(c, c.replace("_", " ").capitalize()), n, top, f"{n:,}", "neutral") for c, n in d["rows"]])
-        foot = '<a class="in-more" href="/discover?view=filtered">Review filtered-out roles</a>'
-    return _card("filters", "Filters that cost you roles", "Whether to relax a rule or leave it. Counts only.", body,
-                 n=f"{d['total']:,} open roles filtered for these reasons", foot=foot)
-
-
-# ------------------------------------------------------------------ 5 Your week
-
-def data_week(db: Database, target: int, today: date, now: datetime) -> dict:
-    start = stats.week_start(today)
-    sent = sum(1 for r in db.conn.execute("SELECT date_applied FROM applications WHERE status != 'draft' AND date_applied != ''")
-               if (d := _parse_day(r["date_applied"])) and start <= d <= today)
-    by: dict[str, int] = {}
-    oldest = None
-    for r in db.list_selections():
-        st = r["status"]
-        if st in ("cancelled", "submitted", "skipped", "failed", "held"):
-            continue
-        by[st] = by.get(st, 0) + 1
-        t = board._utc(r["selected_at"])
-        if t is not None and (oldest is None or t < oldest):
-            oldest = t
-    age = board.span_words(board.minutes_since(oldest.isoformat(), now)) if oldest else ""
-    return {"sent": sent, "target": max(1, target), "by": by, "oldest": age}
 
 
 def card_week(d: dict, grid_html: str = "") -> str:
     sent, target = d["sent"], d["target"]
     frac = min(1.0, sent / target)
-    bar = (f'<svg class="in-meter" viewBox="0 0 300 12" role="img" aria-label="{sent} of {target} sent this week">'
-           f'<rect width="300" height="12" rx="6" class="trk"/><rect width="{round(300 * frac)}" height="12" rx="6" class="fil"/></svg>')
-    words = {"selected": "picked", "needs_you": "need you", "needs_human": "need you", "interrupted": "stopped",
-             "ready_to_review": "ready to check", "tailoring": "tailoring", "filling": "filling"}
-    if d["by"]:
-        parts = " · ".join(f'{n} {words.get(k, k.replace("_", " "))}' for k, n in sorted(d["by"].items(), key=lambda kv: -kv[1]))
-        q = (f'<p class="in-line">Picked and not sent yet: {escape(parts)}.'
-             + (f' The oldest has waited {escape(d["oldest"])}.' if d["oldest"] else "") + "</p>")
-    else:
-        q = '<p class="in-line in-mut">Nothing is picked and waiting.</p>'
-    left = f"{target - sent} to go" if sent < target else "Target reached"
-    body = f'<p class="in-big"><b>{sent}</b> of {target} sent this week <span class="in-mut">{left}</span></p>{bar}{q}{grid_html}'
-    return _card("week", "Your week", "Apply more, or work the queue first.", body,
-                 n=f"this week, against a target of {target}")
+    circ = 2 * 3.14159 * 42
+    ring = (f'<svg class="in-ring" viewBox="0 0 100 100" role="img" aria-label="{sent} of {target} sent this week">'
+            f'<circle cx="50" cy="50" r="42" class="trk"/>'
+            f'<circle cx="50" cy="50" r="42" class="fil" stroke-dasharray="{circ * frac:.1f} {circ:.1f}" transform="rotate(-90 50 50)"/>'
+            f'<text x="50" y="57" text-anchor="middle">{sent} of {target}</text></svg>')
+    left = target - sent
+    c1 = (f'<div class="in-wkc"><h3>This week vs your target of {target}</h3><div class="in-ringrow">{ring}'
+          f'<p><b class="in-bigtxt">{sent} of {target}</b><br>sent this week.<br><span class="in-mut">'
+          f'{f"{left} more to hit your target." if left > 0 else "Target reached."}</span></p></div></div>')
+    strip = "".join(f'<div><i class="{"on" if x["n"] else ""}{" td" if x["today"] else ""}">{x["n"] if x["n"] else ""}</i>{escape(x["letter"][:3])}</div>'
+                    for x in d["days"])
+    streak = f"{d['streak']}-day streak" if d["streak"] >= 1 else "No streak yet"
+    c2 = (f'<div class="in-wkc"><h3>Today and streak</h3><p><b class="in-bigtxt">{d["today_n"]}</b> sent today. '
+          f'<span class="in-mut">{streak}</span></p><div class="in-days" role="img" aria-label="Applications sent each of the last 7 days">{strip}</div></div>')
+    by = d["by"]
+
+    def row(k, v):
+        return f'<div class="in-qrow"><span>{escape(k)}</span><b>{escape(v)}</b></div>'
+    needs = (_plural(by["needs"], "role") + (f", {d['needs_age']}" if d["needs_age"] else "")) if by["needs"] else "none"
+    c3 = ('<div class="in-wkc"><h3>Waiting to go out</h3>' + row("Needs you", needs)
+          + row("Ready to check", _plural(by["ready"], "role") if by["ready"] else "none")
+          + row("Picked, not filled", _plural(by["picked"], "role") if by["picked"] else "none")
+          + row("Oldest unsent pick", outcomes.short_date(d["oldest"]) if d["oldest"] else "none") + "</div>")
+    return (f'<section class="in-card in-wk" aria-labelledby="in-h-week"><div class="in-head"><h2 id="in-h-week">Your week</h2>'
+            f'<span class="in-tags"><span class="in-n">applications sent, target {target} a week</span></span></div>'
+            f'<div class="in-wkgrid">{c1}{c2}{c3}</div>{_take(week_take(d))}{grid_html}</section>')
 
 
 _DAYBTN = re.compile(r'<button type="button" class="((?:dcol|cc)[^"]*)" data-day="([\d-]+)"([^>]*)>(.*?)</button>', re.S)
@@ -269,138 +137,391 @@ def week_grid(db: Database, crit) -> str:
     html = html.replace("Click or tap a day to list its roles", "Pick a day to open Discover")
     html = html.replace("Click or tap a day to see them.", "Pick a day to open Discover.")
     html = html.replace("Click or tap one to see them.", "Pick one to see them.")
-    return f'<div class="in-weeks wgrid"><div class="wcol">{html}</div></div>'
+    return ('<h3 class="in-h3">New roles and the days you applied</h3>'
+            f'<div class="in-weeks wgrid"><div class="wcol">{html}</div></div>')
 
 
-# ------------------------------------------------------------------ 6 Coverage
+# ------------------------------------------------------------------ Weekly focus
 
-def data_coverage(db: Database) -> dict:
-    run = (db.conn.execute("SELECT * FROM fetch_run_summaries WHERE finished_at != '' AND scope != 'subset' ORDER BY id DESC LIMIT 1").fetchone()
-           or db.conn.execute("SELECT * FROM fetch_run_summaries WHERE finished_at != '' ORDER BY id DESC LIMIT 1").fetchone())
-    pool = db.conn.execute(f"SELECT COUNT(*) AS n, SUM(j.remote = 'unknown') AS u FROM jobs j WHERE {POOL}").fetchone()
-    out = {"run": None, "pool": pool["n"] or 0, "unknown_remote": pool["u"] or 0, "need": [], "need_n": 0}
-    if run:
-        res = db.conn.execute("SELECT r.status, r.kind, c.name FROM fetch_company_results r LEFT JOIN companies c USING(company_id) "
-                              "WHERE r.run_id = ?", (run["id"],)).fetchall()
-        read = sum(1 for r in res if r["status"] in ("ok", "empty"))
-        out["run"] = {"read": read if res else run["ok"] + run["empty"], "total": len(res) or run["attempted"],
-                      "when": outcomes.short_date(run["finished_at"])}
-        out["need"] = [r["name"] for r in res if r["kind"] == "need_link" and r["name"]][:3]
-        out["need_n"] = sum(1 for r in res if r["kind"] == "need_link")
-    return out
+
+
+def card_focus(d: dict | None) -> str:
+    if not d:
+        return ""
+    return (f'<section class="in-focus" id="in-focus" aria-labelledby="in-h-focus"><div><p class="in-tagline">This week\'s focus</p>'
+            f'<h2 id="in-h-focus">{escape(d["head"])}</h2>{"<p>" + escape(" ".join(d["facts"])) + "</p>" if d["facts"] else ""}</div>'
+            f'<div class="in-fbtns"><a class="btn primary" href="{escape(d["href"])}">{escape(d["label"])}</a>'
+            '<button type="button" class="ghost js-focus-off">Not now</button></div></section>')
+
+
+# ------------------------------------------------------------------ Decide today
+
+
+
+def card_apply(d: dict, sent: int = 0, target: int = 5) -> str:
+    rows = d["rows"]
+    foot = ""
+    if not rows:
+        body = _nothing("No Strong roles are open right now. Check Needs you, or look at near misses.")
+        take = "Run a check from the sidebar, or open Discover and look at OK roles."
+    else:
+        items = ""
+        for r in rows:
+            if r["closing"]:
+                dl = r["days_left"]
+                when = f'closes {escape(outcomes.short_date(r["closes_at"]))} · {"today" if dl == 0 else _plural(dl, "day")}'
+            else:
+                when = "no deadline given"
+            t = escape(r["title"])
+            items += (f'<li class="in-row{" hot" if r["closing"] else ""}"><div class="in-main"><b>{t}</b>'
+                      f'<span class="in-mut">{escape(r["company"])} · {when}</span></div>'
+                      f'<div class="in-act"><span class="in-chip">Strong</span>'
+                      f'<a class="btn ghost" href="/discover">Open<span class="sr"> {t} in Discover</span></a> '
+                      f'<button type="button" class="primary js-pick" data-ref="{escape(r["ref"])}">Pick<span class="sr"> {t}</span></button></div></li>')
+        body = f'<ul class="in-list">{items}</ul><p class="in-msg in-mut" id="pickmsg" role="status"></p>'
+        if d["total"] > len(rows):
+            foot = f'<p class="in-note">{d["total"]} Strong roles are open in total. <a href="/discover">See all on Discover</a></p>'
+        first = rows[0]
+        if first["closing"]:
+            take = (f"Pick {first['title']} first; it closes {outcomes.short_date(first['closes_at'])}. "
+                    f"Pick all {len(rows)} and you are at {sent + len(rows)} of {target} for the week.")
+        else:
+            take = f"Start with {first['title']}: none has a deadline, so this one has been open longest."
+    return _card("apply", "Apply before they close", "Which roles to apply to today.", body, foot=foot, take=take,
+                 n=f"showing {len(rows)} of {d['total']}")
+
+
+
+
+def card_near(d: dict) -> str:
+    if not d["rows"]:
+        body = _nothing(f"No role is blocked by just one gap yet. {_plural(d['scored'], 'role')} scored so far.")
+        take = "Nothing to do until a scored role has exactly one gap. Run a check to score more."
+    else:
+        items = "".join(f'<li class="in-row"><div class="in-main"><b>{escape(r["title"])}</b>'
+                        f'<span class="in-mut">{escape(r["company"])}</span>'
+                        f'<span class="in-gap">One gap: {escape(r["gap"][:150])}</span></div><span class="in-chip soft">Stretch</span></li>'
+                        for r in d["rows"])
+        body = f'<ul class="in-list">{items}</ul>'
+        take = f"Tailor your application for {d['rows'][0]['company']} first: that gap is the only thing in the way."
+    return _card("near", "Near misses: one gap away", "Which role to tailor hardest for.", body, take=take,
+                 n=f"{d['total']} of {_plural(d['stretch'], 'Stretch role')}")
+
+
+
+
+def card_unlock(d: dict) -> str:
+    if not d["ready"]:
+        body = _nothing(f"Not enough scored roles to compare yet (need {MIN_SCORED}; have {d['n_scored']}).")
+        take = "Run a check so more roles get scored; this panel wakes up at 20."
+    elif not d["rows"]:
+        body = _nothing("No single skill stands out among the roles that are one or two gaps away.")
+        take = "Nothing to learn for now. Keep applying to Strong roles."
+    else:
+        top = max(r["n"] for r in d["rows"])
+        body = (_bars([(r["verb"], r["n"], top, "unlocks " + _plural(r["n"], "role"), "warm" if r["have"] else "gap")
+                       for r in d["rows"]])
+                + '<p class="in-note">Roles that move up if only this one thing were closed. Degrees, years and citizenship are left out.</p>')
+        r0 = d["rows"][0]
+        take = (f"{r0['verb']} first: it unlocks {_plural(r0['n'], 'role')}."
+                + (" It is already in your profile; make sure it is on the resume." if r0["have"] else ""))
+    return _card("unlock", "Skills that unlock the most roles", "What to learn or add to your resume this month.", body, take=take,
+                 n=f"of {_plural(d['n_scored'], 'scored role')}")
+
+
+
+
+def card_filters(d: dict) -> str:
+    foot = ""
+    if not d["rows"]:
+        body = _nothing("Nothing is being filtered out for these reasons.")
+        take = "Nothing to do here."
+    else:
+        top = d["rows"][0][1]
+        body = (_bars([(FILTER_WORDS.get(c, c.replace("_", " ").capitalize()), n, top, f"{n:,} roles hidden", "neutral") for c, n in d["rows"]])
+                + '<p class="in-note">Open roles removed by each rule, counts only. Title rules are left out; they are mostly noise.</p>')
+        foot = '<p><a class="btn ghost" href="/discover?view=filtered">Open Rescue</a></p>'
+        c0, n0 = d["rows"][0]
+        take = f"Skim the {n0:,} {FILTER_WORDS.get(c0, c0.replace('_', ' ')).lower()} roles in Rescue; they are the likeliest to hide a real fit. Leave the others."
+    return _card("filters", "Filters that cost you roles", "Relax a filter rule, or leave it.", body, foot=foot, take=take,
+                 n=f"{d['total']:,} hidden")
+
+
 
 
 def card_coverage(d: dict) -> str:
     if not d["run"]:
-        body = '<p class="in-empty">No fetch has run yet.</p>'
+        return _card("coverage", "Coverage: what the board may miss", "Fix links, or trust the board today.",
+                     _nothing("No fetch has run yet."), take="Run a check from the sidebar; this panel fills in after the first one.",
+                     n="no run yet")
+    r = d["run"]
+    tiles = (f'<div class="in-cvgrid"><div class="in-cvc"><b>{r["read"]} of {r["total"]}</b><span>companies read on the last check</span></div>'
+             + (f'<div class="in-cvc"><b>{d["unknown_remote"]:,} of {d["pool"]:,}</b><span>board roles with no remote info</span></div>' if d["pool"] else "")
+             + "</div>")
+    total = max(1, r["total"])
+    segs = [("ok", r["ok"], "Read"), ("empty", r["empty"], "Empty"), ("failed", r["failed"], "Failed"), ("nolink", r["nolink"], "No link")]
+    bar = '<div class="in-seg" role="img" aria-label="Companies by result on the last check">' + "".join(
+        f'<i class="s-{k}" style="width:{100 * v / total:.2f}%"></i>' for k, v, _ in segs if v) + "</div>"
+    key = '<p class="in-key">' + " ".join(f'<span><i class="s-{k}"></i>{v} {lbl.lower()}</span>' for k, v, lbl in segs if v) + "</p>"
+    need = ""
+    if d["need"]:
+        need = ('<h3 class="in-h3">Need a link first</h3><ul class="in-list">' + "".join(
+            f'<li class="in-row"><div class="in-main"><b>{escape(nm)}</b><span class="in-mut">{escape(msg[:90])}</span></div>'
+            '<a class="btn ghost" href="/needs">Add link</a></li>' for nm, msg in d["need"]) + "</ul>")
+    if r["nolink"]:
+        take = f"Add links for the {r['nolink']} companies that need one. Until then the board is missing about {r['nolink']} of {r['total']} companies."
+    elif r["failed"]:
+        take = f"{_plural(r['failed'], 'company', 'companies')} failed on the last check. Run another check; if it repeats, look in Needs you."
     else:
-        r = d["run"]
-        body = f'<p class="in-big"><b>{r["read"]}</b> of {r["total"]} companies read <span class="in-mut">last run, {escape(r["when"])}</span></p>'
-        if d["need_n"]:
-            body += (f'<p class="in-line">{_plural(d["need_n"], "company", "companies")} need a new link, for example '
-                     f'{escape(", ".join(d["need"]))}. <a href="/needs">Fix links</a></p>')
-        if d["pool"]:
-            body += f'<p class="in-line in-mut">{d["unknown_remote"]} of {_plural(d["pool"], "role")} on the board do not say if they are remote.</p>'
-    return _card("coverage", "Coverage: what the board may miss", "Whether to fix links or trust the board today.", body,
-                 n="last fetch run" if d["run"] else "no run yet")
+        take = "Nothing to fix. The board covers the companies it can read."
+    return _card("coverage", "Coverage: what the board may miss", "Fix links, or trust the board today.",
+                 tiles + '<h3 class="in-h3">Last check, by company</h3>' + bar + key + need, take=take, n=f"last check {r['when']}")
 
 
-# ------------------------------------------------------------------ 7 How long roles stay open
-
-def data_open(db: Database, now: datetime) -> dict:
-    by: dict[str, list[float]] = {}
-    for r in db.conn.execute("SELECT source, first_seen, closed_at FROM jobs WHERE closed_at IS NOT NULL AND closed_at != ''"):
-        a, b = dashboard._parse(r["first_seen"]), dashboard._parse(r["closed_at"])
-        if a is None or b is None:
-            continue
-        by.setdefault(r["source"], []).append(max(0.0, (b - a).total_seconds() / 86400))
-    t0 = dashboard._parse(db.conn.execute("SELECT MIN(first_seen) AS t FROM jobs").fetchone()["t"] or "")
-    days = max(1, (now - t0).days) if t0 else 0
-    rows = sorted(((s, statistics.median(v), len(v)) for s, v in by.items() if len(v) >= MIN_SOURCE_N), key=lambda x: x[1])
-    return {"rows": rows[:5], "closed": sum(len(v) for v in by.values()), "days": days}
 
 
 def card_open(d: dict) -> str:
-    if not d["closed"]:
-        body = '<p class="in-empty">No roles have closed yet.</p>'
-    elif not d["rows"]:
-        body = f'<p class="in-empty">Not enough closed roles per source yet (each needs {MIN_SOURCE_N}).</p>'
+    if not d["closed"] or not d["rows"]:
+        body = _nothing("No roles have closed yet." if not d["closed"]
+                        else f"Not enough closed roles per source yet (each needs {MIN_SOURCE_N}).")
+        take = "Nothing to act on yet. Apply to Strong roles within a few days of posting."
     else:
         top = max(r[1] for r in d["rows"]) or 1
-        body = _bars([(f"{s.replace('_', ' ').capitalize()} (n = {n})", m, top, _plural(round(m), "day"), "neutral")
-                      for s, m, n in d["rows"]])
-    return _card("open", "How long roles stay open", "How fast to apply, by where the posting comes from.", body,
-                 n=f"{d['closed']:,} closed roles; based on {_plural(d['days'], 'day')} of history")
+        body = (_bars([(s.replace("_", " ").capitalize(), m, top, f"{_plural(round(m), 'day')} typical", "warm", f" · {n:,} closed")
+                       for s, m, n in d["rows"]])
+                + f'<p class="in-note">Median days from first seen to closed. Based on {_plural(d["days"], "day")} of history, so slow roles are under-counted. Sources with fewer than {MIN_SOURCE_N} closed roles are hidden.</p>')
+        fast, slow = d["rows"][0], d["rows"][-1]
+        take = (f"Apply to {fast[0].replace('_', ' ').capitalize()} roles within {max(1, round(fast[1]))} days of posting. "
+                f"{slow[0].replace('_', ' ').capitalize()} roles can wait about {round(slow[1])} days.")
+    return _card("open", "How long roles stay open", "How fast to apply, by source.", body, take=take,
+                 n=f"{d['closed']:,} closed")
 
 
-# ------------------------------------------------------------------ 8 Outcomes
-
-def data_outcomes(db: Database, today: date) -> dict:
-    apps = [a for a in db.list_applications() if a.status != AppStatus.DRAFT]
-    ever: dict[str, set[str]] = {}
-    for r in db.conn.execute("SELECT application_id, to_status FROM application_events WHERE undone = 0"):
-        ever.setdefault(r["application_id"], set()).add(r["to_status"])
-
-    def seen(a, *sts) -> bool:
-        return a.status in sts or any(s.value in ever.get(a.application_id, ()) for s in sts)
-    out = {"sent": len(apps), "heard": sum(1 for a in apps if seen(a, *HEARD)),
-           "test": sum(1 for a in apps if seen(a, AppStatus.ASSESSMENT)),
-           "interview": sum(1 for a in apps if seen(a, AppStatus.SCREEN, AppStatus.INTERVIEW)),
-           "offer": sum(1 for a in apps if seen(a, AppStatus.OFFER)),
-           "no": sum(1 for a in apps if a.status == AppStatus.REJECTED)}
-    waits = [(today - d).days for a in apps if a.status == AppStatus.APPLIED and (d := _parse_day(a.date_applied))]
-    out["waiting_n"] = len(waits)
-    out["median_wait"] = statistics.median(waits) if len(waits) >= 5 else None
-    return out
+# ------------------------------------------------------------------ Coming next
 
 
-def card_outcomes(d: dict) -> str:
-    if not d["sent"]:
-        return _card("outcomes", "Outcomes", "", '<p class="in-empty">Outcomes show once you have sent applications.</p>', n="0 sent")
-    tiles = "".join(f'<div class="in-tile"><b>{v}</b><span>{escape(k)}</span></div>' for k, v in
-                    (("Sent", d["sent"]), ("Online test", d["test"]), ("Interview", d["interview"]), ("Offer", d["offer"]),
-                     ("Employer said no", d["no"])))
-    if d["sent"] >= MIN_RATE_SENT:
-        rate = f'<p class="in-line">Heard back: {d["heard"]} of {d["sent"]} ({round(100 * d["heard"] / d["sent"])}%).</p>'
-    else:
-        rate = f'<p class="in-line in-mut">Rates show from {MIN_RATE_SENT} sent ({d["sent"]} so far).</p>'
-    wait = (f'<p class="in-line">Median wait for an answer: {d["median_wait"]:.0f} days (n = {d["waiting_n"]} waiting).</p>'
-            if d["median_wait"] is not None else "")
-    return _card("outcomes", "Outcomes", "What happened to the applications you sent. Counts first.",
-                 f'<div class="in-tiles">{tiles}</div>{rate}{wait}', n=f"{d['sent']} sent")
 
 
-# ------------------------------------------------------------------ chrome
-
-def _card(key: str, title: str, sub: str, body: str, *, n: str = "", foot: str = "") -> str:
-    npill = f'<span class="in-n">{escape(n)}</span>' if n else ""
-    subp = f'<p class="in-sub">{escape(sub)}</p>' if sub else ""
-    return (f'<section class="in-card in-{key}" aria-labelledby="in-h-{key}"><h2 id="in-h-{key}">{escape(title)}</h2>'
-            f'{subp}{body}<div class="in-foot">{npill}{foot}</div></section>')
 
 
-def _bars(items: list[tuple[str, float, float, str, str]]) -> str:
-    """Rows of (label, value, top, value text, tone): the label above a rounded bar drawn in SVG."""
-    rows = ""
-    for label, v, top, text, tone in items:
-        w = max(3, round(100 * v / top)) if top else 3
-        rows += (f'<li class="in-bar"><div class="in-bl"><span>{escape(label)}</span><b>{escape(text)}</b></div>'
-                 f'<svg width="100%" height="10" role="img" aria-label="{escape(label)}: {escape(text)}">'
-                 f'<rect width="{w}%" height="10" rx="5" class="t-{tone}"/></svg></li>')
-    return f'<ul class="in-bars">{rows}</ul>'
+
+
+
+def card_funnel(d: dict) -> str:
+    if not d["sent"] and not d["picked"]:
+        return _card("funnel", "Where applications drop off", "", _nothing("Outcomes show once you have sent applications."),
+                     take="Pick a role from Apply before they close; the steps fill in as it goes through.", n="0 sent", nxt=True)
+    rows = [("Picked", d["picked"]), ("Filled", d["filled"]), ("Sent", d["sent"]), ("Replied", d["replied"]),
+            ("Online test", d["test"]), ("Interview", d["interview"]), ("Offer", d["offer"]), ("Employer said no", d["no"])]
+    top = max(v for _, v in rows) or 1
+    body = ('<ul class="in-fnl">' + "".join(
+        f'<li><span>{escape(k)}</span><svg width="100%" height="18" role="img" aria-label="{escape(k)}: {v}">'
+        f'<rect width="100%" height="18" rx="9" class="trk"/><rect width="{max(2, round(100 * v / top)) if v else 0}%" height="18" rx="9" class="t-warm"/></svg>'
+        f'<b>{v}</b></li>' for k, v in rows) + "</ul>"
+        + f'<p class="in-note">{d["picked"]} picked, {d["sent"]} sent: {max(0, d["picked"] - d["sent"])} not sent yet. Counts only.</p>')
+    stuck = d["picked"] - d["sent"]
+    take = (f"Clear the {_plural(stuck, 'pick')} that never went out before picking more." if stuck > 0
+            else "Every pick went out. Keep sending; replies come in after a week or two.")
+    return _card("funnel", "Where applications drop off", "", body, take=take, n=f"n = {d['sent']} sent", nxt=True)
+
+
+
+
+def card_response(d: dict) -> str:
+    if d["sent"] < MIN_RATE_SENT:
+        left = MIN_RATE_SENT - d["sent"]
+        fam = ""
+        if d["fam"]:
+            top = max(v[0] for _, v in d["fam"]) or 1
+            fam = (_bars([(k, v[0], top, f"{v[0]} sent", "neutral") for k, v in d["fam"]])
+                   + '<p class="in-note">Sent by role family, from the job title. Counts only.</p>')
+        body = _nothing(f"Rates show from {MIN_RATE_SENT} sent ({d['sent']} so far). Needs {left} more sent.") + fam
+        return _card("response", "Response rate", "", body, take=f"Keep sending: {left} more and this panel shows which role families reply.",
+                     n=f"n = {d['sent']} sent", nxt=True)
+    top = max(v[0] for _, v in d["fam"]) or 1
+    body = _bars([(k, v[1], top, f"{v[1]} of {v[0]} replied", "have") for k, v in d["fam"]]) + (
+        f'<p class="in-note">Overall {d["heard"]} of {d["sent"]} replied ({round(100 * d["heard"] / d["sent"])}%). Role family comes from the job title.</p>')
+    best = max(d["fam"], key=lambda kv: kv[1][1] / kv[1][0])
+    return _card("response", "Response rate", "", body, take=f"{best[0]} replies the most ({best[1][1]} of {best[1][0]}). Send more of those.",
+                 n=f"n = {d['sent']} sent", nxt=True)
+
+
+
+
+def card_followups(rows: list[dict]) -> str:
+    if not rows:
+        return _card("follow", "Follow up with these", "", _nothing("Nothing is waiting a week yet."),
+                     take="Nothing to chase. Applications that sit 7 days without a reply show up here.", n="0 waiting", nxt=True)
+    items = "".join(f'<li class="in-row{" hot" if i == 0 else ""}"><div class="in-main"><b>{escape(r["company"])} · {escape(r["role"])}</b>'
+                    f'<span class="in-mut">Sent {r["days"]} days ago, no reply</span></div>'
+                    f'<a class="btn ghost" href="/applications?tab=sent&q={escape(r["company"])}">Follow up<span class="sr"> with {escape(r["company"])}</span></a></li>'
+                    for i, r in enumerate(rows[:3]))
+    return _card("follow", "Follow up with these", "", f'<ul class="in-list">{items}</ul>',
+                 take=f"Send the {rows[0]['company']} follow-up today; it is the oldest at {rows[0]['days']} days.",
+                 n=f"{len(rows)} waiting", nxt=True)
+
+
+
+
+def card_postsent(d: dict) -> str:
+    if d["n"] < MIN_POST_SENT:
+        return _card("postsent", "Time from posting to sent", "", _nothing(f"Needs {MIN_POST_SENT} sent roles (have {d['n']})."),
+                     take="Keep sending. This shows how soon after posting you apply.", n=f"n = {d['n']}", nxt=True)
+    top = max(v for _, v in d["buckets"]) or 1
+    cols = "".join(f'<div class="in-col"><b>{v}</b><i style="height:{max(4, round(100 * v / top))}%"></i><span>{k}</span></div>'
+                   for k, v in d["buckets"])
+    fast = sum(v for _, v in d["buckets"][:3])
+    body = (f'<p class="in-big"><b>{d["median"]:.0f} days</b> <span class="in-mut">median from first seen to sent</span></p>'
+            f'<div class="in-cols" role="img" aria-label="Sent roles by days from first seen to sent">{cols}</div>')
+    return _card("postsent", "Time from posting to sent", "", body,
+                 take=f"You send within 7 days on {fast} of {d['n']} roles. The ones that waited longer are the likeliest to have closed.",
+                 n=f"n = {d['n']}", nxt=True)
+
+
+
+
+def card_sources(d: dict) -> str:
+    if not d["total"]:
+        return _card("sources", "Where your roles come from", "", _nothing("No roles on the board yet."),
+                     take="Run a check from the sidebar.", n="0 roles", nxt=True)
+    top = max(v for _, v in d["rows"])
+    body = (_bars([(k, v, top, f"{v:,} board roles", "neutral") for k, v in d["rows"]])
+            + f'<p class="in-note">Of {d["total"]:,} roles on the board right now.</p>')
+    em = dict(d["rows"]).get("Email job alerts", 0)
+    take = (f"Email alerts add {em:,} roles. Subscribe to a couple more alert lists if you want more variety." if em
+            else "No role came from email alerts yet. Subscribe to a few job-alert lists to add variety.")
+    return _card("sources", "Where your roles come from", "", body, take=take, n=f"n = {d['total']:,} roles", nxt=True)
+
+
+
+
+def card_strong_days(d: dict) -> str:
+    if not d["total"]:
+        return _card("strongdays", "New Strong roles per day", "", _nothing("No new Strong roles in the last 14 days."),
+                     take="Nothing new. Check again after the next run.", n="14 days", nxt=True)
+    top = max(n for _, n in d["days"]) or 1
+    cols = "".join(f'<div class="in-col{" td" if i == 13 else ""}"><b>{n or ""}</b><i style="height:{max(3, round(100 * n / top)) if n else 2}%"></i>'
+                   f'<span>{day.day if i in (0, 7, 13) else ""}</span></div>' for i, (day, n) in enumerate(d["days"]))
+    best = max(d["days"], key=lambda x: x[1])
+    body = (f'<div class="in-cols thin" role="img" aria-label="New Strong roles per day, last 14 days">{cols}</div>'
+            f'<p class="in-note">New Strong roles per day over 14 days: {d["total"]} in total. Raw crawl counts are left out because first-run backfills look like hiring spikes.</p>')
+    return _card("strongdays", "New Strong roles per day", "", body,
+                 take=f"The most new Strong roles came on {best[0]:%a %b} {best[0].day} ({best[1]}). Check Discover on busy days.",
+                 n=f"{d['total']} in 14 days", nxt=True)
+
+
+
+
+def card_resume(d: dict) -> str:
+    if not d["ready"]:
+        return _card("resume", "Resume keyword coverage", "", _nothing("Needs the skills tables. Run ./run skills in a terminal."),
+                     take="Run ./run skills, and fill in your skills in Profile.", n="needs ./run skills", nxt=True)
+    if not d["add"] and not d["have"]:
+        return _card("resume", "Resume keyword coverage", "", _nothing("No skills from your profile are asked for yet."),
+                     take="Add your skills in Profile so roles can be compared with them.", n=f"n = {d['pool']} roles", nxt=True)
+
+    def chips(rows, cls):
+        return "".join(f'<span class="in-skill {cls}">{escape(k)} <em>asked by {n}</em></span>' for k, n in rows)
+    body = ((f'<p class="in-line">You have these in Profile, but your resume does not mention them.</p><p class="in-chips">{chips(d["add"], "warm")}</p>' if d["add"] else "")
+            + (f'<p class="in-line">Already on your resume and asked for often.</p><p class="in-chips">{chips(d["have"], "ok")}</p>' if d["have"] else "")
+            + f'<p class="in-note">Counts out of {d["pool"]} open roles that passed your filters.</p>')
+    take = (f"Add {d['add'][0][0]} to the resume. It is true, and it is asked by {d['add'][0][1]} roles." if d["add"]
+            else "Your resume already covers the skills you list. Nothing to add.")
+    return _card("resume", "Resume keyword coverage", "", body, take=take, n=f"n = {d['pool']} roles", nxt=True)
+
+
+
+
+def card_prep(rows: list[dict], today: date) -> str:
+    if not rows:
+        return _card("prep", "Prep for", "", _nothing("No interview or online test in the next 7 days."),
+                     take="Nothing to prepare. Interviews and tests from mail or the calendar show here.", n="0 this week", nxt=True)
+
+    def when(r):
+        return "today" if r["day"] == today else f"{r['day']:%a} {r['day'].day}"
+    items = "".join(f'<li class="in-row{" hot" if i == 0 else ""}"><div class="in-main"><b>{escape(r["title"])}</b>'
+                    f'<span class="in-mut">{r["kind"].capitalize()}</span></div><span class="in-chip soft">{when(r)}</span></li>'
+                    for i, r in enumerate(rows[:4]))
+    return _card("prep", "Prep for", "", f'<ul class="in-list">{items}</ul>', take=f"Prepare for {rows[0]['title']} first.",
+                 n=f"{len(rows)} this week", nxt=True)
+
+
+
+
+def card_trend(d: dict) -> str:
+    if d["weeks"] < 4 or not d["ready"] or not d["lines"]:
+        need = "Needs 4 weeks of history" + (f" (have {d['weeks']})" if d["weeks"] < 4 else "") + ("" if d["ready"] else "; run ./run skills")
+        return _card("trend", "Skill trend", "", _nothing(need + ". Mentions per week in new roles show here once there is enough."),
+                     take="Nothing to read into yet. Check back in a few weeks.", n=f"{d['weeks']} weeks", nxt=True)
+    peak = max(max(v) for _, v in d["lines"]) or 1
+    n = len(d["lines"][0][1])
+    tones = ("g", "p", "b")
+    paths = ""
+    for i, (_, vals) in enumerate(d["lines"]):
+        pts = " ".join(f"{10 + 280 * k / max(1, n - 1):.1f},{110 - 100 * v / peak:.1f}" for k, v in enumerate(vals))
+        paths += f'<polyline points="{pts}" class="ln-{tones[i]}" fill="none" stroke-width="2.5" stroke-linecap="round"/>'
+    key = '<p class="in-key">' + " ".join(f'<span><i class="ln-{tones[i]}"></i>{escape(nm)}</span>' for i, (nm, _) in enumerate(d["lines"])) + "</p>"
+    first, last = d["lines"][0][1][0], d["lines"][0][1][-1]
+    body = (f'<svg class="in-trend" viewBox="0 0 300 120" role="img" aria-label="Mentions per week of the top skills">{paths}</svg>{key}'
+            f'<p class="in-note">Mentions per week in new roles that passed your filters, {n} weeks.</p>')
+    return _card("trend", "Skill trend", "", body, take=f"{d['lines'][0][0]} mentions went from {first} to {last} a week.",
+                 n=f"{d['weeks']} weeks", nxt=True)
+
+
+
+
+def card_dealbreakers(d: dict) -> str:
+    parts = ""
+    if d["rows"]:
+        top = max(n for _, n in d["rows"])
+        parts += _bars([(k, n, top, f"{n} roles mention it", "dark") for k, n in d["rows"]])
+    elif not d["ready"]:
+        parts += _nothing("Dealbreaker counts need the skills tables. Run ./run skills.")
+    parts += (f'<div class="in-cvgrid"><div class="in-cvc"><b>{d["pending"]}</b><span>waiting for a closer look</span></div>'
+              f'<div class="in-cvc"><b>{d["unscored"]}</b><span>passed filters, not scored yet</span></div></div>')
+    take = (f"{d['unscored']} roles still wait for a score; run a check to clear the queue." if d["unscored"]
+            else "Nothing waiting. Dealbreakers are already out of your way.")
+    return _card("deal", "Dealbreakers and waiting queue", "", parts, take=take, n=f"n = {d['unscored']} unscored", nxt=True)
+
+
+
+
+def more_ideas() -> str:
+    items = "".join(f'<li><b>{escape(a)}</b><span>{escape(b)}</span></li>' for a, b in MORE_IDEAS)
+    return f'<details class="in-more-ideas"><summary>More ideas (later)</summary><ul>{items}</ul></details>'
+
+
+# ------------------------------------------------------------------ page
+
+def _section(title: str, sub: str) -> str:
+    return f'<div class="in-sech"><h2>{escape(title)}</h2><p>{escape(sub)}</p></div>'
 
 
 def render(ctx: PageCtx):
     db = ctx.db
     now = datetime.now(timezone.utc)
     today = now.astimezone().date()
+    tax = _taxonomy(ctx.settings)
     scored = scored_roles(db)
     target = getattr(ctx.settings.web, "weekly_target", 5) or 5
-    cards = [card_apply(data_apply(db, today)), card_near(data_near(scored)),
-             card_unlock(data_unlock(db, scored, _taxonomy(ctx.settings))), card_filters(data_filters(db)),
-             card_week(data_week(db, target, today, now), week_grid(db, ctx.app.criteria())),
-             card_coverage(data_coverage(db)), card_open(data_open(db, now)), card_outcomes(data_outcomes(db, today))]
-    body = ('<h1 class="ph">Insights</h1><p class="mut in-lede">What to do differently this week. Each card says how many roles it is based on.</p>'
-            f'<div class="in-page">{"".join(cards)}</div>')
+    wk = data_week(db, target, today, now)
+    apply_ = data_apply(db, today)
+    near = data_near(scored)
+    unlock = data_unlock(db, scored, tax)
+    needs_n = ctx.counts.get("needs", 0) if isinstance(ctx.counts, dict) else 0
+    focus = data_focus(wk, apply_, unlock, near, apply_["closing7"], needs_n)
+    decide = [card_apply(apply_, wk["sent"], wk["target"]), card_near(near), card_unlock(unlock), card_filters(data_filters(db)),
+              card_coverage(data_coverage(db)), card_open(data_open(db, now))]
+    nxt = [card_funnel(data_funnel(db)), card_response(data_response(db, tax)), card_followups(data_followups(db, today)),
+           card_resume(data_resume(db)), card_prep(data_prep(db, today), today), card_strong_days(data_strong_days(db, today)),
+           card_trend(data_trend(db)), card_dealbreakers(data_dealbreakers(db)), card_postsent(data_postsent(db)),
+           card_sources(data_sources(db))]
+    body = ('<h1 class="ph">Insights</h1><p class="mut in-lede">What to do next. Each panel ends with one thing to act on. '
+            'Counts, not percentages, until 30 are sent.</p>'
+            f'{card_week(wk, week_grid(db, ctx.app.criteria()))}{card_focus(focus)}'
+            + _section("Decide today", "Works from day one. Open roles that passed your filters.")
+            + f'<div class="in-page">{"".join(decide)}</div>'
+            + _section("Coming next", "Dashed panels need a few more applications, mail or weeks of data.")
+            + f'<div class="in-page">{"".join(nxt)}</div>{more_ideas()}')
     return views.layout("Insights", body, csrf=ctx.csrf, active="/insights", counts=ctx.counts, page="insights",
                         scripts=("ui.js", "insights.js"), styles=("insights.css",))
