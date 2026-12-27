@@ -43,7 +43,8 @@ FetchFn = Callable[[Company, Any], list]  # (probe company, http) -> jobs; raise
 LABELS = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "smartrecruiters": "SmartRecruiters",
           "workable": "Workable", "workday": "Workday", "jsonld": "JSON-LD", "oracle_hcm": "Oracle HCM",
           "icims": "iCIMS", "bamboohr": "BambooHR", "jazzhr": "JazzHR", "hibob": "HiBob", "ukg": "UKG",
-          "successfactors": "SuccessFactors", "adp": "ADP"}
+          "successfactors": "SuccessFactors", "adp": "ADP", "eightfold": "Eightfold", "phenom": "Phenom",
+          "ultipro": "UKG UltiPro", "dayforce": "Dayforce", "collage": "Collage", "amazon": "Amazon Jobs"}
 _CANON_URL = {"greenhouse": "https://boards.greenhouse.io/{token}", "lever": "https://jobs.lever.co/{token}",
               "ashby": "https://jobs.ashbyhq.com/{token}", "smartrecruiters": "https://careers.smartrecruiters.com/{token}",
               "workable": "https://apply.workable.com/{token}"}
@@ -752,6 +753,11 @@ def _import_row(rp: Repairer, rep: ImportReport, by_name: dict, row: dict, trust
     for src in (row.get("listing_source", ""), row.get("evidence", "")):
         found += dt.detect("", src)
     d = next((x for x in found if x.vendor == vendor and x.supported), None)
+    if d is None and not trust and (src := (row.get("listing_source") or "").strip()):
+        # A117: a custom-domain board (Eightfold, Phenom, SuccessFactors...) is named by its page, not its URL
+        d = next((x for x in rp.detections_from_url(src) if x.vendor == vendor and x.supported), None)
+        if d is not None and not d.careers_url:
+            d = dt.Detection(d.vendor, d.ats_type, d.config, careers_url=src, evidence=d.evidence, rank=d.rank)
     if d is None:
         rep.unparsed += 1
         return

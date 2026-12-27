@@ -100,6 +100,10 @@ def detect_from_url(url: str) -> Detection:
             token = _tok(segs[0]) if segs and segs[0] != "api" else None
         return (AtsType.WORKABLE, {"token": token}) if token else _UNKNOWN
 
+    from ..fetchers.systems import from_url as _system_from_url  # A117: Eightfold, Oracle HCM, UltiPro, Collage...
+
+    if hit := _system_from_url(url):
+        return hit
     return _other_ats(host, parts.path)
 
 
@@ -144,9 +148,15 @@ _JSONLD_RE = re.compile(
 
 
 def _rank(ats: AtsType) -> int:
-    if ats in (AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.WORKDAY):
+    if ats in (AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.WORKDAY) or ats in _system_types():
         return 0
     return 2 if ats == AtsType.OTHER_ATS else 1
+
+
+def _system_types():
+    from ..fetchers.systems import TYPES
+
+    return TYPES
 
 
 def detect_from_html(html_text: str, base_url: str) -> Detection:

@@ -21,6 +21,7 @@ from job_applier.fetchers.browser import BrowserFallbackFetcher
 from job_applier.fetchers.jsonld import MAX_FOLLOWED_LINKS, JsonLdFetcher
 from job_applier.fetchers.lever import LeverFetcher
 from job_applier.fetchers.registry import SUPPORTED, get_fetcher
+from job_applier.fetchers.systems import TYPES as SYSTEM_TYPES
 from job_applier.fetchers.workday import MAX_PAGES, PAGE_SIZE, WorkdayFetcher, parse_posted_on
 from job_applier.models import AtsType, Company, Job, Remote
 from job_applier.net import HttpError, HttpResponse
@@ -596,7 +597,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(
             SUPPORTED,
             frozenset({AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.WORKDAY, AtsType.NONE, AtsType.OTHER_ATS,
-                   AtsType.SMARTRECRUITERS, AtsType.WORKABLE, AtsType.UNKNOWN}),
+                   AtsType.SMARTRECRUITERS, AtsType.WORKABLE, AtsType.UNKNOWN}) | SYSTEM_TYPES,  # A117
         )
 
     def test_get_fetcher(self):
@@ -614,7 +615,9 @@ class RegistryTests(unittest.TestCase):
         for ats in SUPPORTED:
             self.assertEqual(get_fetcher(ats).ats_type, ats)
             # Workday downloads detail documents; the rendered-page fetchers download posting pages
-            self.assertEqual(hasattr(get_fetcher(ats), "enrich"), ats != AtsType.GREENHOUSE and ats not in (AtsType.LEVER, AtsType.ASHBY))
+            # Amazon and Dayforce lists carry the full description (A117), so they need no detail read
+            no_detail = (AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.AMAZON, AtsType.DAYFORCE)
+            self.assertEqual(hasattr(get_fetcher(ats), "enrich"), ats not in no_detail)
 
 
 if __name__ == "__main__":

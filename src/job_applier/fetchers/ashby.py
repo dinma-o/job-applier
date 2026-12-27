@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 
 from ..models import AtsType, Company, Job, Remote
-from ..net import HttpClient
+from ..net import HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
 from ._common import as_str, config_value, get_json
 from .base import FetchError, FetchResult, malformed_partial
@@ -26,7 +26,12 @@ class AshbyFetcher:
 
     def fetch(self, company: Company, http: HttpClient, *, search_terms: list[str]) -> list[Job]:
         token = config_value(company, "token")
-        data = get_json(http, API.format(token=token), what=f"ashby {token}")
+        try:
+            data = get_json(http, API.format(token=token), what=f"ashby {token}")
+        except FetchError as e:
+            if "404" not in str(e):
+                raise
+            data = _from_graphql(http, token)  # the board's public posting API is off (EvenUp): read what its page reads
         raw = data.get("jobs") if isinstance(data, dict) else None
         if not isinstance(raw, list):
             raise FetchError(f"ashby {token}: unexpected response shape (no 'jobs' list)")
@@ -35,6 +40,42 @@ class AshbyFetcher:
         skipped = len(listed) - len(jobs)
         log.info("ashby %s: %d listed jobs", token, len(jobs))
         return FetchResult(jobs, partial=malformed_partial(skipped), note=f"{skipped} malformed records skipped" if skipped else "")
+
+
+GRAPHQL = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams"
+_BOARD_QUERY = ("query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) { jobBoard: jobBoardWithTeams("
+                "organizationHostedJobsPageName: $organizationHostedJobsPageName) { jobPostings { id title locationName "
+                "workplaceType employmentType secondaryLocations { locationName } } } }")
+
+
+def _from_graphql(http: HttpClient, token: str) -> dict:
+    """The job list the hosted board page itself loads, reshaped like the posting API (no descriptions) (A120).
+    Used only when the posting API answers 404 for a board whose page exists."""
+    payload = {"operationName": "ApiJobBoardWithTeams", "variables": {"organizationHostedJobsPageName": token},
+               "query": _BOARD_QUERY}
+    try:
+        resp = http.post_json(GRAPHQL, payload)
+        resp.raise_for_status()
+        data = resp.json()
+    except HttpError as e:
+        raise FetchError(f"ashby {token}: {e}") from e
+    except ValueError as e:
+        raise FetchError(f"ashby {token}: board page data is not valid JSON ({e})") from e
+    board = (data.get("data") or {}).get("jobBoard") if isinstance(data, dict) else None
+    posts = board.get("jobPostings") if isinstance(board, dict) else None
+    if not isinstance(posts, list):
+        raise FetchError(f"ashby {token}: no such board (posting API 404, board page has no job list)")
+    jobs = []
+    for p in posts:
+        if not isinstance(p, dict):
+            continue
+        pid = as_str(p.get("id"))
+        jobs.append({"id": pid, "title": p.get("title"), "location": p.get("locationName"),
+                     "secondaryLocations": [{"location": as_str(x.get("locationName"))}
+                                            for x in p.get("secondaryLocations") or [] if isinstance(x, dict)],
+                     "workplaceType": p.get("workplaceType"), "employmentType": p.get("employmentType"),
+                     "jobUrl": f"https://jobs.ashbyhq.com/{token}/{pid}" if pid else ""})
+    return {"jobs": jobs}
 
 
 def _to_job(company: Company, r: dict) -> Job | None:
