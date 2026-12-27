@@ -152,5 +152,8 @@ def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> st
     nc = (counts or {}).get("needs", len(rows))
     total = (f'<small>{nc}: {_plural((counts or {}).get("needs_apps", len(rows)), "application", "applications")}, '
              f'{_plural((counts or {}).get("needs_cos", nc - len(rows)), "company", "companies")}</small>') if nc else ""
-    return views.layout("Needs you", f'<h1 class="ph">Needs you {total}</h1>{sub}{add}{empty}{apps}{views._unchecked(ch)}<p id="msg" role="status"></p>',
-                        csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "signin.js", "formlink.js", "needs.js"), page="needs")
+    refs = escape(" ".join(r["ref"] for r in rows))
+    toggle = (f'<p class="boardtoggle"><button type="button" class="quietbtn" id="needsboardtoggle" data-refs="{refs}">'
+              'Hide Needs you on the Board</button></p>')
+    return views.layout("Needs you", f'<h1 class="ph">Needs you {total}</h1>{sub}{add}{empty}{apps}{views._unchecked(ch)}{toggle}<p id="msg" role="status"></p>',
+                        csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "signin.js", "formlink.js", "needs.js", "needs-hide.js"), page="needs")

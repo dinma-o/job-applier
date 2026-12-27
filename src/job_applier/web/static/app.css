@@ -765,3 +765,10 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
 .wsteps li.st-done{background:#d9f2df;color:#14532d;border-color:transparent}
 .wsteps li.st-current{background:#ffe9a8;color:#5c4400;border-color:transparent;font-weight:600}
 .pprog{margin:.2rem 0 0}
+/* Board: Needs you can be hidden completely (needs-hide.js); it is brought back from the Needs you page */
+.nbx{min-width:44px;min-height:44px;padding:0;border:0;border-radius:50%;color:var(--mut);margin:-6px -4px -6px 0;flex:none}
+.nbx:hover{background:color-mix(in srgb,var(--pd) 14%,transparent);color:var(--ink)}
+.needsblk.is-hidden{display:none}
+.quietbtn{min-height:44px;padding:0 .4rem;border:0;border-radius:8px;background:none;color:var(--mut);font-size:14px;font-weight:500;text-decoration:underline;text-underline-offset:3px}
+.boardtoggle{margin:18px 0 0}
+.needsblk .nbh{flex-wrap:nowrap}.needsblk .nbh .mut{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.needsblk .nbh h2,.needsblk .seeall{white-space:nowrap}
