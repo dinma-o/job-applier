@@ -112,3 +112,40 @@ def filtered_out_today(db: Database, now: datetime | None = None) -> int:
         return int(r[0])
     except Exception:  # noqa: BLE001 - a count never breaks the Board
         return 0
+
+
+def last_days(per_day: dict[date, int], today: date, n: int = 7) -> list[dict]:
+    """The ``n`` days ending today (oldest first): [{date, label, n, today}]. Home's New roles bars."""
+    out = []
+    for i in range(n - 1, -1, -1):
+        d = today - timedelta(days=i)
+        out.append({"date": d.isoformat(), "label": f"{d:%a}", "n": per_day.get(d, 0), "today": d == today})
+    return out
+
+
+def month_weeks(year: int, month: int) -> list[list[date]]:
+    """Weeks (Monday first) of full 7-date rows covering the month, with the neighbouring months' dates at the edges."""
+    import calendar
+    return [list(w) for w in calendar.Calendar(0).monthdatescalendar(year, month)]
+
+
+def shift_month(year: int, month: int, by: int) -> tuple[int, int]:
+    i = year * 12 + (month - 1) + by
+    return i // 12, i % 12 + 1
+
+
+def applied_progress(sent_dates: list[date], today: date, target: int) -> dict:
+    """Home's Applied tile from the dates applications were sent: today's count, this week's (Monday to today) against
+    ``target``, and the streak of consecutive days with a sent application (counted back from today, or from yesterday
+    when nothing has gone out yet today)."""
+    per: dict[date, int] = {}
+    for d in sent_dates:
+        per[d] = per.get(d, 0) + 1
+    monday = today - timedelta(days=today.weekday())
+    week = sum(n for d, n in per.items() if monday <= d <= today)
+    day = today if per.get(today) else today - timedelta(days=1)
+    streak = 0
+    while per.get(day):
+        streak += 1
+        day -= timedelta(days=1)
+    return {"today": per.get(today, 0), "week": week, "target": max(0, int(target or 0)), "streak": streak}
