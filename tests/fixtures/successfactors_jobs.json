@@ -1,0 +1,116 @@
+{
+ "jobSearchResult": [
+  {
+   "response": {
+    "jobLocationShort": [
+     "Toronto, ON, ON, CAN, M5C 3G7<br/>"
+    ],
+    "supportedLocales": [
+     "en_US"
+    ],
+    "mfield1": [
+     "Calgary, AB",
+     "Montreal, QC",
+     "Ottawa, ON",
+     "Toronto, ON",
+     "Vancouver, BC"
+    ],
+    "jobLocationShortWithCoordinates": [
+     {
+      "value": "Toronto, ON, ON, CAN, M5C 3G7<br/>",
+      "key": "43.6527462,-79.3784972"
+     }
+    ],
+    "employeeType": [
+     "Permanent"
+    ],
+    "workModel": [
+     "Hybrid"
+    ],
+    "unifiedUrlTitle": "Senior-Consultant-Private-Equity-Monitor-Deloitte",
+    "unifiedStandardStart": "12/23/26",
+    "currency": [
+     "CAD"
+    ],
+    "id": "136346",
+    "unifiedStandardTitle": "Senior Consultant - Private Equity - Monitor Deloitte",
+    "urlTitle": "Senior-Consultant-Private-Equity-Monitor-Deloitte"
+   }
+  },
+  {
+   "response": {
+    "jobLocationShort": [
+     "Toronto, ON, ON, CAN, M5C 3G7<br/>"
+    ],
+    "supportedLocales": [
+     "en_US"
+    ],
+    "mfield1": [
+     "Calgary, AB",
+     "Montreal, QC",
+     "Ottawa, ON",
+     "Toronto, ON",
+     "Vancouver, BC"
+    ],
+    "jobLocationShortWithCoordinates": [
+     {
+      "value": "Toronto, ON, ON, CAN, M5C 3G7<br/>",
+      "key": "43.6527462,-79.3784972"
+     }
+    ],
+    "employeeType": [
+     "Permanent"
+    ],
+    "workModel": [
+     "Hybrid"
+    ],
+    "unifiedUrlTitle": "Manager-Private-Equity-and-Monitor-Deloitte",
+    "unifiedStandardStart": "12/23/26",
+    "currency": [
+     "CAD"
+    ],
+    "id": "136345",
+    "unifiedStandardTitle": "Manager - Private Equity and Monitor Deloitte",
+    "urlTitle": "Manager-Private-Equity-and-Monitor-Deloitte"
+   }
+  },
+  {
+   "response": {
+    "jobLocationShort": [
+     "Toronto, ON, ON, CAN, M5C 3G7<br/>"
+    ],
+    "supportedLocales": [
+     "en_US"
+    ],
+    "mfield1": [
+     "Calgary, AB",
+     "Montreal, QC",
+     "Ottawa, ON",
+     "Toronto, ON",
+     "Vancouver, BC"
+    ],
+    "jobLocationShortWithCoordinates": [
+     {
+      "value": "Toronto, ON, ON, CAN, M5C 3G7<br/>",
+      "key": "43.6527462,-79.3784972"
+     }
+    ],
+    "employeeType": [
+     "Permanent"
+    ],
+    "workModel": [
+     "Hybrid"
+    ],
+    "unifiedUrlTitle": "Consultant-Private-Equity-Monitor-Deloitte",
+    "unifiedStandardStart": "12/23/26",
+    "currency": [
+     "CAD"
+    ],
+    "id": "136344",
+    "unifiedStandardTitle": "Consultant - Private Equity - Monitor Deloitte",
+    "urlTitle": "Consultant-Private-Equity-Monitor-Deloitte"
+   }
+  }
+ ],
+ "totalJobs": 352
+}
