@@ -79,6 +79,9 @@ title_weak = [
   # Spelled-out QA, application / service-desk support, SOC and threat analysts (weak: judged on the description).
   "quality assurance", "application support", "applications support", "service desk",
   "soc analyst", "threat analyst", "threat detection", "threat intelligence", "identity and access",
+  # Business-platform developer roles ("Technical Salesforce Associate"): weak, judged on the description. Sales and
+  # management titles stay out through title_exclude ("account executive", "manager", ...).
+  "salesforce", "servicenow", "power platform", "sap", "microsoft dynamics",
 ]
 nontech_family = [
   "cashier", "checkout", "store", "retail", "teller", "representative", "mortgage", "claims", "guard",
@@ -102,6 +105,8 @@ tech_evidence = [
   "threat detection", "penetration testing", "encryption", "firewall", "tableau", "power bi", "dbt", "snowflake",
   "databricks", "data pipelines", "llm", "generative ai", "neural networks", "compiler", "operating systems",
   "concurrency",
+  # platform-developer evidence (Salesforce, ServiceNow, SAP)
+  "apex", "soql", "visualforce", "lightning web components", "lwc", "abap",
 ]
 evidence_min = 3
 

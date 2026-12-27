@@ -24,11 +24,10 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from ..models import Criteria, Job, Remote, Stage
-from ..textutil import path_location
+from ..textutil import PLACEHOLDER_LOCATION_RE, path_location
 
 # Workday shows "2 Locations" instead of names: that is "unknown", not "elsewhere". Unknown is PROVISIONAL.
-_PLACEHOLDER_LOCATION = re.compile(
-    r"^(?:\d+\s+locations?|(?:multiple|various|several|many)\s+locations?|locations?|n/?a|tbd|tba|unknown|none|-+)$", re.I)
+_PLACEHOLDER_LOCATION = PLACEHOLDER_LOCATION_RE  # defined in textutil so ingest and the fetchers share it
 
 
 CANADA_FACET = "canada_facet"  # Job.location_scope value: the list query was restricted to Canada
@@ -135,7 +134,36 @@ def technical_verdict(job: Job, criteria: Criteria) -> tuple[str, str]:
     have = tech_evidence_count(job, criteria)
     if have >= max(1, criteria.evidence_min):
         return "ok", ""
+    if _verification_ok(job, title, have):
+        return "ok", ""
     return "no", f"{NOT_TECHNICAL_PREFIX}: '{weak}' title with only {have} technical terms (needs {criteria.evidence_min})"
+
+
+# Verification / validation / test engineers work on systems that are not always "software" (satellite, network,
+# embedded): their descriptions talk about test plans and requirements, not Python. When the title is one of these
+# families, one ordinary tech_evidence word PLUS one systems-verification word, or two systems-verification words,
+# are enough. Words that only appear in other jobs (process validation, lab testing) are deliberately not listed.
+_VERIFICATION_TITLE = ("verification", "validation", "test engineer")
+_SYSTEMS_VERIFICATION_EVIDENCE = (
+    "test automation", "test plan", "test procedure", "test case", "test harness", "test bench", "test environment",
+    "requirements traceability", "requirements based testing", "verification matrix", "verification matrices",
+    "verification and validation", "system integration", "integration testing", "system testing", "acceptance testing",
+    "regression testing", "simulation", "scripting", "hardware in the loop", "HIL", "DO-178C", "DO-178", "DO-254",
+    "software", "firmware",
+)
+
+
+# Chip / hardware-design verification stays out (owner decision D4 / A102: no ASIC, FPGA, VLSI or RTL work).
+_HARDWARE_TITLE = ("asic", "fpga", "vlsi", "rtl", "dft", "soc design", "hardware", "optical", "photonic", "rf", "analog",
+                   "mixed signal", "silicon", "chip", "circuit", "wafer")
+
+
+def _verification_ok(job: Job, title: str, ordinary_evidence: int) -> bool:
+    if _flex_first(title, list(_VERIFICATION_TITLE)) is None or _flex_first(title, list(_HARDWARE_TITLE)) is not None:
+        return False
+    text = title + "\n" + (job.description_text or "")
+    systems = sum(1 for t in _SYSTEMS_VERIFICATION_EVIDENCE if flex_match(text, t))
+    return systems >= 2 or (ordinary_evidence >= 1 and systems >= 1)
 
 
 def _title_gate(title: str, criteria: Criteria) -> bool:
