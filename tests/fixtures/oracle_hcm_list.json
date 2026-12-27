@@ -1,0 +1,158 @@
+{
+ "items": [
+  {
+   "SiteNumber": "CX_1",
+   "locationsFacet": [
+    {
+     "Id": 300000000471544,
+     "Name": "Canada",
+     "TotalCount": 74
+    },
+    {
+     "Id": 300000000480126,
+     "Name": "United States",
+     "TotalCount": 34
+    },
+    {
+     "Id": 300000000471601,
+     "Name": "Germany",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471745,
+     "Name": "India",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471760,
+     "Name": "Italy",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471982,
+     "Name": "Portugal",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471490,
+     "Name": "Belgium",
+     "TotalCount": 1
+    },
+    {
+     "Id": 300000000471655,
+     "Name": "France",
+     "TotalCount": 1
+    },
+    {
+     "Id": 300000000471730,
+     "Name": "Hungary",
+     "TotalCount": 1
+    },
+    {
+     "Id": 300000000471967,
+     "Name": "Poland",
+     "TotalCount": 1
+    }
+   ],
+   "TotalJobsCount": 2,
+   "requisitionList": [
+    {
+     "Id": "42915",
+     "Title": "NI People Partner, Optical Networks",
+     "PostedDate": "2026-12-22",
+     "PostingEndDate": null,
+     "Language": "US",
+     "PrimaryLocationCountry": "US",
+     "GeographyId": 300000000480126,
+     "HotJobFlag": false,
+     "WorkplaceTypeCode": "ORA_ON_SITE",
+     "JobFamily": null,
+     "JobFunction": null,
+     "WorkerType": null,
+     "ContractType": null,
+     "ManagerLevel": null,
+     "JobSchedule": null,
+     "JobShift": null,
+     "JobType": null,
+     "StudyLevel": null,
+     "DomesticTravelRequired": null,
+     "InternationalTravelRequired": null,
+     "WorkDurationYears": null,
+     "WorkDurationMonths": null,
+     "WorkHours": null,
+     "WorkDays": null,
+     "LegalEmployer": null,
+     "BusinessUnit": null,
+     "Department": null,
+     "Organization": null,
+     "BusinessUnitId": 300000006664207,
+     "LegalEmployerId": 300001149319675,
+     "OrganizationId": 300001228448365,
+     "MediaThumbURL": null,
+     "ShortDescriptionStr": "Nokia is looking for a People Partner to be the strategic link between our People Organization and the ON business leaders you support. Working side by side with senior leaders, you will shape organization design, talent, culture and performance so the business has the capabilities it needs now and in the future. ",
+     "PrimaryLocation": "United States",
+     "Distance": 1797897600000.0,
+     "TrendingFlag": false,
+     "BeFirstToApplyFlag": false,
+     "Relevancy": 7,
+     "WorkplaceType": "Onsite",
+     "secondaryLocations": [
+      {
+       "RequisitionLocationId": 300002327415682,
+       "GeographyNodeId": 100002145190074,
+       "GeographyId": 300000000471544,
+       "Name": "Canada",
+       "CountryCode": "CA",
+       "Latitude": 56.19046,
+       "Longitude": -106.29171
+      }
+     ]
+    },
+    {
+     "Id": "43016",
+     "Title": "Jr. Hardware Engineer",
+     "PostedDate": "2026-12-22",
+     "PostingEndDate": null,
+     "Language": "US",
+     "PrimaryLocationCountry": "CA",
+     "GeographyId": 300000000471544,
+     "HotJobFlag": false,
+     "WorkplaceTypeCode": "ORA_ON_SITE",
+     "JobFamily": null,
+     "JobFunction": null,
+     "WorkerType": null,
+     "ContractType": null,
+     "ManagerLevel": null,
+     "JobSchedule": null,
+     "JobShift": null,
+     "JobType": null,
+     "StudyLevel": null,
+     "DomesticTravelRequired": null,
+     "InternationalTravelRequired": null,
+     "WorkDurationYears": null,
+     "WorkDurationMonths": null,
+     "WorkHours": null,
+     "WorkDays": null,
+     "LegalEmployer": null,
+     "BusinessUnit": null,
+     "Department": null,
+     "Organization": null,
+     "BusinessUnitId": 300000006664259,
+     "LegalEmployerId": 300000006349271,
+     "OrganizationId": 300001124111121,
+     "MediaThumbURL": null,
+     "ShortDescriptionStr": "Join Nokia Canada's Routing Hardware group as a Junior Hardware Engineer, designing, testing, and supporting cutting‑edge routing platforms.",
+     "PrimaryLocation": "Canada",
+     "Distance": 1797897600000.0,
+     "TrendingFlag": true,
+     "BeFirstToApplyFlag": false,
+     "Relevancy": 7,
+     "WorkplaceType": "Onsite",
+     "secondaryLocations": []
+    }
+   ]
+  }
+ ],
+ "count": 1,
+ "hasMore": false
+}

@@ -1,0 +1,61 @@
+{
+ "items": [
+  {
+   "SiteNumber": "CX_1",
+   "locationsFacet": [
+    {
+     "Id": 300000000471544,
+     "Name": "Canada",
+     "TotalCount": 74
+    },
+    {
+     "Id": 300000000480126,
+     "Name": "United States",
+     "TotalCount": 34
+    },
+    {
+     "Id": 300000000471601,
+     "Name": "Germany",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471745,
+     "Name": "India",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471760,
+     "Name": "Italy",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471982,
+     "Name": "Portugal",
+     "TotalCount": 2
+    },
+    {
+     "Id": 300000000471490,
+     "Name": "Belgium",
+     "TotalCount": 1
+    },
+    {
+     "Id": 300000000471655,
+     "Name": "France",
+     "TotalCount": 1
+    },
+    {
+     "Id": 300000000471730,
+     "Name": "Hungary",
+     "TotalCount": 1
+    },
+    {
+     "Id": 300000000471967,
+     "Name": "Poland",
+     "TotalCount": 1
+    }
+   ],
+   "TotalJobsCount": 698,
+   "requisitionList": []
+  }
+ ]
+}
