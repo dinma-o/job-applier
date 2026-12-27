@@ -2237,7 +2237,12 @@ def fill_owner_answers(page, frame, snapshot: FormSnapshot, wanted: list[tuple[s
     by_label = {_norm_label(f.label or f.name): f for f in snapshot.fields}
     fills, failed = [], []
     for label, value in wanted:
-        f = by_label.get(_norm_label(label))
+        key = _norm_label(label)
+        f = by_label.get(key)
+        if f is None and len(key) >= 20:
+            # the app shows a long question cut to 300 characters; match it back to the page's full label by prefix
+            hits = [v for k, v in by_label.items() if k.startswith(key)]
+            f = hits[0] if len(hits) == 1 else None
         if f is None:
             failed.append(label)
         else:
