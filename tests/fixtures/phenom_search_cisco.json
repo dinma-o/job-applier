@@ -1,0 +1,76 @@
+{
+ "refineSearch": {
+  "status": 200,
+  "hits": 6,
+  "totalHits": 6,
+  "data": {
+   "jobs": [
+    {
+     "jobId": "2028204",
+     "reqId": "2028204",
+     "title": "Senior ASIC DFT Developer",
+     "city": "Vancouver",
+     "state": "British Columbia",
+     "country": "Canada",
+     "cityState": "Vancouver, British Columbia",
+     "cityStateCountry": "Vancouver, British Columbia, Canada",
+     "location": "Vancouver, British Columbia, Canada",
+     "postedDate": "2026-11-20T00:00:00.000+0000",
+     "category": "Product and Engineering",
+     "type": "Full time",
+     "RemoteType": "Hybrid",
+     "descriptionTeaser": "We are currently hiring an ASIC DFT Developer to drive design-for-test initiatives within our Silicon One team. You will collaborate with RTL and physical design teams, focusing on chip architecture and early DFT requirements. Ideal candidates bring significant ASIC design experience and expertise in scan insertion and related tools."
+    },
+    {
+     "jobId": "2031276",
+     "reqId": "2031276",
+     "title": "ASIC Physical Design Developer",
+     "city": "Vancouver",
+     "state": "British Columbia",
+     "country": "Canada",
+     "cityState": "Vancouver, British Columbia",
+     "cityStateCountry": "Vancouver, British Columbia, Canada",
+     "location": "Vancouver, British Columbia, Canada",
+     "postedDate": "2026-11-30T00:00:00.000+0000",
+     "category": "Product and Engineering",
+     "type": "Full time",
+     "RemoteType": "Hybrid",
+     "descriptionTeaser": "Become part of our team as an ASIC Physical Design Developer, contributing to the RTL-to-GDSII implementation for advanced semiconductor nodes. Optimize floor planning, analyze backend design flows, and collaborate across teams to deliver high-performance networking chips. Ideal for candidates with significant experience in physical design and expertise in semiconductor process technologies."
+    },
+    {
+     "jobId": "2024527",
+     "reqId": "2024527",
+     "title": "Leader, Software Development",
+     "city": "Vancouver",
+     "state": "British Columbia",
+     "country": "Canada",
+     "cityState": "Vancouver, British Columbia",
+     "cityStateCountry": "Vancouver, British Columbia, Canada",
+     "location": "Vancouver, British Columbia, Canada",
+     "postedDate": "2026-11-17T00:00:00.000+0000",
+     "category": "Product and Engineering",
+     "type": "Full time",
+     "RemoteType": "Hybrid",
+     "descriptionTeaser": "We are looking for a Leader, Software Development to drive architecture and delivery for a next-generation Order Management Platform. Lead large-scale technical initiatives, shape engineering standards, and mentor teams. Ideal for experienced professionals with strong backend expertise and a background in distributed systems and cloud infrastructure."
+    },
+    {
+     "jobId": "9999999",
+     "title": "Showing 1 location",
+     "city": "Ottawa",
+     "country": "Canada",
+     "location": "Ottawa, Ontario, Canada"
+    },
+    {
+     "jobId": "9999998",
+     "title": "Applied R&D (288)",
+     "country": "Canada"
+    },
+    {
+     "title": "No id",
+     "country": "Canada"
+    }
+   ]
+  },
+  "eid": "x"
+ }
+}
