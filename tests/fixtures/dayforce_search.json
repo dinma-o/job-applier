@@ -1,0 +1,124 @@
+{
+ "jobPostings": [
+  {
+   "clientNamespace": "sobeys",
+   "jobBoardId": 9,
+   "jobPostingId": 29083,
+   "jobReqId": 5952,
+   "jobTitle": "Specialist, Store Fulfillment Systems (9-Month Contract)",
+   "jobDescription": "Ready to start fresh?&nbsp;\nThe Specialist, E-commerce Store Fulfillment Systems is responsible for supporting and optimizing the systems that enable store fulfilled E-commerce operations across Empire banners. Acting as a key link between Business and Technology, this role translates business requirements into system enhancements, supports issue resolution and testing, and drives continuous improvement to ensure effective system functionality and operational execution.&nbsp;\n&nbsp;\nHere&rsquo;s where you&rsquo;ll have an impact:&nbsp;\n\nAct as a Subject Matter Expert for E-commerce store fulfi",
+   "hasVirtualLocation": false,
+   "postingStartTimestampUTC": "2026-12-23T05:00:00+00:00",
+   "postingExpiryTimestampUTC": "2027-01-09T04:59:00+00:00",
+   "isEvergreen": false,
+   "reapplyPeriodDays": null,
+   "postingLocations": [
+    {
+     "formattedAddress": "Dartmouth Corporate Office, Unit 1 535 Portland Street, Dartmouth, Nova Scotia, Canada",
+     "locationId": 2695,
+     "locationType": 1,
+     "isoCountryCode": "CA",
+     "stateCode": "NS",
+     "cityName": "Dartmouth",
+     "coordinates": "lat:44.6709605;lng:-63.5409666"
+    },
+    {
+     "formattedAddress": "Burnaby Corporate Office, 4445 Lougheed Hwy, Burnaby, British Columbia, Canada",
+     "locationId": 2731,
+     "locationType": 1,
+     "isoCountryCode": "CA",
+     "stateCode": "BC",
+     "cityName": "Burnaby",
+     "coordinates": "lat:49.2667631;lng:-123.0056181"
+    }
+   ],
+   "postingAppliedStatus": {
+    "jobPostingId": 29083,
+    "hasApplied": false,
+    "canApplyAgain": true
+   },
+   "searchScore": 0
+  },
+  {
+   "clientNamespace": "sobeys",
+   "jobBoardId": 9,
+   "jobPostingId": 28906,
+   "jobReqId": 5912,
+   "jobTitle": "Specialist, Store Fulfillment Operations",
+   "jobDescription": "\n\nReady to start fresh?&nbsp;\n\n\nThe Specialist, Store Fulfillment Operations is responsible for providing E-Commerce store fulfillment operational support across all Empire banners. This role establishes processes and training programs while providing best in class support to our retail stores. Working with cross-functional teams, the Specialist will triage both store and Customer concerns to identify continuous improvement opportunities and drive sustainable growth.&nbsp;&nbsp;\n\n\nHere&rsquo;s where you&rsquo;ll have an impact:&nbsp;\n\n\n\n\nProvide expertise and practical support in the investiga",
+   "hasVirtualLocation": false,
+   "postingStartTimestampUTC": "2026-12-22T06:00:00+00:00",
+   "postingExpiryTimestampUTC": "2027-01-09T05:59:00+00:00",
+   "isEvergreen": false,
+   "reapplyPeriodDays": null,
+   "postingLocations": [
+    {
+     "formattedAddress": "Dartmouth Corporate Office, Unit 1 535 Portland Street, Dartmouth, Nova Scotia, Canada",
+     "locationId": 2695,
+     "locationType": 1,
+     "isoCountryCode": "CA",
+     "stateCode": "NS",
+     "cityName": "Dartmouth",
+     "coordinates": "lat:44.6709605;lng:-63.5409666"
+    },
+    {
+     "formattedAddress": "Victoria Corporate Office, #106, 3030 Merchant Way, Victoria, British Columbia, Canada",
+     "locationId": 2732,
+     "locationType": 1,
+     "isoCountryCode": "CA",
+     "stateCode": "BC",
+     "cityName": "Victoria",
+     "coordinates": "lat:48.4385403;lng:-123.5116206"
+    }
+   ],
+   "postingAppliedStatus": {
+    "jobPostingId": 28906,
+    "hasApplied": false,
+    "canApplyAgain": true
+   },
+   "searchScore": 0
+  },
+  {
+   "clientNamespace": "sobeys",
+   "jobBoardId": 9,
+   "jobPostingId": 28975,
+   "jobReqId": 4807,
+   "jobTitle": "Transportation Planner",
+   "jobDescription": "Overview\nOur Sobeys Supply Chain Planning and Analytics team is currently looking for a Transportation Planner to contribute to our high standards of service to our customers.\nIf you have experience in logistics, have the eye for precision and details and like challenges, then this role is for you. You can also work remotely up to 2 days a week with 3 in-office days expectations.\nThe shift for this role is Wednesday to Sunday from 5am - 1pm EST &ndash; Days off are Monday and Tuesday.\nHere&rsquo;s where you&rsquo;ll be focusing:\n\nUtilize the transportation route planning software to provide ef",
+   "hasVirtualLocation": false,
+   "postingStartTimestampUTC": "2026-12-22T05:00:00+00:00",
+   "postingExpiryTimestampUTC": "2027-01-06T04:59:00+00:00",
+   "isEvergreen": false,
+   "reapplyPeriodDays": null,
+   "postingLocations": [
+    {
+     "formattedAddress": "Debert RSC  Corporate Office, Box 237 - 246 Lancaster Drive, Debert, Nova Scotia, Canada",
+     "locationId": 2697,
+     "locationType": 1,
+     "isoCountryCode": "CA",
+     "stateCode": "NS",
+     "cityName": "Debert",
+     "coordinates": "lat:45.425405;lng:-63.4268327"
+    },
+    {
+     "formattedAddress": "Calgary RSC Corporate Office, 3440 56 Avenue SE, Calgary, Alberta, Canada",
+     "locationId": 2685,
+     "locationType": 1,
+     "isoCountryCode": "CA",
+     "stateCode": "AB",
+     "cityName": "Calgary",
+     "coordinates": "lat:51.0028632;lng:-113.9845834"
+    }
+   ],
+   "postingAppliedStatus": {
+    "jobPostingId": 28975,
+    "hasApplied": false,
+    "canApplyAgain": true
+   },
+   "searchScore": 0
+  }
+ ],
+ "maxCount": 36,
+ "offset": 0,
+ "count": 25
+}

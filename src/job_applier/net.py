@@ -194,7 +194,7 @@ class HttpClient:
                     return HttpResponse(
                         status=resp.status,
                         url=resp.geturl(),
-                        headers={k.lower(): v for k, v in resp.headers.items()},
+                        headers=_header_dict(resp.headers),
                         body=_read_capped(resp, limit, url),
                     )
             except urllib.error.HTTPError as e:
@@ -206,7 +206,7 @@ class HttpClient:
                 return HttpResponse(
                     status=e.code,
                     url=e.geturl() or url,
-                    headers={k.lower(): v for k, v in (e.headers or {}).items()},
+                    headers=_header_dict(e.headers),
                     body=_read_capped(e, limit, url) if e.fp else b"",
                 )
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
@@ -240,6 +240,15 @@ class HttpClient:
             delay = max(delay, min(asked, 60.0))
         log.debug("retrying in %.1fs (attempt %d)", delay, attempt)
         time.sleep(delay)
+
+
+def _header_dict(msg) -> dict[str, str]:
+    """Lower-cased header dict; repeated Set-Cookie headers are kept, joined by newlines (the rest: last wins)."""
+    out: dict[str, str] = {}
+    for k, v in (msg.items() if msg is not None else []):
+        k = k.lower()
+        out[k] = f"{out[k]}\n{v}" if k == "set-cookie" and k in out else v
+    return out
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
