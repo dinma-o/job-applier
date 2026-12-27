@@ -78,16 +78,18 @@ def resolve(db: Database, ref: str) -> str:
     return hits[0]
 
 
-def update_stage(db: Database, ref: str, stage: str, *, followup_days: int = 7, today: str | None = None):
+def update_stage(db: Database, ref: str, stage: str, *, followup_days: int = 7, today: str | None = None,
+                 source: str = "web"):
     """Move one application to a stage. Offer, Rejected and Withdrawn end the follow-up nudge; moving back to
     Applied starts a fresh one."""
     status = stage_status(stage)
     app_id = resolve(db, ref)
     if status in _CLOSED:
-        return update_status(db, app_id, status, next_action="", next_action_date="")
+        return update_status(db, app_id, status, next_action="", next_action_date="", source=source)
     base = date.fromisoformat(today) if today else date.today()
     nxt = (base.fromordinal(base.toordinal() + followup_days)).isoformat() if status == AppStatus.APPLIED else None
-    return update_status(db, app_id, status, next_action="Follow up" if nxt else None, next_action_date=nxt)
+    return update_status(db, app_id, status, next_action="Follow up" if nxt else None, next_action_date=nxt,
+                         source=source)
 
 
 def applied_rows_text(rows: list[dict]) -> list[str]:

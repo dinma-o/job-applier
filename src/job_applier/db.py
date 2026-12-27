@@ -228,7 +228,68 @@ CREATE TABLE IF NOT EXISTS lead_dismissed (
     name_key     TEXT PRIMARY KEY,
     dismissed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS application_events (  -- every status change of an application (UI reorg P0b)
+    id              INTEGER PRIMARY KEY,
+    application_id  TEXT NOT NULL,
+    at              TEXT NOT NULL,
+    from_status     TEXT,
+    to_status       TEXT NOT NULL,
+    source          TEXT NOT NULL,               -- web | mail | cli | auto | manual
+    mail_message_id TEXT,
+    note            TEXT,
+    undone          INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS application_events_app ON application_events(application_id, at);
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id              INTEGER PRIMARY KEY,
+    application_id  TEXT,
+    job_id          TEXT,
+    kind            TEXT,                        -- interview | assessment | deadline | custom
+    title           TEXT,
+    starts_at       TEXT,
+    ends_at         TEXT,
+    all_day         INTEGER,
+    approx          INTEGER,
+    source          TEXT,                        -- mail | manual
+    mail_message_id TEXT,
+    done            INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS skills (
+    skill_id TEXT PRIMARY KEY,
+    name     TEXT,
+    category TEXT
+);
+CREATE TABLE IF NOT EXISTS skill_aliases (
+    alias    TEXT PRIMARY KEY,
+    skill_id TEXT
+);
+CREATE TABLE IF NOT EXISTS job_skills (
+    job_id   TEXT,
+    skill_id TEXT,
+    source   TEXT,
+    status   TEXT,
+    required INTEGER,
+    PRIMARY KEY (job_id, skill_id, source)
+);
+CREATE INDEX IF NOT EXISTS job_skills_skill ON job_skills(skill_id);
+CREATE TABLE IF NOT EXISTS profile_skills (
+    skill_id  TEXT PRIMARY KEY,
+    bucket    TEXT,
+    on_resume INTEGER
+);
 """
+
+# Columns added to existing tables after they shipped: (table, column, DDL). Applied only if the table exists.
+_ADDED_COLUMNS = (
+    ("applications", "closed_at", "TEXT"),
+    ("applications", "last_event_at", "TEXT"),
+    ("applications", "outcome", "TEXT DEFAULT ''"),
+    ("applications", "source", "TEXT DEFAULT 'tool'"),
+    ("mail_events", "application_id", "TEXT"),
+    ("mail_events", "needs_review", "INTEGER DEFAULT 0"),
+    ("mail_events", "applied_at", "TEXT"),
+    ("mail_events", "subtype", "TEXT DEFAULT ''"),
+)
 
 # Jobs the owner picked in the web app. selected = waiting for the worker; the rest follow the work.
 SELECTION_STATUSES = ("selected", "tailoring", "filling", "needs_you", "interrupted", "ready_to_review", "submitted",
@@ -292,7 +353,13 @@ class Database:
             self.conn.execute("ALTER TABLE enrich_attempts ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
         if "first_attempt_at" not in ecols:
             self.conn.execute("ALTER TABLE enrich_attempts ADD COLUMN first_attempt_at TEXT NOT NULL DEFAULT ''")
+        for table, col, ddl in _ADDED_COLUMNS:
+            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if have and col not in have:  # no columns = the table does not exist (mail_events is made by mailtrack)
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
         self.conn.commit()
+        from .app_events import backfill  # cheap (one indexed anti-join), idempotent: runs on every open
+        backfill(self)
 
     def close(self) -> None:
         self.conn.close()
@@ -994,6 +1061,6 @@ def _row_to_state(r: sqlite3.Row) -> JobState:
 
 
 def _row_to_app(r: sqlite3.Row) -> Application:
-    d = dict(r)
+    d = {k: r[k] for k in _APP_FIELDS}  # extra columns (closed_at, source, ...) are read with SQL, not the dataclass
     d["status"] = AppStatus(d["status"])
     return Application(**d)

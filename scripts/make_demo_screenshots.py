@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerate the README screenshots from a throwaway DEMO database (fake companies, fake person, no network).
 
-    python3 scripts/make_demo_screenshots.py [--out assets/screenshots] [--keep DIR]
+    python3 scripts/make_demo_screenshots.py [--out assets/screenshots] [--keep DIR] [--pages PATH ...]
 
 Needs `pip install playwright && playwright install chromium`. Nothing real is read: it builds a temporary
 project root with its own SQLite file, starts the web app in-process on an ephemeral 127.0.0.1 port, signs a
@@ -21,11 +21,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from job_applier import app_events  # noqa: E402
 from job_applier.apply import session  # noqa: E402
 from job_applier.apply.fields import FieldFill, FillPlan  # noqa: E402
 from job_applier.config import PaceSettings, Settings  # noqa: E402
 from job_applier.db import Database  # noqa: E402
-from job_applier.models import Company, Criteria, Job, Remote, Stage, Tier  # noqa: E402
+from job_applier.models import AppStatus, Application, Company, Criteria, Job, Remote, Stage, Tier  # noqa: E402
 from job_applier.packet import export  # noqa: E402
 from job_applier.web import board, server  # noqa: E402
 
@@ -144,11 +145,56 @@ def seed(settings: Settings) -> dict[str, str]:
             if state == "ready_to_review":
                 out.setdefault("review", job.job_id)
     db.conn.commit()
+    seed_applications(db, now)
     t = now - timedelta(minutes=25)
     db.record_fetch_summary(started_at=iso(t), scope="all", active=557, attempted=557, ok=548, empty=31, failed=9,
                             skipped_no_source=0, deferred=0, detail={})
     db.close()
     return out
+
+
+# (job index in ROLES, status, days ago applied, [(days ago, to_status)] later events, source)
+APPLICATIONS = [
+    (19, "applied", 2, [], "tool"), (27, "applied", 5, [], "tool"), (1, "applied", 9, [], "tool"),
+    (4, "interview", 14, [(7, "assessment"), (3, "interview")], "tool"),
+    (9, "assessment", 8, [(2, "assessment")], "tool"),
+    (13, "rejected", 20, [(6, "rejected")], "tool"), (16, "rejected", 17, [(10, "rejected")], "tool"),
+    (22, "applied", 12, [], "manual"),
+]
+
+
+def seed_applications(db: Database, now: datetime) -> None:
+    """Fake applications with their events, two calendar events (next 10 days) and a few job close dates."""
+    today = now.date()
+    for idx, status, ago, later, source in APPLICATIONS:
+        jid = Job.make_id(COMPANIES[ROLES[idx][0]].lower().replace(" ", "-"), "greenhouse", str(idx))
+        st = db.get_job(jid)
+        applied = (today - timedelta(days=ago)).isoformat()
+        db.upsert_application(Application(
+            application_id=jid, job_id=jid, company=COMPANIES[ROLES[idx][0]], role=ROLES[idx][1], url=st.job.url,
+            date_applied=applied, status=AppStatus(status),
+            next_action="Follow up" if status == "applied" else "",
+            next_action_date=(today + timedelta(days=7 - ago)).isoformat() if status == "applied" else ""))
+        db.set_stage(jid, Stage.APPLIED)
+        app_events.record_event(db, jid, "applied", source="manual" if source == "manual" else "auto", at=applied)
+        prev = "applied"
+        for d, to in later:
+            app_events.record_event(db, jid, to, from_status=prev, source="web",
+                                    at=(today - timedelta(days=d)).isoformat() + "T10:00:00+00:00")
+            prev = to
+        if source == "manual":
+            db.conn.execute("UPDATE applications SET source='manual' WHERE application_id=?", (jid,))
+    for kind, title, days, hour, idx in (("interview", "Interview: Northwind Data", 3, 14, 4),
+                                         ("assessment", "Online assessment: Initech", 6, 10, 9)):
+        jid = Job.make_id(COMPANIES[ROLES[idx][0]].lower().replace(" ", "-"), "greenhouse", str(idx))
+        start = datetime.combine(today + timedelta(days=days), datetime.min.time()) + timedelta(hours=hour)
+        db.conn.execute("INSERT INTO calendar_events(application_id, job_id, kind, title, starts_at, ends_at, all_day, "
+                        "approx, source, done) VALUES(?,?,?,?,?,?,0,0,'manual',0)",
+                        (jid, jid, kind, title, start.isoformat(), (start + timedelta(hours=1)).isoformat()))
+    for n, days in ((0, 4), (6, 9), (15, 13), (29, 6)):  # open jobs that close soon
+        jid = Job.make_id(COMPANIES[ROLES[n][0]].lower().replace(" ", "-"), "greenhouse", str(n))
+        db.conn.execute("UPDATE jobs SET closes_at=? WHERE job_id=?", ((today + timedelta(days=days)).isoformat(), jid))
+    db.conn.commit()
 
 
 def write_review_packet(settings: Settings, job_id: str, shot_path: Path) -> None:
@@ -181,17 +227,8 @@ def shrink(path: Path, width: int) -> None:
         subprocess.run(["sips", "--resampleWidth", str(width), str(path)], check=True, capture_output=True)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--out", default=str(ROOT / "assets" / "screenshots"))
-    ap.add_argument("--keep", default="", help="build the demo project in this directory and keep it")
-    args = ap.parse_args()
-    from playwright.sync_api import sync_playwright
-
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    tmp = None if args.keep else tempfile.TemporaryDirectory()
-    root = Path(args.keep) if args.keep else Path(tmp.name)
+def build_demo_root(root: Path):
+    """Build the demo project under ``root``. Returns (settings, criteria, ids); ids["review"] is the review job."""
     root.mkdir(parents=True, exist_ok=True)
     settings = Settings(root=root, pace=PaceSettings(mode="selected"))
     settings.web.greeting_name = "Alex"
@@ -201,7 +238,33 @@ def main() -> int:
                                        "Toronto", "Vancouver", "Montreal", "Ottawa", "Waterloo", "Calgary",
                                        "Halifax", "Kitchener"],
                     max_required_years=3)
-    ids = seed(settings)
+    return settings, crit, seed(settings)
+
+
+DEFAULT_PAGES = [("home", "/"), ("discover", "/discover"), ("applications", "/applications"),
+                 ("applications-sent", "/applications?tab=sent"), ("needs", "/needs"), ("insights", "/insights"),
+                 ("profile", "/profile"), ("settings", "/settings")]
+
+
+def page_name(path: str) -> str:
+    return (path.strip("/").replace("?", "-").replace("=", "-").replace("/", "-").replace("&", "-")) or "home"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", default=str(ROOT / "assets" / "screenshots"))
+    ap.add_argument("--keep", default="", help="build the demo project in this directory and keep it")
+    ap.add_argument("--pages", nargs="*", default=None, metavar="PATH",
+                    help="shoot these paths (desktop and phone, full page) instead of the default set; "
+                         "also: board, needs-phone, queue, review, dark for the older shots")
+    args = ap.parse_args()
+    from playwright.sync_api import sync_playwright
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = None if args.keep else tempfile.TemporaryDirectory()
+    root = Path(args.keep) if args.keep else Path(tmp.name)
+    settings, crit, ids = build_demo_root(root)
     app = server.App(settings, settings.data_dir, worker=DemoWorker(), criteria_loader=lambda s: crit)
     _dev, token = app.devices.add("Demo browser")
     srv = server.make_server(app, "127.0.0.1", 0)
@@ -234,12 +297,23 @@ def main() -> int:
             ctx.close()
             write_review_packet(settings, ids["review"], raw)
 
-            shot("board-desktop.png", "/", 1440, 900)
-            shot("board-phone.png", "/", 390, 844)
-            shot("needs-phone.png", "/needs", 390, 844)
-            shot("queue-desktop.png", "/queue", 1440, 900)
-            shot("review-desktop.png", f"/review/{ref}", 1440, 1100)
-            shot("board-phone-dark.png", "/", 390, 844, dark=True)
+            def fullshots(label, path):
+                shot(f"{label}-desktop.png", path, 1440, 900, full=True)
+                shot(f"{label}-phone.png", path, 390, 844, full=True)
+
+            old = {"board": lambda: (shot("board-desktop.png", "/", 1440, 900), shot("board-phone.png", "/", 390, 844)),
+                   "needs-phone": lambda: shot("needs-phone.png", "/needs", 390, 844),
+                   "queue": lambda: shot("queue-desktop.png", "/queue", 1440, 900),
+                   "review": lambda: shot("review-desktop.png", f"/review/{ref}", 1440, 1100),
+                   "dark": lambda: shot("board-phone-dark.png", "/", 390, 844, dark=True)}
+            if args.pages is None:
+                for label, path in DEFAULT_PAGES:
+                    fullshots(label, path)
+            for p_ in args.pages or []:
+                if p_ in old:
+                    old[p_]()
+                else:
+                    fullshots(page_name(p_), p_)
             br.close()
     finally:
         srv.shutdown()
