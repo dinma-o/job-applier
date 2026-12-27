@@ -233,7 +233,11 @@ def refresh_statuses(db, store: OverrideStore, settings, now: datetime) -> list[
     keys = store.priority_keys()
     iso = now.replace(microsecond=0).isoformat()
     out: list[Candidate] = []
+    from .. import fetch_health
     from ..manual_only import manual_ids
+
+    recheck_before = (now - timedelta(days=7)).replace(microsecond=0).isoformat()
+    quiet = fetch_health.flagged_ids(fetch_health.analyse(db))  # went_quiet / never_read large employers
 
     skip = manual_ids(settings)
     for c in db.list_companies(active_only=True):
@@ -254,9 +258,11 @@ def refresh_statuses(db, store: OverrideStore, settings, now: datetime) -> list[
                        method=(entry or {}).get("method") or "fetch")
         elif prev == "no_openings" and _empty_like(last):
             rec.update(last_job_count=0)  # a valid empty board stays quiet: no searches, no requests
+            if cid in quiet and store.last_attempt(cid) < recheck_before:
+                need = "revalidate"  # ...unless it should have jobs (had some / large employer): look again weekly
         elif prev in ("confirmed", "repaired") and _empty_like(last):
             rec.update(last_job_count=0)
-            if cid in streaks:  # empty several runs in a row: is it the same board, still serving?
+            if cid in streaks or cid in quiet:  # empty several runs in a row: is it the same board, still serving?
                 need = "revalidate"
         else:
             rec.update(status="unresolved", last_job_count=last["job_count"] if last else 0)
