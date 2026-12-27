@@ -1,0 +1,45 @@
+/* Insights page. Uses the shell variables from app.css; every class is prefixed in- */
+.in-lede{margin:4px 0 16px;max-width:60ch}
+.in-page{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+.in-card{background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:18px 20px;min-width:0;display:flex;flex-direction:column}
+.in-card h2{margin:0;font-size:1.25rem}
+.in-sub{margin:3px 0 12px;font-size:13.5px;color:var(--mut)}
+.in-mut{color:var(--mut)}
+.in-empty{margin:6px 0;padding:12px 14px;border-radius:16px;background:var(--row);color:var(--ink)}
+.in-line{margin:10px 0 0;font-size:14px}
+.in-big{margin:4px 0 10px;font-size:15px}.in-big b{font:600 2.4rem/1 var(--disp);letter-spacing:-.03em;margin-right:4px}
+.in-foot{margin-top:auto;padding-top:12px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.in-n{font-size:12px;color:var(--mut);background:var(--row);border-radius:99px;padding:3px 10px}
+.in-more{font-size:13px;color:var(--link);text-decoration:underline;text-underline-offset:3px;min-height:44px;display:inline-flex;align-items:center}
+.in-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.in-row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--row);border-radius:18px;padding:10px 12px}
+.in-main{flex:1 1 220px;min-width:0;display:grid;gap:2px}
+.in-main b{font-weight:600;overflow-wrap:anywhere}
+.in-main span{font-size:13px}
+.in-gap{color:var(--ink)}
+.in-tag{justify-self:start;font-size:12px;font-weight:600;background:var(--y);color:#17161A;border-radius:99px;padding:1px 9px}
+.in-act{display:flex;gap:8px;flex-wrap:wrap}
+.in-act .btn,.in-act button{min-height:44px}
+.in-act .done{opacity:.7}
+.in-bars{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.in-bl{display:flex;justify-content:space-between;gap:12px;font-size:14px;margin-bottom:3px}
+.in-bl span{overflow-wrap:anywhere}.in-bl b{white-space:nowrap}
+.in-bar svg{display:block;width:100%;height:10px}
+.in-bar rect.t-gap{fill:var(--pd)}.in-bar rect.t-neutral{fill:var(--b)}
+.in-meter{display:block;width:100%;max-width:520px;height:auto}
+.in-meter .trk{fill:var(--row)}.in-meter .fil{fill:var(--gd)}
+.in-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px}
+.in-tile{background:var(--row);border-radius:18px;padding:10px 12px;display:grid;gap:2px}
+.in-tile b{font:600 1.8rem/1 var(--disp)}.in-tile span{font-size:12px;color:var(--mut)}
+.in-weeks{margin-top:16px}
+.in-weeks .wc{background:var(--row);border:0}
+a.dcol,a.cc,span.dcol,span.cc{text-decoration:none;color:inherit}
+a.dcol:focus-visible,a.cc:focus-visible,.in-more:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+@media (min-width:900px){
+  .in-page{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .in-apply,.in-filters,.in-week,.in-outcomes{grid-column:1/-1}
+  .in-filters .in-bars{max-width:760px}
+  .in-weeks.wgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.in-weeks .wcol{display:contents}
+}
+.in-msg:empty{display:none}
+.in-msg{margin:8px 0 0;font-size:13px}
