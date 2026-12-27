@@ -126,40 +126,60 @@ class RedesignRouteTests(WebBase):
         return st, body.decode()
 
     def test_history_and_applied_show_the_same_page(self):
-        for path in ("/history", "/applied"):
+        for old in ("/history", "/applied"):  # UI reorg: both old addresses now open the Sent tab of Applications
+            st, hd, _ = self.request("GET", old, cookie=self.token)
+            self.assertEqual((st, hd["location"]), (303, "/applications?tab=sent"))
+        for path in ("/applications?tab=sent",):
             st, html = self.get(path)
             self.assertEqual(st, 200)
             self.assertIn("<h1 class=\"ph\">History", html)
             self.assertIn('class="stagesel st-interview"', html)
             self.assertIn('data-hstage="interview"', html)
             self.assertIn('href="https://example.com/j1"', html)
-        self.assertIn('data-stage="offer"', self.get("/history?stage=offer")[1])  # a Board link opens pre-filtered
-        self.assertIn('id="hsearch" value="acme"', self.get("/history?q=acme")[1])
+        self.assertIn('data-stage="offer"', self.get("/applications?tab=sent&stage=offer")[1])  # a Board link opens pre-filtered
+        self.assertIn('id="hsearch" value="acme"', self.get("/applications?tab=sent&q=acme")[1])
 
     def test_nav_and_wording(self):
         _, html = self.get("/")
         side = re.search(r'<nav class="side".*?</nav>', html, re.S).group(0)
         names = re.findall(r'<span class="nl">([^<]+)</span>', side)
-        self.assertEqual(names[:5], ["Board", "Applications", "Needs you", "History", "More"])
-        self.assertIn("Filtered out", side)
-        self.assertIn("Check and send", side)
+        # UI reorg (A-IA): two groups, Daily and Review
+        self.assertEqual(names, ["Home", "Discover", "Applications", "Needs you", "Insights", "Profile", "Settings"])
+        self.assertIn(">Daily<", side)
+        self.assertIn(">Review<", side)
         self.assertNotIn(">Rejected<", side)
         self.assertNotIn(">Queue<", side)
-        self.assertIn("Tailor &amp; apply 0 picked", html)
-        self.assertIn('class="week"', html)
+        _, disc = self.get("/discover")
+        self.assertIn("Tailor &amp; apply 0 picked", disc)
+        self.assertIn("Filtered out", disc)
 
     def test_applications_page_and_fragment(self):
-        st, html = self.get("/queue")
+        st, html = self.get("/applications")
         self.assertIn("<title>Applications</title>", html)
         self.assertIn("apps.js", html)
         self.assertIn("Remembered on this device only", html)
-        st, frag = self.get("/queue?fragment=1")
+        st, frag = self.get("/applications?fragment=1")
         self.assertNotIn("<html", frag)
         self.assertIn("After you apply", frag)
-        self.assertIn("See all in History", frag)
+        self.assertIn("See all in Sent", frag)  # History became the Sent tab (UI reorg)
+
+    def test_old_addresses_redirect_with_the_query_kept(self):
+        for old, new in (("/queue", "/applications"), ("/queue?fragment=1", "/applications?fragment=1"),
+                         ("/history?stage=offer", "/applications?tab=sent&stage=offer"), ("/applied", "/applications?tab=sent"),
+                         ("/rejected?window=week", "/discover?view=filtered&window=week"),
+                         ("/unconfirmed", "/discover?view=unconfirmed"), ("/devices", "/settings#devices"),
+                         ("/board", "/discover"), ("/?view=roles", "/discover")):
+            st, hd, _ = self.request("GET", old, cookie=self.token)
+            self.assertEqual((st, hd.get("location")), (303, new), old)
+        for path in ("/", "/discover", "/applications", "/applications?tab=sent", "/needs", "/insights", "/profile",
+                     "/settings", "/discover?view=filtered", "/discover?view=unconfirmed", "/review", "/manual",
+                     "/companies/add", "/suggestions"):
+            self.assertEqual(self.get(path)[0], 200, path)
+        st, _, _ = self.request("POST", "/queue", cookie=self.token)  # POSTs are never redirected
+        self.assertNotEqual(st, 303)
 
     def test_rejected_page_title_says_filtered_out(self):
-        self.assertIn("Filtered out", self.get("/rejected")[1])
+        self.assertIn("Filtered out", self.get("/discover?view=filtered")[1])
 
     def test_history_links_the_resume_that_was_sent(self):
         from job_applier.web import review
@@ -167,7 +187,7 @@ class RedesignRouteTests(WebBase):
         folder = review.packet_folder(self.settings, job, "Acme")
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "resume.pdf").write_bytes(b"%PDF-1.4 demo")
-        html = self.get("/history")[1]
+        html = self.get("/applications?tab=sent")[1]
         self.assertRegex(html, r'href="/review/[0-9a-f]{8}/file/resume\.pdf"')
         self.assertNotIn("Cover note", html)  # no cover file was kept, so no link
 

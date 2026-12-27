@@ -131,7 +131,7 @@ class RouteTests(ReviewBase):
 
     def test_every_page_offers_the_four_options(self):
         j, ref = self.noform()
-        for path in ("/needs", "/queue", "/", f"/live/{ref}"):
+        for path in ("/needs", "/applications", "/", f"/live/{ref}"):
             text = self.request("GET", path, cookie=self.token)[2].decode()
             for t in FOUR:
                 self.assertIn(t, text, f"{path}: {t}")

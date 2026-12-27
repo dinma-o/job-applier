@@ -150,7 +150,7 @@ class LiveViewTests(LiveBase):
         self.go()
         row = self.db.get_selection(self.job.job_id)
         self.assertEqual(row["message"], "Sign in to Acme")
-        for path in ("/needs", f"/live/{self.ref}", "/queue", "/api/queue"):
+        for path in ("/needs", f"/live/{self.ref}", "/applications", "/api/queue"):
             st, _, data = self.request("GET", path, cookie=self.token)
             text = data.decode()
             self.assertEqual(st, 200, path)

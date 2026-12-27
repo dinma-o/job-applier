@@ -206,7 +206,7 @@ class RuleRouteTests(WebBase):
             db.upsert_seen_jobs([j])
             db.set_stage(j.job_id, Stage.FILTERED_OUT, filter_reason="title has none of the include terms")
             db.add_rescue(j.job_id, code="TITLE_NOT_INCLUDED", phrase="", note="", title=t)
-        html = self.request("GET", "/rejected", cookie=self.token)[2].decode()
+        html = self.request("GET", "/discover?view=filtered", cookie=self.token)[2].decode()
         hint = html[html.index("Rules you keep rescuing"):]
         self.assertIn("Let them through", hint)
         for code_word in ("title_include", "title_weak", "criteria.toml", "<code>"):

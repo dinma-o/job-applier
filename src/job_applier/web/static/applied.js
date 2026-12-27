@@ -35,6 +35,7 @@
       var on = c.dataset.hstage === stage; c.classList.toggle("on", on); c.setAttribute("aria-pressed", on ? "true" : "false");
     });
     var qs = (stage ? "stage=" + encodeURIComponent(stage) : "") + (q ? (stage ? "&" : "") + "q=" + encodeURIComponent(q) : "");
+    if (location.pathname === "/applications") qs = "tab=sent" + (qs ? "&" + qs : "");  // the Sent tab keeps its tab on reload
     try { history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "")); } catch (e) { /* ignore */ }
   }
   Array.prototype.forEach.call(document.querySelectorAll("[data-hstage]"), function (c) {

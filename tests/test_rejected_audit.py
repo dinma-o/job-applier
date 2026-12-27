@@ -42,12 +42,12 @@ class RejectedBase(WebBase):
 
 class RejectedPageTests(RejectedBase):
     def test_needs_pairing(self):
-        self.assertEqual(self.request("GET", "/rejected")[0], 303)
+        self.assertEqual(self.request("GET", "/discover?view=filtered")[0], 303)
 
     def test_groups_in_plain_words_with_phrase_and_one_button_per_row(self):
         self.reject("Warehouse Associate")
         self.reject("Senior Engineer", reason="title excluded: 'senior'")
-        st, html = self.get("/rejected")
+        st, html = self.get("/discover?view=filtered")
         self.assertEqual(st, 200)
         self.assertIn("Title doesn&#x27;t look like software", html)
         self.assertIn("Title has a word you excluded", html)
@@ -59,15 +59,15 @@ class RejectedPageTests(RejectedBase):
     def test_window_switch_today_and_seven_days(self):
         self.reject("Warehouse Associate")
         self.reject("Stocking Clerk", days_old=3)
-        today = self.get("/rejected")[1]
-        week = self.get("/rejected?window=week")[1]
+        today = self.get("/discover?view=filtered")[1]
+        week = self.get("/discover?view=filtered&window=week")[1]
         self.assertEqual(today.count("data-rescue"), 1)
         self.assertEqual(week.count("data-rescue"), 2)
         self.assertIn('aria-current="page">7 days', week)
 
     def test_unrescuable_rejections_are_counted_not_listed(self):
         self.reject("Software Engineer", reason="requires 5+ years of experience", desc="5+ years of experience required. " + EVID)
-        html = self.get("/rejected")[1]
+        html = self.get("/discover?view=filtered")[1]
         self.assertNotIn("data-rescue", html)
         self.assertIn("A rescue cannot change those", html)
 
@@ -75,15 +75,15 @@ class RejectedPageTests(RejectedBase):
         j = self.reject("<script>alert(1)</script> Clerk")
         self.db.conn.execute("UPDATE jobs SET url = 'javascript:alert(1)' WHERE job_id = ?", (j.job_id,))
         self.db.conn.commit()
-        html = self.get("/rejected")[1]
+        html = self.get("/discover?view=filtered")[1]
         self.assertNotIn("<script>alert", html)
         self.assertIn("&lt;script&gt;", html)
         self.assertNotIn("javascript:", html)
 
     def test_empty_today_points_to_week(self):
-        html = self.get("/rejected")[1]
+        html = self.get("/discover?view=filtered")[1]
         self.assertIn("Nothing was turned away", html)
-        self.assertIn("/rejected?window=week", html)
+        self.assertIn("/discover?view=filtered&window=week", html)
 
     def test_rescue_hint_is_read_only_and_appears_after_repeats(self):
         for t in ("Warehouse Associate", "Associate Planner"):
@@ -91,7 +91,7 @@ class RejectedPageTests(RejectedBase):
         for j in self.db.list_jobs(stages=[Stage.FILTERED_OUT]):
             self.api("/api/rescue", {"ref": self.ref(j.job)}, self.token, self.csrf)
         self.reject("Associate Buyer")
-        html = self.get("/rejected")[1]
+        html = self.get("/discover?view=filtered")[1]
         self.assertIn("Rules you keep rescuing", html)
         self.assertIn("associate", html)
         self.assertNotIn("data-apply-rule", html)

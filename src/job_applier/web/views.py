@@ -14,20 +14,32 @@ from . import review as review_mod
 from .board import STEPS, label
 
 PAGE = 50
-TABS = (("/", "Board", "roles", "board"), ("/queue", "Applications", "queue", "queue"), ("/needs", "Needs you", "needs", "needs"),
-        ("/history", "History", "", "history"))
-# the phone bar: Board, Applications, Needs you, More; everything else is under More (on the desktop too)
-PHONE_TABS = (("/", "Board", "roles", "board"), ("/queue", "Applications", "queue", "queue"), ("/needs", "Needs you", "needs", "needs"))
-MORE_LINKS = (("/history", "History", "history"), ("/review", "Check and send", "review"), ("/rejected", "Filtered out", "reject"),
-              ("/companies/add", "Add company", "plus"), ("/suggestions", "Suggestions", "idea"), ("/manual", "Manual-only", "manual"),
-              ("/devices", "Devices", "device"))
-DESK_MORE = MORE_LINKS[1:]  # History is a main item on the desktop
-MORE_HREFS = frozenset(h for h, _n, _i in MORE_LINKS) | {"/unconfirmed"}
+# Two groups on the desktop sidebar (A-IA): Daily (the work) and Review (the look back and the setup).
+# (href, name, count key, icon)
+DAILY = (("/", "Home", "", "home"), ("/discover", "Discover", "", "discover"), ("/applications", "Applications", "queue", "apps"),
+         ("/needs", "Needs you", "needs", "needs"))
+REVIEW = (("/insights", "Insights", "", "insights"), ("/profile", "Profile", "", "profile"), ("/settings", "Settings", "", "settings"))
+TABS = DAILY  # kept name: the main items
+# the phone bar: the four Daily pages and More (Insights, Profile, Settings, Check now)
+PHONE_TABS = DAILY
+MORE_LINKS = (("/insights", "Insights", "insights"), ("/profile", "Profile", "profile"), ("/settings", "Settings", "settings"))
+# pages that live under a main item: the sidebar marks the parent as the current page
+PARENT = {"/queue": "/applications", "/history": "/applications", "/applied": "/applications", "/review": "/needs",
+          "/rejected": "/discover", "/unconfirmed": "/discover", "/companies/add": "/settings", "/suggestions": "/settings",
+          "/manual": "/settings", "/devices": "/settings"}
+MORE_HREFS = frozenset(h for h, _n, _i in MORE_LINKS) | {"/companies/add", "/suggestions", "/manual", "/devices"}
 _SV = '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">'
 ICONS = {
+    "home": _SV + '<path d="M3.5 9.5L10 4l6.5 5.5V16a1 1 0 0 1-1 1h-3.5v-4.5h-4V17H4.5a1 1 0 0 1-1-1z"/></svg>',
+    "discover": _SV + '<circle cx="10" cy="10" r="7"/><path d="M12.8 7.2l-1.6 4-4 1.6 1.6-4z"/></svg>',
+    "apps": _SV + '<rect x="3" y="6" width="14" height="10.5" rx="2"/><path d="M7.5 6V4.5h5V6"/></svg>',
+    "insights": _SV + '<path d="M5 16V10M10 16V5M15 16v-4"/></svg>',
+    "profile": _SV + '<circle cx="10" cy="7" r="3.2"/><path d="M4 17c1-3.3 3.3-5 6-5s5 1.7 6 5"/></svg>',
+    "settings": _SV + '<circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6"/></svg>',
+    "refresh": _SV + '<path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M16 3.5v3.2h-3.2"/></svg>',
     "board": _SV + '<rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>',
     "queue": _SV + '<path d="M4 5h12M4 10h12M4 15h7"/></svg>',
-    "needs": _SV + '<circle cx="10" cy="7" r="3.2"/><path d="M4 17c1-3.3 3.3-5 6-5s5 1.7 6 5"/></svg>',
+    "needs": _SV + '<path d="M5 14h10l-1.6-2.2V8.5a3.4 3.4 0 0 0-6.8 0v3.3z"/><path d="M8.4 16.4a1.7 1.7 0 0 0 3.2 0"/></svg>',
     "review": _SV + '<path d="M4 10.5l3.5 3.5L16 5.5"/></svg>',
     "history": _SV + '<circle cx="10" cy="10" r="7"/><path d="M10 6v4.5l3 1.8"/></svg>',
     "more": _SV + '<circle cx="5" cy="10" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="15" cy="10" r="1.4"/></svg>',
@@ -60,7 +72,8 @@ def avatar(company: str) -> str:
 
 
 def layout(title: str, body: str, *, csrf: str = "", active: str = "", nav: bool = True, counts: dict | None = None,
-           roles: int | None = None, scripts: tuple[str, ...] = (), aside: str = "", page: str = "") -> str:
+           roles: int | None = None, scripts: tuple[str, ...] = (), aside: str = "", page: str = "",
+           styles: tuple[str, ...] = ()) -> str:
     counts = counts or {}
     meta = f'<meta name="csrf-token" content="{escape(csrf)}">' if csrf else ""
     top = side = bottom = ""
@@ -75,27 +88,25 @@ def layout(title: str, body: str, *, csrf: str = "", active: str = "", nav: bool
         top = (f'<header class="top">{LOGO}<span class="sr" id="counts">{" · ".join(bits)}</span>'
                f'<a class="iconbtn" href="/needs" aria-label="Alerts, {need} need you">{ICONS["bell"]}'
                f'{"<i></i>" if need else ""}</a></header>')
-        # (href, name, count key, icon, badge colour)
+        cur_href = PARENT.get(active, active)
+
         def link(href, name, key, icon, tone, tab=False):
             n = c.get(key, 0) if key else 0
-            badge = f'<span class="badge {tone}">{n}</span>' if n and key != "roles" else ""
-            cur = ' aria-current="page"' if href == active else ""
+            badge = f'<span class="badge {tone}">{n}</span>' if n else ""
+            cur = ' aria-current="page"' if href == cur_href else ""
             return f'<a class="{"tab" if tab else "nav"}" href="{href}"{cur}>{ICONS[icon]}<span class="nl">{escape(name)}</span>{badge}</a>'
-        tones = {"roles": "", "queue": "q", "needs": "", "review": "g", "": ""}
-        daily = "".join(link(h, n, k, i, tones[k]) for h, n, k, i in TABS)
-        rv = c.get("review", 0)
-        lists = "".join(link(h, n, "review" if h == "/review" else "", i, "g") for h, n, i in DESK_MORE)
-        more_open = " open" if active in {h for h, _n, _i in DESK_MORE} | {"/unconfirmed"} else ""
+        tones = {"queue": "q", "needs": "", "": ""}
+        daily = "".join(link(h, n, k, i, tones[k]) for h, n, k, i in DAILY)
+        review = "".join(link(h, n, k, i, tones[k]) for h, n, k, i in REVIEW)
         foot = _foot(c)
-        side = (f'<nav class="side" aria-label="Main">{LOGO}{daily}'
-                f'<details class="navmore"{more_open}><summary class="nav">{ICONS["more"]}<span class="nl">More</span>'
-                f'{f"<span class=badge>{rv}</span>" if rv and not more_open else ""}</summary>{lists}</details>'
+        side = (f'<nav class="side" aria-label="Main">{LOGO}<h6 class="navh">Daily</h6>{daily}'
+                f'<h6 class="navh">Review</h6>{review}'
                 f'<div class="foot">{foot}</div></nav>')
-        more_on = active in MORE_HREFS
+        more_on = cur_href in MORE_HREFS or active in MORE_HREFS
         more_tab = (f'<button type="button" class="tab" id="moretab" aria-haspopup="dialog" aria-controls="moremenu"'
                     f'{" aria-current=\"page\"" if more_on else ""}>{ICONS["more"]}<span class="nl">More</span></button>')
         bottom = (f'<nav class="tabs" aria-label="Main">{"".join(link(h, n, k, i, "p", True) for h, n, k, i in PHONE_TABS)}{more_tab}</nav>'
-                  + _more_menu(c, active))
+                  + _more_menu(c, cur_href))
     skip = '<a class="skip" href="#main">Skip to content</a>'
     toast = '<div id="toast" class="toast" role="status" aria-live="polite" hidden><span id="toasttx"></span><button type="button" id="toastundo" class="pill" hidden>Undo</button></div>'
     inner = (f'{top}{side}<div class="col"><main id="main" tabindex="-1">{body}</main>{aside}</div>{bottom}{_checks_panel(counts) if nav else ""}{toast}' if nav
@@ -103,7 +114,8 @@ def layout(title: str, body: str, *, csrf: str = "", active: str = "", nav: bool
     return ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
             f'<meta name="robots" content="noindex">{HEAD_APP}{meta}<title>{escape(title)}</title>'
-            f'<link rel="stylesheet" href="{staticfiles.url("app.css")}"></head><body class="{cls}">'
+            f'<link rel="stylesheet" href="{staticfiles.url("app.css")}">'
+            + "".join(f'<link rel="stylesheet" href="{escape(staticfiles.url(n))}">' for n in styles) + f'</head><body class="{cls}">'
             f'{skip}{inner}'
             f'<script src="{staticfiles.url("ui.js")}" defer></script><script src="{staticfiles.url("board.js")}" defer></script>'
             + (f'<script src="{staticfiles.url("checks.js")}" defer></script>' if nav else "")
@@ -111,12 +123,13 @@ def layout(title: str, body: str, *, csrf: str = "", active: str = "", nav: bool
 
 
 def _more_menu(c: dict, active: str) -> str:
-    """Phone only: the More sheet (History, Check and send, Filtered out, Add company, Suggestions, Manual-only, Devices)."""
-    rv = c.get("review", 0)
-    rows = "".join(f'<a class="mrow" href="{h}"{" aria-current=\"page\"" if h == active else ""}>{ICONS[i]}<span>{escape(n)}'
-                   f'{f" ({rv})" if h == "/review" and rv else ""}</span></a>' for h, n, i in MORE_LINKS)
+    """Phone only: the More sheet (Insights, Profile, Settings) and Check now."""
+    rows = "".join(f'<a class="mrow" href="{h}"{" aria-current=\"page\"" if h == active else ""}>{ICONS[i]}<span>{escape(n)}</span></a>'
+                   for h, n, i in MORE_LINKS)
+    chk = ('<button type="button" class="mrow mchk" data-open-checks>' + ICONS["refresh"] + '<span>Check now</span></button>'
+           if c.get("checks") else "")
     return ('<div class="sheet moremenu" id="moremenu" hidden role="dialog" aria-label="More"><div class="panel">'
-            f'<h2>More</h2><nav aria-label="More">{rows}</nav><button type="button" class="ghost js-closemore">Close</button></div></div>')
+            f'<h2>More</h2><nav aria-label="More">{rows}{chk}</nav><button type="button" class="ghost js-closemore">Close</button></div></div>')
 
 
 def need_phrase(apps: int, companies: int) -> str:
@@ -360,10 +373,10 @@ def _plural(n: int, one: str, many: str) -> str:
 
 def board_page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | None = None, ov: dict | None = None,
                needs: list[dict] | None = None, tl: list[dict] | None = None, max_years: int = 0, name: str = "",
-               giveup_attempts: int = 4, week: dict | None = None, progress: dict | None = None) -> str:
+               giveup_attempts: int = 4, week: dict | None = None, progress: dict | None = None, active: str = "/") -> str:
     from . import pages_board
     return pages_board.page(rows, d, csrf=csrf, worker=worker, counts=counts, ov=ov, needs=needs, tl=tl, max_years=max_years,
-                            name=name, giveup_attempts=giveup_attempts, week=week, progress=progress)
+                            name=name, giveup_attempts=giveup_attempts, week=week, progress=progress, active=active)
 
 
 def _gave_reason(attempts: int) -> str:
@@ -465,7 +478,7 @@ def review_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> s
                  f'{"<span class='mut small'>Form closed; re-open it first.</span>" if r.get("needs_reopen") else ""}'
                  f'<div class="btnrow"><a class="btn primary" href="/review/{escape(r["ref"])}">{"Re-open" if r.get("needs_reopen") else "Check and send"}</a></div></div></li>' for r in rows)
     body = ('<h1 class="ph">Check and send</h1><p class="mut">Filled applications waiting for you. Nothing is sent until you type submit.</p>'
-            '<p class="btnrow"><a class="btn ghostlink" href="/history">History</a><a class="btn ghostlink" href="/devices">Devices</a></p>'
+            '<p class="btnrow"><a class="btn ghostlink" href="/applications?tab=sent">Sent applications</a><a class="btn ghostlink" href="/settings#devices">Devices</a></p>'
             + (f'<ul class="cards">{li}</ul>' if rows else '<p class="mut">Nothing to review yet.</p>'))
     return layout("Check and send", body, csrf=csrf, active="/review", counts=counts)
 
@@ -690,5 +703,5 @@ def error_page(title: str, message: str, *, back: bool = True, pair: bool = Fals
     if pair:
         way = '<p><a class="btn primary" href="/pair">Pair this device</a></p>'
     elif back:
-        way = '<p><a class="btn primary" href="/">Back to the Board</a></p>'
+        way = '<p><a class="btn primary" href="/">Back to Home</a></p>'
     return layout(title, f"<h1>{escape(title)}</h1><p>{escape(message)}</p>{way}", nav=False)

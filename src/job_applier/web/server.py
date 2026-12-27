@@ -18,6 +18,8 @@ from ..apply import handoff
 from ..config import Settings
 from ..db import Database
 from . import answers as answers_mod, auth, board, formlink, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
+from . import pages_applications, pages_discover, pages_home, pages_insights, pages_needs, pages_profile, pages_settings
+from .pagectx import PageCtx
 
 log = logging.getLogger("job_applier.web")
 
@@ -32,6 +34,30 @@ HEADERS = {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", 
            "Cache-Control": "no-store"}
 _PROXY_HEADERS = ("Tailscale-User-Login", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "Forwarded",
                   "X-Real-Ip")
+
+
+# Old addresses and their new homes (UI reorg, A-IA). GET only, 303 while the layout settles, query string kept.
+REDIRECTS = {"/queue": "/applications", "/history": "/applications?tab=sent", "/applied": "/applications?tab=sent",
+             "/rejected": "/discover?view=filtered", "/unconfirmed": "/discover?view=unconfirmed",
+             "/devices": "/settings#devices", "/board": "/discover"}
+# The pages that are one render(ctx) call each; their modules own their content (server.py does not change for them).
+PAGES = {"/": pages_home, "/discover": pages_discover, "/applications": pages_applications, "/insights": pages_insights,
+         "/profile": pages_profile, "/settings": pages_settings, "/needs": pages_needs}
+
+
+def redirect_target(path: str, query: str) -> str | None:
+    """Where an old address goes now, with its query string kept (and merged with the target's own)."""
+    if path == "/" and "view=roles" in (query or ""):
+        target = "/discover"
+        query = "&".join(p for p in query.split("&") if p != "view=roles")
+    else:
+        target = REDIRECTS.get(path.rstrip("/") or "/") if path != "/" else None
+        if target is None:
+            return None
+    base, _, frag = target.partition("#")
+    if query:
+        base += ("&" if "?" in base else "?") + query
+    return base + (f"#{frag}" if frag else "")
 
 
 class BindRefused(ValueError):
@@ -304,6 +330,10 @@ class Handler(BaseHTTPRequestHandler):
         def page(html: str, status: int = 200):
             self._send(status, html, cookie=self.cookie)
 
+        where = redirect_target(path, urlsplit(self.path).query)
+        if where is not None:
+            return self._send(303, "", extra={"Location": where}, cookie=self.cookie)
+
         if path == "/api/queue":
             db = app.db()
             try:
@@ -359,45 +389,11 @@ class Handler(BaseHTTPRequestHandler):
                 cn["suggestions"] = len(db.lead_suggestions())  # shown on the Add-company entry only, never on Needs you
             except Exception:  # noqa: BLE001
                 cn["suggestions"] = 0
-            if path == "/":
-                cn["followups_due"] = sum(1 for r in outcomes.list_applications(db) if r["due"])
-                crit = app.criteria()
-                gu = app.settings.ingest.enrich_giveup_attempts
-                rows, d = board.board_rows(db, crit, scorer=board.profile_scorer(app.settings), giveup_attempts=gu)
-                try:
-                    s = app.settings
-                    manual_n = len(manual_only.load_manual_only(s.path(s.paths.manual_only)))
-                except Exception:  # noqa: BLE001
-                    manual_n = None
-                ov = board.overview(db, rows, d, manual_n)
-                qrows = board.queue_rows(db, app.worker)
-                return page(views.board_page(rows, d, csrf=csrf, worker=worker, counts=cn, week=board.week_panel(db, d),
-                                             progress=board.progress_counts(qrows),
-                                             ov=ov, needs=needs, tl=board.timeline(db, new_n=ov.get("new")),
-                                             max_years=getattr(crit, "max_required_years", 0),
-                                             name=getattr(app.settings.web, "greeting_name", ""), giveup_attempts=gu))
-            if path == "/unconfirmed":
-                from .. import dashboard
-                return page(views.unconfirmed_page(dashboard.counted_roles(db, app.criteria()), csrf=csrf, counts=cn))
-            if path == "/queue":
-                qrows = board.queue_rows(db, app.worker)
-                apps_rows = outcomes.list_applications(db)
-                if "fragment=1" in (urlsplit(self.path).query or ""):
-                    return page(pages_apps.body(qrows, needs, apps_rows))
-                return page(pages_apps.queue_page(qrows, needs, apps_rows, csrf=csrf, worker=worker, counts=cn))
-            if path == "/needs":
-                return page(views.needs_page(needs, csrf=csrf, counts=cn))
-            if path in ("/history", "/applied"):  # /applied is the old address; both show the History page
-                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-                hist = outcomes.list_applications(db)
-                outcomes.sent_files(db, app.settings, hist)
-                return page(views.layout("History", outcomes.applied_fragment(hist, stage=q.get("stage", ""), q=q.get("q", "")[:80]),
-                                         csrf=csrf, counts=cn, scripts=("ui.js", "applied.js"), active="/history", page="history"))
-            if path == "/devices":
-                return page(views.devices_page(app.devices.list(), dev.id, csrf=csrf, counts=cn, local=self._is_local()))
-            if path == "/rejected":
-                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-                return page(pages_rejected.page(db, app.criteria(), q, csrf=csrf, counts=cn))
+            mod = PAGES.get(path)
+            if mod is not None:
+                out = mod.render(PageCtx(app=app, db=db, dev=dev, csrf=csrf, counts=cn, needs=needs, path=path,
+                                         raw_query=urlsplit(self.path).query or "", local=self._is_local()))
+                return page(out[1], out[0]) if isinstance(out, tuple) else page(out)
             if path == "/companies/add":
                 q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
                 return page(pages_add.add_page(q.get("name", ""), q.get("url", ""), csrf=csrf, counts=cn))

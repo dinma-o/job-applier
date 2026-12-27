@@ -23,14 +23,14 @@ class AppliedRouteTests(WebBase):
         self.ref = outcomes.app_ref("app-1")
 
     def test_applied_page_needs_pairing_and_lists_rows(self):
-        self.assertEqual(self.request("GET", "/applied")[0], 303)
-        st, _, body = self.request("GET", "/applied", cookie=self.token)
+        self.assertEqual(self.request("GET", "/applications?tab=sent")[0], 303)
+        st, _, body = self.request("GET", "/applications?tab=sent", cookie=self.token)
         html = body.decode()
         self.assertEqual(st, 200)
         self.assertIn("Acme", html)
         self.assertIn('class="stagesel st-applied"', html)
         self.assertIn("applied.js", html)
-        self.assertIn('href="/history"', html)  # sidebar item (History; /applied still works)
+        self.assertIn('href="/applications" aria-current="page"', html)  # sidebar item: History is the Sent tab of Applications (UI reorg)
 
     def test_board_shows_followups_due_only_when_positive(self):
         html = self.request("GET", "/", cookie=self.token)[2].decode()
@@ -64,7 +64,7 @@ class AppliedFeedbackTests(AppliedRouteTests):
         self.assertEqual((out["followup"], out["due"]), ("", False))  # a closed stage ends the nudge
 
     def test_page_has_a_visible_stage_label_and_a_follow_up_slot(self):
-        html = self.request("GET", "/applied", cookie=self.token)[2].decode()
+        html = self.request("GET", "/applications?tab=sent", cookie=self.token)[2].decode()
         self.assertIn('aria-label="Stage for Acme"', html)  # one control per row, no repeated "Update stage" label
         self.assertNotIn("Update stage", html)
         self.assertIn("data-fu", html)
@@ -77,7 +77,7 @@ class DevicesRouteTests(WebBase):
     def test_devices_page_and_sign_out_all(self):
         token, csrf = self.pair()
         other, _ = self.pair()
-        st, _, body = self.request("GET", "/devices", cookie=token)
+        st, _, body = self.request("GET", "/settings", cookie=token)
         self.assertEqual(st, 200)
         html = body.decode()
         self.assertIn("Sign out all devices", html)
@@ -90,8 +90,8 @@ class DevicesRouteTests(WebBase):
         out = json.loads(data)
         self.assertEqual((st, out["ok"], out["revoked"], out["go"]), (200, True, 2, "/pair"))
         self.assertIn("Max-Age=0", hd["set-cookie"])
-        self.assertEqual(self.request("GET", "/devices", cookie=token)[0], 303)
-        self.assertEqual(self.request("GET", "/devices", cookie=other)[0], 303)
+        self.assertEqual(self.request("GET", "/settings", cookie=token)[0], 303)
+        self.assertEqual(self.request("GET", "/settings", cookie=other)[0], 303)
         self.assertIn(" revoke_all ", (self.data / "web_audit.log").read_text())
 
 

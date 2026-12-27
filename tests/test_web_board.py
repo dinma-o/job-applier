@@ -71,7 +71,7 @@ class BoardTests(WebBase):
         self.assertEqual(self.db.get_selection(self.ok2.job_id)["status"], "selected")
         _, _, body = self.request("GET", "/api/queue", cookie=self.token)
         self.assertEqual(len(json.loads(body)["rows"]), 2)
-        _, _, page = self.request("GET", "/queue", cookie=self.token)
+        _, _, page = self.request("GET", "/applications", cookie=self.token)
         self.assertIn(b"Software Engineer", page)
 
     def test_rule_failing_selection_is_refused(self):

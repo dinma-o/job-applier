@@ -394,7 +394,8 @@
   var mt = $("moretab"), mm = $("moremenu");
   if (mt && mm) {
     mt.addEventListener("click", function () { mm.hidden = false; var a = mm.querySelector("a"); if (a) a.focus(); });
-    mm.addEventListener("click", function (e) { if (e.target === mm || e.target.closest(".js-closemore")) { mm.hidden = true; mt.focus(); } });
+    mm.addEventListener("click", function (e) { if (e.target === mm || e.target.closest(".js-closemore")) { mm.hidden = true; mt.focus(); }
+      else if (e.target.closest("[data-open-checks]")) { mm.hidden = true; } });
     document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !mm.hidden) { mm.hidden = true; mt.focus(); } });
   }
   window.addEventListener("pageshow", function () { navBusy(false); });

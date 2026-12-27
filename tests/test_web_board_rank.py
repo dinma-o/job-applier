@@ -125,12 +125,13 @@ class StaleBannerTests(unittest.TestCase):
 
 class MoreTabTests(WebBase):
     def test_phone_bar_is_board_needs_queue_more(self):
+        # UI reorg (A-IA): Home, Discover, Applications, Needs you, More (Insights, Profile, Settings, Check now)
         token, _ = self.pair()
         html = self.request("GET", "/", cookie=token)[2].decode()
         bar = re.search(r'<nav class="tabs".*?</nav>', html, re.S).group(0)
-        self.assertEqual(re.findall(r'<span class="nl">([^<]+)</span>', bar), ["Board", "Applications", "Needs you", "More"])
+        self.assertEqual(re.findall(r'<span class="nl">([^<]+)</span>', bar), ["Home", "Discover", "Applications", "Needs you", "More"])
         menu = re.search(r'id="moremenu".*?</nav>', html, re.S).group(0)
-        for href in ("/history", "/rejected", "/companies/add", "/suggestions", "/manual", "/devices"):
+        for href in ("/insights", "/profile", "/settings"):
             self.assertIn(f'href="{href}"', menu)
         self.assertIn('class="skip"', html)
         self.assertIn('id="toast"', html)
@@ -138,7 +139,7 @@ class MoreTabTests(WebBase):
     def test_manual_page_lights_its_own_nav_entry(self):
         token, _ = self.pair()
         html = self.request("GET", "/manual", cookie=token)[2].decode()
-        self.assertRegex(html, r'href="/manual" aria-current="page"')
+        self.assertRegex(html, r'href="/settings" aria-current="page"')  # Manual-only lives under Settings (UI reorg)
 
 
 if __name__ == "__main__":

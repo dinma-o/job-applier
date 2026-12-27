@@ -76,7 +76,7 @@ def _group(g: rs.RejectedGroup, window: str, open_: bool, show_all: bool) -> str
     sub = f'<p class="sub rj-sub">Most often: {top}</p>' if top else (f'<p class="sub rj-sub">{escape(note)}</p>' if note else "")
     more = ""
     if g.count > len(roles):
-        more = f'<p class="rj-more"><a href="/rejected?window={window}&all={escape(g.code)}">Show all {g.count}</a></p>'
+        more = f'<p class="rj-more"><a href="/discover?view=filtered&window={window}&all={escape(g.code)}">Show all {g.count}</a></p>'
     return (f'<details class="rj-group"{" open" if open_ else ""}><summary><b>{escape(name)}</b><span class="rj-n">{g.count}</span></summary>'
             f'{sub}<ul class="rj-list">{"".join(_row(r, board.job_ref(r.job_id)) for r in roles)}</ul>{more}</details>')
 
@@ -88,7 +88,7 @@ def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None 
     can = [g for g in rep.groups if g.code in rs.RESCUABLE_CODES]
     other = sum(g.count for g in rep.groups if g.code not in rs.RESCUABLE_CODES)
     cur = ' aria-current="page"'
-    switch = "".join(f'<a class="chip{" on" if k == window else ""}" href="/rejected?window={k}"{cur if k == window else ""}>{t}</a>'
+    switch = "".join(f'<a class="chip{" on" if k == window else ""}" href="/discover?view=filtered&window={k}"{cur if k == window else ""}>{t}</a>'
                      for k, t in WINDOWS)
     words = "today" if window == "today" else "in the last 7 days"
     n_can = sum(g.count for g in can)
@@ -98,7 +98,7 @@ def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None 
     else:
         lead = ""
         groups = (f'<p class="mut empty">Nothing was turned away for its title {words}.'
-                  + (' <a href="/rejected?window=week">Look at the last 7 days</a>.' if window == "today" else "") + "</p>")
+                  + (' <a href="/discover?view=filtered&window=week">Look at the last 7 days</a>.' if window == "today" else "") + "</p>")
     tail = (f'<p class="mut small">{other} more {"was" if other == 1 else "were"} turned away for years of experience, location or age. '
             "A rescue cannot change those, so they are not listed.</p>") if other else ""
     hint = ""

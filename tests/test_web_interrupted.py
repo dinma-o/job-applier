@@ -77,7 +77,7 @@ class InterruptedTests(ReviewBase):
         self.assertNotIn("typebox", text)
         needs = self.request("GET", "/needs", cookie=self.token)[2].decode()
         self.assertIn("Resume", needs)
-        q = self.request("GET", "/queue", cookie=self.token)[2].decode()
+        q = self.request("GET", "/applications", cookie=self.token)[2].decode()
         self.assertIn("Resume", q)
 
     def test_old_queue_row_without_a_form_offers_the_posting_not_start_again_first(self):

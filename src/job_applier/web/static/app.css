@@ -41,7 +41,7 @@ input[type=checkbox]{width:1.4rem;height:1.4rem;min-height:0;padding:0;accent-co
 .col{display:block}
 main{padding:.2rem max(1rem,env(safe-area-inset-right)) calc(10rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));min-width:0}
 .right{display:none}
-.tabs{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:calc(12px + env(safe-area-inset-bottom));z-index:8;display:grid;grid-template-columns:repeat(4,1fr);background:var(--panel);border:1px solid var(--line);border-radius:26px;padding:6px;gap:2px}
+.tabs{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:calc(12px + env(safe-area-inset-bottom));z-index:8;display:grid;grid-template-columns:repeat(5,1fr);background:var(--panel);border:1px solid var(--line);border-radius:26px;padding:6px;gap:2px}
 .tab{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:52px;font-size:11px;color:var(--mut);text-decoration:none;border-radius:20px}
 .tab[aria-current]{background:var(--btn);color:var(--btnfg)}
 .tab .badge{position:absolute;top:1px;right:calc(50% - 30px);margin:0;font-size:10px;padding:0 6px;min-width:0}
@@ -772,3 +772,20 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
 .quietbtn{min-height:44px;padding:0 .4rem;border:0;border-radius:8px;background:none;color:var(--mut);font-size:14px;font-weight:500;text-decoration:underline;text-underline-offset:3px}
 .boardtoggle{margin:18px 0 0}
 .needsblk .nbh{flex-wrap:nowrap}.needsblk .nbh .mut{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.needsblk .nbh h2,.needsblk .seeall{white-space:nowrap}
+
+/* ---- UI reorg shell (A-IA): two labelled sidebar groups, five phone tabs, More sheet with Check now */
+.navh{display:none}
+@media (min-width:900px){
+ .side .navh{display:block;margin:12px 12px 4px;font:600 11px var(--body);letter-spacing:.08em;text-transform:uppercase;color:var(--sidemut)}
+ .side .logo + .navh{margin-top:0}
+ .nav[aria-current]{box-shadow:inset 3px 0 0 var(--pink)}
+}
+.mrow.mchk{width:100%;border:0;background:none;font:inherit;font-size:16px;font-weight:400;justify-content:flex-start;min-height:52px;padding:0 10px;border-radius:14px;color:var(--ink)}
+@media (max-width:380px){.tab .nl{font-size:10px}}
+.backlink{display:inline-flex;align-items:center;gap:.3rem;min-height:44px;font-size:14px;color:var(--link)}
+@media (min-width:900px){
+ .side .foot{border-top:1px solid #2f2c33;padding-top:14px}
+ .foot .cn{display:flex;width:100%;justify-content:center;background:var(--pink);color:#17161A;border-radius:99px;text-decoration:none;font-size:14px;margin-top:10px}
+ .foot .cn::before{content:"\21BB";margin-right:6px;font-weight:700}
+ .side .logo::before{content:"";display:inline-block;width:26px;height:26px;border-radius:9px;background:var(--pink);margin-right:8px;vertical-align:-5px}
+}

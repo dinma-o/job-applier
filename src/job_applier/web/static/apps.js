@@ -48,7 +48,7 @@
   }
   function refresh() {
     if (document.hidden || body.querySelector(".sform, .signing, .dismissed")) return Promise.resolve();  // never wipe a login being typed
-    return fetch("/queue?fragment=1", {credentials: "same-origin"}).then(function (r) { return r.ok ? r.text() : null; }).then(function (h) {
+    return fetch("/applications?fragment=1", {credentials: "same-origin"}).then(function (r) { return r.ok ? r.text() : null; }).then(function (h) {
       if (h === null) return;
       render(h);
       var l = document.getElementById("liveat"); if (l) l.textContent = "Updates by itself. Checked " + hhmm(Date.now());

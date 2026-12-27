@@ -92,7 +92,7 @@ def needs_block(needs: list[dict], n_cos: int, progress: dict | None) -> str:
     elif len(needs) > 3:
         rows += f'<p class="small mut more3"><a href="/needs">{len(needs) - 3} more on the Needs you page</a></p>'
     line = board.progress_line(progress) if progress else ""
-    prog = (f'<p class="inprog"><b>In progress:</b> {escape(line)} <a href="/queue">Applications</a></p>' if line else "")
+    prog = (f'<p class="inprog"><b>In progress:</b> {escape(line)} <a href="/applications">Applications</a></p>' if line else "")
     _ = head_note
     refs = " ".join([r["ref"] for r in needs] + [f"co{i}" for i in range(n_cos)])
     if not n:
@@ -161,7 +161,7 @@ def _calendar(week: dict) -> str:
 
 def _after(week: dict) -> str:
     tone = {"applied": "g", "assessment": "b", "interview": "g", "offer": "gs"}
-    tiles = "".join(f'<a class="at at-{tone[x["key"]]}" href="/history?stage={x["key"]}"><b>{x["n"]}</b><span>{escape(x["label"])}</span></a>'
+    tiles = "".join(f'<a class="at at-{tone[x["key"]]}" href="/applications?tab=sent&stage={x["key"]}"><b>{x["n"]}</b><span>{escape(x["label"])}</span></a>'
                     for x in week["after"])
     fu = week["followups"]
     items = ""
@@ -175,7 +175,7 @@ def _after(week: dict) -> str:
         sent = f'Sent {outcomes.short_date(f["sent"])}. ' if f["sent"] else ""
         items += (f'<li class="fu{" od" if f["overdue"] else ""}"><div class="fd"><b>{escape(when)}</b><small>{escape(sub)}</small></div>'
                   f'<div class="fm2"><b>{escape(f["company"])}</b><span>{sent}{escape(f["note"])}</span></div>'
-                  f'<a class="btn ghost" href="/history?q={escape(f["company"])}">Follow up<span class="sr"> with {escape(f["company"])}</span></a></li>')
+                  f'<a class="btn ghost" href="/applications?tab=sent&q={escape(f["company"])}">Follow up<span class="sr"> with {escape(f["company"])}</span></a></li>')
     fup = (f'<article class="wc wfu"><h3>Follow-ups due <span class="cnt">{len(fu)}</span></h3><ul>{items}</ul></article>' if fu else "")
     return (f'<article class="wc wafter"><h3>After you apply</h3><p class="sub">Where your sent applications are. Click or tap one to see them.</p>'
             f'<div class="atiles">{tiles}</div></article>{fup}')
@@ -191,7 +191,7 @@ def _today(tl: list[dict], now: datetime) -> str:
         elif st == "ready_to_review":
             act = f'<a class="ea" href="/review/{escape(ref)}">Check and send</a>'
         elif st == "submitted":
-            act = '<a class="ea" href="/history">View</a>'
+            act = '<a class="ea" href="/applications?tab=sent">View</a>'
         elif st == "run":
             act = '<a class="ea" href="#" data-chip-link="new">Show new</a>'
         else:
@@ -212,7 +212,7 @@ def _week(week: dict | None, tl: list[dict], now: datetime) -> str:
 
 def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | None = None, ov: dict | None = None,
          needs: list[dict] | None = None, tl: list[dict] | None = None, max_years: int = 0, name: str = "",
-         giveup_attempts: int = 4, week: dict | None = None, progress: dict | None = None) -> str:
+         giveup_attempts: int = 4, week: dict | None = None, progress: dict | None = None, active: str = "/") -> str:
     counts = dict(counts or {})
     ov = ov or {}
     unconf = len(d.get("unconfirmed", []))
@@ -238,7 +238,7 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
         return (f'<button type="button" class="chip{" on" if k == "all" else ""}" data-chip="{k}" '
                 f'aria-pressed="{"true" if k == "all" else "false"}"{hide}>{t}{cnt}</button>')
     chips = (chip("all", "All", len(avail)) + chip("new", "New", n_new) + chip("intern", "Internships", n_int)
-             + f'<a class="chip fo" href="/rejected">Filtered out{f" <span class=n>{filtered}</span>" if filtered else ""}</a>'
+             + f'<a class="chip fo" href="/discover?view=filtered">Filtered out{f" <span class=n>{filtered}</span>" if filtered else ""}</a>'
              + '<button type="button" class="chip" id="openmore" aria-haspopup="dialog">More <span aria-hidden="true">&#9662;</span></button>')
     more_chips = "".join((chip("selected", "Picked", 0), chip("stretch", "Stretch", None), chip("maybe", "Maybe", n_maybe), chip("hidden", "Hidden", n_hidden)))
     scope = "".join(f'<button type="button" class="chip{" on" if k == "all" else ""}" data-scope="{k}" aria-pressed="{"true" if k == "all" else "false"}">{t}</button>'
@@ -259,7 +259,7 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
                 if gave else "")
     roles_html = "".join(_card(r, max_years) for r in rows + maybe_rows) + "".join(_card(r, max_years, hidden=True) for r in hidden_rows)
     fo_line = (f'<p class="foline">{filtered} {"role was" if filtered == 1 else "roles were"} filtered out because the title does not look like software. '
-               '<a href="/rejected">Review them</a></p>' if filtered else "")
+               '<a href="/discover?view=filtered">Review them</a></p>' if filtered else "")
     sort_sel = ('<label class="sortbox"><span>Sort:</span><select id="f-sort" aria-label="Sort roles"><option value="rank">Best fit first</option>'
                 '<option value="newest">Newest first</option><option value="company">Company A to Z</option></select></label>')
     body = (
@@ -305,12 +305,12 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
         '<option value="14">14 days</option><option value="30">30 days</option></select></label>'
         '<label class="chk"><input type="checkbox" id="f-flags"> Only roles with stretch flags</label>'
         '<label class="chk"><input type="checkbox" id="group"> Group by company</label>'
-        f'<p><a href="/unconfirmed">Location unconfirmed ({unconf})</a> · <a href="/manual">Manual-only companies</a></p>'
+        f'<p><a href="/discover?view=unconfirmed">Location unconfirmed ({unconf})</a> · <a href="/manual">Manual-only companies</a></p>'
         '<button type="button" class="primary js-close">Done</button></div></div>'
         '<div class="sheet" id="confirmsheet" hidden role="dialog" aria-label="Confirm"><div class="panel">'
         '<h2 id="c-head">Tailor &amp; apply</h2><ul id="c-list"></ul>'
         '<p>The Mac will tailor and fill these. Nothing is sent until you check it and type submit on each one.</p>'
         '<p class="btnrow"><button type="button" class="ghost js-close">Cancel</button> <button type="button" id="c-start" class="primary" data-busy="Starting...">Start</button></p>'
         '<p id="msg" role="status" class="mut"></p></div></div>')
-    return views.layout("Job board", body, csrf=csrf, active="/", counts=counts, roles=len(avail), page="board",
+    return views.layout("Job board", body, csrf=csrf, active=active, counts=counts, roles=len(avail), page="board",
                         scripts=("ui.js", "again.js", "signin.js", "formlink.js"))

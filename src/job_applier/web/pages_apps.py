@@ -1,5 +1,5 @@
 """The Applications page (was Queue) and the Needs-you page. One server-rendered body; static/apps.js swaps in a fresh
-copy of ``body`` (from /queue?fragment=1) every few seconds, so the markup has a single source."""
+copy of ``body`` (from /applications?fragment=1) every few seconds, so the markup has a single source."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def _after_row(a: dict) -> str:
     tone = {"applied": "g", "assessment": "b", "interview": "g", "offer": "gs"}.get(key, "g")
     sent = outcomes.short_date(a["submitted_at"])
     fu = f". Follow-up due {escape(outcomes.short_date(a['next_follow_up']))}" if a["next_follow_up"] else ""
-    return (f'<li><a class="card arow" href="/history?stage={key}">{avatar(a["company"])}<div class="ab"><span><b>{escape(a["company"])}</b>'
+    return (f'<li><a class="card arow" href="/applications?tab=sent&stage={key}">{avatar(a["company"])}<div class="ab"><span><b>{escape(a["company"])}</b>'
             f'<span class="mut"> · {escape(a["title"])}</span></span><span class="small mut">Sent {escape(sent)}{fu}</span></div>'
             f'<span class="schip s-{tone}">{escape(label)}</span><span class="chev" aria-hidden="true">&#8250;</span></a></li>')
 
@@ -98,14 +98,14 @@ def body(rows: list[dict], needs: list[dict], apps: list[dict]) -> str:
     if n_after:
         rej = sum(1 for a in apps if a["key"] in ("rejected", "ghosted"))
         wd = sum(1 for a in apps if a["key"] == "withdrawn")
-        foot = "".join(f'<a class="chip" href="/history?stage={k}">{t} <span class="n">{n}</span></a>' for k, t, n in
+        foot = "".join(f'<a class="chip" href="/applications?tab=sent&stage={k}">{t} <span class="n">{n}</span></a>' for k, t, n in
                        (("rejected", "Employer said no", rej), ("withdrawn", "Withdrawn", wd)) if n)
         out.append(f'<section class="asec" data-sec="after"><h2>After you apply <span class="cnt">{n_after}</span>'
-                   '<a class="seeall" href="/history">See all in History</a></h2>'
+                   '<a class="seeall" href="/applications?tab=sent">See all in Sent</a></h2>'
                    f'<ul class="cards">{"".join(_after_row(a) for a in after)}</ul>'
                    f'{f"<div class=chips>{foot}</div>" if foot else ""}</section>')
     elif apps:
-        out.append('<section class="asec" data-sec="after"><h2>After you apply <a class="seeall" href="/history">See all in History</a></h2>'
+        out.append('<section class="asec" data-sec="after"><h2>After you apply <a class="seeall" href="/applications?tab=sent">See all in Sent</a></h2>'
                    '<p class="mut">Nothing is waiting on an employer right now.</p></section>')
     return "".join(out)
 
@@ -118,7 +118,7 @@ def queue_page(rows: list[dict], needs: list[dict], apps: list[dict], *, csrf: s
     head = ('<h1 class="ph">Applications <span class="live"><i></i><small class="mut" id="liveat">Updates by itself</small></span></h1>'
             '<p class="mut pgsub">Everything you picked. What needs you comes first.</p>')
     return views.layout("Applications", f'{head}{note}{since}<div id="appsbody" aria-live="polite">{body(rows, needs, apps)}</div>',
-                        csrf=csrf, active="/queue", counts=counts, scripts=("ui.js", "again.js", "signin.js", "formlink.js", "apps.js"), page="apps")
+                        csrf=csrf, active="/applications", counts=counts, scripts=("ui.js", "again.js", "signin.js", "formlink.js", "apps.js"), page="apps")
 
 
 def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:

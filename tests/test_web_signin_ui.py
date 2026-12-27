@@ -77,7 +77,7 @@ class RenderTests(unittest.TestCase):
 class PageTests(KeychainRouteTests):
     def test_pages_render_the_kind_and_load_the_script(self):
         self.go()
-        for path in ("/needs", "/queue", "/"):
+        for path in ("/needs", "/applications", "/"):
             text = self.request("GET", path, cookie=self.token)[2].decode()
             self.assertIn("js-login", text, path)
             self.assertIn("signin.js", text, path)
@@ -102,7 +102,7 @@ class PageTests(KeychainRouteTests):
         with self.assertNoLogs("job_applier", level="DEBUG"):
             self.post(f"/api/needs/{self.ref}/save-login", {"email": EMAIL, "password": PW})
         wait_for(lambda: self.outcome == ["resumed"])
-        for path in ("/needs", "/queue", "/", f"/live/{self.ref}"):
+        for path in ("/needs", "/applications", "/", f"/live/{self.ref}"):
             self.assertNotIn(PW, self.request("GET", path, cookie=self.token)[2].decode(), path)
         self.assertNotIn(PW, (self.data / "web_audit.log").read_text())
 
@@ -117,7 +117,7 @@ class EvilHostPageTests(KeychainRouteTests):
 
     def test_evil_host_is_escaped_on_every_page(self):
         self.go()
-        for path in ("/needs", "/queue", "/", f"/live/{self.ref}"):
+        for path in ("/needs", "/applications", "/", f"/live/{self.ref}"):
             text = self.request("GET", path, cookie=self.token)[2].decode()
             self.assertNotIn("<script>alert", text, path)
             self.assertNotIn('"><img src=x', text, path)

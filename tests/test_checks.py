@@ -560,7 +560,7 @@ class SilentZeroTests(WebChecksBase):
         st, html = self.get("/nothing-here")
         self.assertEqual(st, 404)
         self.assertIn('href="/"', html)
-        self.assertIn("Back to the Board", html)
+        self.assertIn("Back to Home", html)  # the Board became Home at / (UI reorg); same URL
         st, hd, body = self.request("POST", "/api/checks/start", json_body={}, cookie=self.token)
         self.assertEqual(st, 403)
         self.assertIn("Reload", __import__("json").loads(body)["message"])
