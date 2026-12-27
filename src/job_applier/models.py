@@ -31,6 +31,15 @@ class AtsType(StrEnum):
     WORKDAY = "workday"
     SMARTRECRUITERS = "smartrecruiters"  # detected, no fetcher yet
     WORKABLE = "workable"  # detected, no fetcher yet
+    # Public JSON/HTML endpoints of large-employer systems (A117). Config keys are documented in each fetcher.
+    EIGHTFOLD = "eightfold"
+    ORACLE_HCM = "oracle_hcm"
+    PHENOM = "phenom"
+    ULTIPRO = "ultipro"
+    SUCCESSFACTORS = "successfactors"
+    DAYFORCE = "dayforce"
+    COLLAGE = "collage"
+    AMAZON = "amazon"
     OTHER_ATS = "other_ats"  # a known ATS host we do not support
     NONE = "none"  # company-hosted careers page, no ATS (JSON-LD / manual)
     UNKNOWN = "unknown"  # not checked yet, or detection failed
