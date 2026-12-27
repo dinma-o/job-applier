@@ -1,0 +1,19 @@
+{
+ "items": [
+  {
+   "Id": "40460",
+   "Title": "Firmware Engineer",
+   "Category": "Applied R&D",
+   "JobSchedule": "Full time",
+   "ExternalPostedStartDate": "2026-09-11T18:50:55+00:00",
+   "ExternalPostedEndDate": null,
+   "ExternalDescriptionStr": "<p>As an Early Career Firmware Engineer, you’ll be part of an agile Scrum team developing software that controls and monitors next‑generation optical network equipment. You’ll be writing firmware that runs on highly embedded CPUs within custom Nokia ASICs, directly enabling industry‑leading optical hardware.</p><p>&nbsp;</p><p>NILightPath</p>",
+   "ExternalResponsibilitiesStr": "<ul><li>Working as part of a scrum team to develop and test firmware features.</li><li>Collaborate on feature definition, coding, and testing.&nbsp;</li><li>Mentor interns and co-ops.&nbsp;</li></ul>",
+   "ExternalQualificationsStr": "<ul><li>Previous intern or co-op experience at Nokia or Infinera.</li><li>Bachelor's in Computer Engineering or equivalent.</li><li>Experienced with C and C+,+ and Python.</li><li>One or more areas of experience: &nbsp;Digital signal processing knowledge, Control Theory, Optical networks, Optical components, embedded cpu.&nbsp;</li><li>Agile development, including defining feature acceptance criteria, feature, and unit testing.&nbsp;<br>&nbsp;</li></ul>",
+   "PrimaryLocation": "Canada",
+   "PrimaryLocationCountry": "CA",
+   "WorkplaceType": "Hybrid"
+  }
+ ],
+ "count": 1
+}
