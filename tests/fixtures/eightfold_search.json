@@ -1,0 +1,78 @@
+{
+ "status": 200,
+ "data": {
+  "positions": [
+   {
+    "id": 563121777590669,
+    "displayJobId": "794441",
+    "name": "Cloud Native Test FW SW Developer",
+    "locations": [
+     "Ottawa,Ontario,Canada"
+    ],
+    "standardizedLocations": [
+     "Ottawa, ON, CA"
+    ],
+    "postedTs": 1795100124,
+    "department": "76 Product Development",
+    "creationTs": 1794333555,
+    "workLocationOption": "onsite",
+    "atsJobId": "794441",
+    "positionUrl": "/careers/job/563121777590669"
+   },
+   {
+    "id": 563121777569776,
+    "displayJobId": "794189",
+    "name": "SCU IMS Solution Architect",
+    "locations": [
+     "Mississauga,Ontario,Canada",
+     "Toronto,Ontario,Canada"
+    ],
+    "standardizedLocations": [
+     "Mississauga, ON, CA",
+     "Toronto, ON, CA"
+    ],
+    "postedTs": 1796135589,
+    "department": "82 Service Delivery",
+    "creationTs": 1793938279,
+    "workLocationOption": "onsite",
+    "atsJobId": "794189",
+    "positionUrl": "/careers/job/563121777569776"
+   },
+   {
+    "id": 687240025888,
+    "displayJobId": "76805",
+    "name": "Développeur(euse) Logiciel C++ / Software Developer C++",
+    "locations": [
+     "Brossard, Quebec, CAN, J4Z 0N5"
+    ],
+    "standardizedLocations": [
+     "Brossard, QC, CA"
+    ],
+    "postedTs": 1793719100,
+    "department": "Research & Development Engineering",
+    "creationTs": 1793288633,
+    "workLocationOption": "onsite",
+    "atsJobId": "76805",
+    "positionUrl": "/careers/job/687240025888"
+   },
+   {
+    "id": 1970393557050377,
+    "displayJobId": "200064590",
+    "name": "Software Engineer II",
+    "locations": [
+     "Canada, British Columbia, Vancouver"
+    ],
+    "standardizedLocations": [
+     "Vancouver, BC, CA"
+    ],
+    "postedTs": 1796235437,
+    "department": "Software Engineering",
+    "creationTs": 1793243993,
+    "workLocationOption": "onsite",
+    "atsJobId": "200064590",
+    "positionUrl": "/careers/job/1970393557050377"
+   }
+  ],
+  "count": 4
+ }
+}

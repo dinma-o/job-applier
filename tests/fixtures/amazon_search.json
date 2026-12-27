@@ -1,0 +1,47 @@
+{
+ "error": null,
+ "hits": 2,
+ "jobs": [
+  {
+   "id": "013dc96e-6a57-480b-8731-3b0f015a7bdf",
+   "id_icims": "10589122",
+   "title": "Software Dev Engineer",
+   "job_path": "/en/jobs/10589122/software-dev-engineer",
+   "job_category": "Software Development",
+   "job_schedule_type": "full-time",
+   "normalized_location": "Toronto, Ontario, CAN",
+   "locations": [
+    "{\"normalizedStateName\":\"Ontario\",\"normalizedCountryCode\":\"CAN\",\"city\":\"Toronto\",\"countryIso3a\":\"CAN\",\"countryIso2a\":\"CA\",\"locationNonStemming\":\"Canada, ON, Toronto\",\"coordinates\":\"43.64869,-79.38544\",\"normalizedCountyName\":\"Toronto\",\"type\":\"ONSITE\",\"normalizedCountryName\":\"Canada\",\"normalizedLocation\":\"Toronto, Ontario, CAN\",\"location\":\"CA, ON, Toronto\",\"region\":\"ON\",\"buildingCodeList\":[\"YYZ18\"],\"normalizedCityName\":\"Toronto\"}"
+   ],
+   "posted_date": "November 11, 2026",
+   "url_next_step": "https://account.amazon.jobs/jobs/10589122/apply",
+   "country_code": "CAN",
+   "city": "Toronto",
+   "state": "ON",
+   "description": "Are you passionate about innovation? Do you want to solve real customer problems through innovative technology? Do you enjoy working on scalable projects in a collaborative team environment? Do you want to see your solutions directly impact millions of customers worldwide? At Amazon, we hire the best minds in technology to innovate and build on behalf of our customers. Customer obsession is part o",
+   "basic_qualifications": "- Currently has, or is in the process of obtaining a Bachelor's degree or above in Computer Science, Computer Engineering, Electrical Engineering, or related STEM field<br/>- Demonstrated experience with at least one programming language such as C, C++, Python, Rust, or Java<br/>- Demonstrated exper",
+   "preferred_qualifications": "- Previous technical internship(s) or demonstrated project experience in systems software, hardware-adjacent development, or ML infrastructure<br/>- Experience with one or more of the following: compi"
+  },
+  {
+   "id": "9363de8e-9baf-409a-8a88-837b2addfe93",
+   "id_icims": "10583004",
+   "title": "Software Development Engineer, Early Career - 2027 (CAN)",
+   "job_path": "/en/jobs/10583004/software-development-engineer-early-career-2027-can",
+   "job_category": "Software Development",
+   "job_schedule_type": "full-time",
+   "normalized_location": "Vancouver, British Columbia, CAN",
+   "locations": [
+    "{\"normalizedStateName\":\"British Columbia\",\"normalizedCountryCode\":\"CAN\",\"city\":\"Vancouver\",\"countryIso3a\":\"CAN\",\"countryIso2a\":\"CA\",\"locationNonStemming\":\"Canada, BC, Vancouver\",\"coordinates\":\"49.26038,-123.11336\",\"normalizedCountyName\":\"Metro Vancouver\",\"type\":\"ONSITE\",\"normalizedCountryName\":\"Canada\",\"normalizedLocation\":\"Vancouver, British Columbia, CAN\",\"location\":\"CA, BC, Vancouver\",\"region\":\"BC\",\"buildingCodeList\":[\"YVR20\"],\"normalizedCityName\":\"Vancouver\"}",
+    "{\"normalizedStateName\":\"Ontario\",\"normalizedCountryCode\":\"CAN\",\"city\":\"Toronto\",\"countryIso3a\":\"CAN\",\"countryIso2a\":\"CA\",\"locationNonStemming\":\"Canada, ON, Toronto\",\"coordinates\":\"43.64869,-79.38544\",\"normalizedCountyName\":\"Toronto\",\"type\":\"ONSITE\",\"normalizedCountryName\":\"Canada\",\"normalizedLocation\":\"Toronto, Ontario, CAN\",\"location\":\"CA, ON, Toronto\",\"region\":\"ON\",\"buildingCodeList\":[\"YYZ18\"],\"normalizedCityName\":\"Toronto\"}"
+   ],
+   "posted_date": "October 19, 2026",
+   "url_next_step": "https://account.amazon.jobs/jobs/10583004/apply",
+   "country_code": "CAN",
+   "city": "Vancouver",
+   "state": "BC",
+   "description": "There’s a universe of opportunity at Amazon.<br/><br/>At Amazon, your career doesn’t follow a straight line. It accelerates, twists, and challenges you in ways you never expected. From the moment you join, you’re part of something big: building products or services that reach millions and shaping how people live, work, and connect every day. This is where your ideas turn into real impact.<br/><br/",
+   "basic_qualifications": "- Are 18 years of age or older<br/>- Experience with at least one general-purpose programming language such as Java, Python, C++, C#, Go, Rust, or TypeScript<br/>- Experience with data structure implementation, basic algorithm development, and/or object-oriented design principles<br/>- Experience us",
+   "preferred_qualifications": "- Experience from previous technical internship(s) or demonstrated project experience<br/>- Experience with one or more of the following: AI tools for development productivity, Cloud platforms (prefer"
+  }
+ ]
+}
