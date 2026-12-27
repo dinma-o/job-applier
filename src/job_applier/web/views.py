@@ -383,13 +383,14 @@ def _gave_reason(attempts: int) -> str:
     return f"Couldn't confirm in {attempts} tries"
 
 
-def unconfirmed_page(d: dict, *, csrf: str, counts: dict | None = None) -> str:
+def unconfirmed_page(d: dict, *, csrf: str, counts: dict | None = None, filtered: int = 0) -> str:
+    from . import pages_board
     items = d.get("unconfirmed", [])
     li = "".join(f'<li class="card"><span class="co">{escape(r["company"])}</span><b>{escape(r["title"])}</b>'
                  f'<span class="mut">{escape(r["location"])}</span></li>' for r in items)
-    return layout("Location unconfirmed", f'<h1 class="ph">Location unconfirmed <small>{len(items)}</small></h1>'
+    return layout("Location unconfirmed", f'<div class="dhead">{pages_board.switch(filtered, active="")}</div><h1 class="ph">Location unconfirmed <small>{len(items)}</small></h1>'
                   f'<p class="mut">Not counted on the board until the place is confirmed. Read only.</p><ul class="cards">{li}</ul>',
-                  csrf=csrf, active="/unconfirmed", counts=counts)
+                  csrf=csrf, active="/unconfirmed", counts=counts, styles=("discover.css",))
 
 
 def _span(minutes: float) -> str:
