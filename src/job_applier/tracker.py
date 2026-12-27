@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import date as _date
 from datetime import datetime, timedelta, timezone
 
+from .app_events import list_events, record_event
 from .db import Database
 from .models import AppStatus, Application, Criteria, JobState, Stage
 
@@ -33,6 +34,7 @@ def mark_applied(
     resume_version: str = "",
     notes: str = "",
     followup_days: int = 7,
+    source: str = "auto",
 ) -> Application:
     state = db.get_job(job_id)
     if state is None:
@@ -69,6 +71,9 @@ def mark_applied(
             notes=notes,
         )
     db.upsert_application(app)
+    if not existing or not list_events(db, job_id):
+        record_event(db, job_id, app.status.value, from_status=existing.status.value if existing else None,
+                     source=source, note=notes)
     db.set_stage(job_id, Stage.APPLIED, filter_reason=state.filter_reason)
     return app
 
@@ -81,10 +86,12 @@ def update_status(
     next_action: str | None = None,
     next_action_date: str | None = None,
     notes: str | None = None,
+    source: str = "manual",
 ) -> Application:
     app = db.get_application(application_id)
     if app is None:
         raise ValueError(f"unknown application: {application_id}")
+    before = app.status
     if next_action_date:
         _parse_date(next_action_date)
     app = replace(
@@ -95,6 +102,8 @@ def update_status(
         notes=app.notes if notes is None else notes,
     )
     db.upsert_application(app)
+    if status != before:
+        record_event(db, application_id, status.value, from_status=before.value, source=source)
     return app
 
 

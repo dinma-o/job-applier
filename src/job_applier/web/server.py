@@ -713,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(409, {"ok": False, "message": "This job is not waiting for you anymore. Reload the page."}, self.cookie)
                 from .. import tracker
                 from ..models import QueueStatus
-                tracker.mark_applied(db, jid, notes="marked applied by hand from Needs you")
+                tracker.mark_applied(db, jid, notes="marked applied by hand from Needs you", source="web")
                 if db.get_queue(jid) is not None:
                     db.set_queue(jid, QueueStatus.SKIPPED, detail="you applied by hand")
                 if db.get_selection(jid) is not None:
