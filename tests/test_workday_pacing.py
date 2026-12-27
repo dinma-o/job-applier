@@ -189,7 +189,7 @@ class FirstRequestTests(unittest.TestCase):
         jobs = WorkdayFetcher().fetch(company(), http, search_terms=["x"])
         self.assertEqual(len(jobs), 20)
         self.assertTrue(jobs.partial)
-        self.assertLessEqual(len(http.calls), 4)
+        self.assertLessEqual(len(http.calls), 13)  # 1 good page + 4 attempts x (1 + 2 pacer retries)
 
 
 class DetailTests(unittest.TestCase):
