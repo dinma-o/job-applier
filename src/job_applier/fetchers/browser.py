@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
 from ..models import AtsType, Company, Job, LinkStatus, Remote, browser_mode
 from ..net import HttpClient, HttpError
-from ..textutil import clean_title, html_to_text, infer_remote, normalize_whitespace
+from ..textutil import clean_title, html_to_text, infer_remote, is_junk_title, normalize_whitespace
 from . import hints as _hints
 from ._common import TOKEN_RE, as_str
 from .base import FetchError, FetchResult, malformed_partial
@@ -188,7 +188,7 @@ def jobs_from_links(company: Company, anchors: list[dict[str, str]], page_url: s
 
 def _make_job(company: Company, title: str, url: str, ident: str, location: str, posted: str) -> Job | None:
     title = clean_title(title)[:200]
-    if not title:
+    if not title or is_junk_title(title):  # nav text, "Showing 1 location", "Applied R&D (288)", a bare city: not a job
         return None
     source_id = ident or hashlib.sha1(f"{urldefrag(url)[0]}|{title}".encode()).hexdigest()[:16]
     return Job(
