@@ -1,4 +1,4 @@
-"""A110: a hand-off whose browser page is gone (the app was restarted) is 'interrupted': one plain line, Start again
+"""A110: a hand-off whose browser page is gone (the app was restarted) is 'interrupted': one plain line, Resume
 and Skip, never the dead live-view page. Fake workers only: no Playwright, no network, nothing is submitted."""
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ class InterruptedTests(ReviewBase):
         w2.start()
         self.assertTrue(wait_for(lambda: self.db.get_selection(j.job_id)["status"] == "interrupted"))
         row = self.db.get_selection(j.job_id)
-        self.assertEqual(row["message"], "The form closed when the app restarted. Start it again to pick up where it left off.")
+        self.assertEqual(row["message"], "The form closed when the app restarted. Resume to pick up where it left off.")
         self.assertEqual(handoff.list_waiting(self.data), [])  # the stale wait no longer claims a page
         self.assertEqual(folder_files, sorted(p.name for p in __import__("job_applier.packet.export", fromlist=["x"]).job_folder(self.settings, j, "Acme").iterdir()))
         self.assertTrue(review.load_plan_checked(self.settings, j.job_id).fills)  # answers kept
@@ -62,7 +62,7 @@ class InterruptedTests(ReviewBase):
         text = data.decode()
         self.assertEqual(st, 200)
         self.assertIn("The form closed when the app restarted", text)
-        self.assertIn("Start again", text)
+        self.assertIn("Resume", text)
         self.assertIn("Skip this job", text)
         for dead in DEAD:
             self.assertNotIn(dead, text)
@@ -73,12 +73,12 @@ class InterruptedTests(ReviewBase):
     def test_needs_you_without_reconcile_is_also_never_the_dead_page(self):
         j = self.stranded()  # still needs_you, nothing parked, a stale wait row
         text = self.live(j)[2].decode()
-        self.assertIn("Start again", text)
+        self.assertIn("Resume", text)
         self.assertNotIn("typebox", text)
         needs = self.request("GET", "/needs", cookie=self.token)[2].decode()
-        self.assertIn("Start again", needs)
+        self.assertIn("Resume", needs)
         q = self.request("GET", "/queue", cookie=self.token)[2].decode()
-        self.assertIn("Start again", q)
+        self.assertIn("Resume", q)
 
     def test_old_queue_row_without_a_form_offers_the_posting_not_start_again_first(self):
         j = self.add_job("Embedded")
@@ -124,7 +124,7 @@ class InterruptedTests(ReviewBase):
         st, out = self.api("/api/continue", {"ref": board.job_ref(j.job_id)}, self.token, self.csrf)
         self.assertEqual(st, 409)
         self.assertTrue(out.get("reopen"))
-        self.assertIn("Start it again", out["message"])
+        self.assertIn("Resume to pick up", out["message"])
 
     def test_live_page_swaps_when_its_page_disappears_while_open(self):
         j = self.stranded()
@@ -141,7 +141,7 @@ class InterruptedTests(ReviewBase):
         self.assertEqual(self.request("GET", f"/api/live/{ref}/frame", cookie=self.token)[0], 409)
         state = json.loads(self.request("GET", f"/api/review/{ref}/state", cookie=self.token)[2])
         self.assertTrue(state["reopen"])
-        self.assertIn("Start it again", state["line"])
+        self.assertIn("Resume to pick up", state["line"])
         js = self.request("GET", "/static/live.js", cookie=self.token)[2].decode()
         self.assertIn("lost.hidden = false", js)
 
@@ -152,7 +152,7 @@ class InterruptedTests(ReviewBase):
         self.db.conn.commit()
         text = self.live(j)[2].decode()
         self.assertIn("This posting has closed", text)
-        self.assertNotIn("Start again", text)
+        self.assertNotIn("Resume", text)
         self.assertNotIn("Acme: Business", self.request("GET", "/needs", cookie=self.token)[2].decode())
         self.assertEqual(self.db.get_selection(j.job_id)["status"], "skipped")
         st, out = self.api(f"/api/review/{board.job_ref(j.job_id)}/reopen", {}, self.token, self.csrf)

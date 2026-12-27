@@ -1543,6 +1543,7 @@ def _apply_one(ctx: Context, state, i: int, n: int, *, unattended: bool, llm, ap
             login=_login_config(ctx), handoff=hand,
             browser_ctx=getattr(hooks, "browser_ctx", None), park=getattr(hooks, "park", None),
             escalate=getattr(hooks, "escalate", None), cover_path=str(cover_path or ""),
+            skip_complete=bool(getattr(hooks, "reopen", False)),  # resuming: steps the account already holds are not refilled
         )
     except Exception as e:  # noqa: BLE001 - Playwright, timeouts, OS errors: park it and go on
         print(f"  failed: {_short_error(e)}")

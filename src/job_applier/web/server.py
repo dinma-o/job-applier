@@ -17,7 +17,7 @@ from .. import bulk_add, checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
-from . import auth, board, formlink, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
+from . import answers as answers_mod, auth, board, formlink, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
 
 log = logging.getLogger("job_applier.web")
 
@@ -311,6 +311,12 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 db.close()
             return self._json(200, {"rows": rows}, self.cookie)
+        if path == "/api/needs":
+            db = app.db()
+            try:
+                return self._json(200, {"rows": self._needs(db)}, self.cookie)
+            finally:
+                db.close()
         if path == "/api/status":
             db = app.db()
             try:
@@ -429,8 +435,10 @@ class Handler(BaseHTTPRequestHandler):
                     return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, "", False, csrf=csrf, counts=cn))
                 words = (plain.plain_reason(row["reason"], company, "", row["page_kind"], row.get("host", "")) if row
                          else (plain.fix_pronoun(self._sel_message(db, jid), company) or f"{plain.clean_company(company)} needs you"))
+                fields = self._open_fields(jid) if row else []
                 return page(views.live_page(m.group(1), plain.clean_company(company), st.job.title, words, True, csrf=csrf, counts=cn,
-                                            needs_kind=row["reason"] if row else "", host=row.get("host", "") if row else ""))
+                                            needs_kind=row["reason"] if row else "", host=row.get("host", "") if row else "",
+                                            fields=fields, progress=answers_mod.progress(handoff.load_steps(jid, app.data_dir))))
             m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/state", path)
             if m:  # what a sign-in step waits for now (the page polls this after "Save login")
                 st = board.resolve_ref(db, m.group(1))
@@ -510,6 +518,12 @@ class Handler(BaseHTTPRequestHandler):
             out.append(w)
         return out
 
+    def _open_fields(self, job_id: str) -> list[dict]:
+        """The open questions of a waiting hand-off, as the app shows them (no selectors)."""
+        worker = self.app.worker
+        hand = worker.waiting.get(job_id) if worker is not None else None  # type: ignore[attr-defined]
+        return answers_mod.public_fields(list(getattr(hand, "fields", None) or [])) if hand is not None else []
+
     @staticmethod
     def _posting_url(st) -> str:
         from .. import dashboard
@@ -524,15 +538,20 @@ class Handler(BaseHTTPRequestHandler):
             st = db.get_job(job_id)
             if st is None or job_id in seen or not st.is_open:  # a closed posting is never work for the owner
                 return
+            extra.setdefault("progress", answers_mod.progress(handoff.load_steps(job_id, self.app.data_dir)))
             seen[job_id] = {"ref": board.job_ref(job_id), "company": plain.clean_company(self._company_name(db, st)),
                             "title": st.job.title, "text": text, **extra}
 
         for w in self._live_waiting(db):
             hst = db.get_job(w["id"])
             hname = (self._company_name(db, hst) if hst else "") or w["company"]
-            add(w["id"], plain.plain_reason(w["reason"], hname, "", w["page_kind"], w.get("host", "")), waiting=True,
-                reason=w["reason"], waited=w["minutes_waiting"], expires=w["minutes_left"],
-                needs_kind=w["reason"], host=w.get("host", ""))
+            fields = self._open_fields(w["id"])
+            words = plain.plain_reason(w["reason"], hname, "", w["page_kind"], w.get("host", ""))
+            if fields:
+                words = f"{len(fields)} question{'' if len(fields) == 1 else 's'} only you can answer"
+            add(w["id"], words, waiting=True, reason=w["reason"], waited=w["minutes_waiting"], expires=w["minutes_left"],
+                needs_kind=w["reason"], host=w.get("host", ""), fields=fields,
+                progress=answers_mod.progress(handoff.load_steps(w["id"], self.app.data_dir)))
         for r in db.list_selections(["needs_you", "interrupted"]):
             st = db.get_job(r["job_id"])
             name = self._company_name(db, st) if st else ""
@@ -570,6 +589,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, res["jpeg"], "image/jpeg", cookie=self.cookie)
         if res.get("gone"):
             return self._json(409, {"error": "not waiting"}, self.cookie)
+        if res.get("hidden"):
+            return self._json(503, {"error": "hidden"}, self.cookie)
         return self._json(503, {"error": "busy"}, self.cookie)
 
     def _review_page(self, db: Database, ref: str, counts: dict) -> None:
@@ -676,6 +697,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/review/([0-9a-f]{8})/(submit|hold|skip|recheck|reopen)", path)
             if m:
                 return self._review_post(db, m.group(1), m.group(2), body)
+            m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/(answers|heartbeat)", path)
+            if m:
+                return self._answers_post(db, m.group(1), m.group(2), body)
             m = re.fullmatch(r"/api/needs/([0-9a-f]{8})/(save-login|create-account)", path)
             if m:
                 return self._account_post(db, m.group(1), m.group(2), body)
@@ -946,6 +970,38 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"ok": False, "message": "Your link is saved. " + plain.scrub(res.get("message", ""), 240)}, self.cookie)
         return self._json(200, {"ok": True, "message": "Trying again from your link…"}, self.cookie)
 
+    def _answers_post(self, db: Database, ref: str, action: str, body: dict) -> None:
+        """answers: the owner's answers to the open questions of a waiting job (A116). They are checked against the
+        questions the page really has, remembered if asked, and given to the browser flow, which fills them into the
+        page and goes on. heartbeat: the owner is on the hand-off page, so the wait is kept open."""
+        app, dev = self.app, self.dev
+        st = board.resolve_ref(db, ref)
+        if st is None:
+            return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
+        jid = st.job.job_id
+        worker = app.worker
+        if action == "heartbeat":
+            alive = handoff.heartbeat(jid, app.data_dir, minutes=app.settings.handoff.wait_minutes)
+            return self._json(200, {"ok": True, "waiting": alive}, self.cookie)
+        hand = worker.waiting.get(jid) if worker is not None else None  # type: ignore[attr-defined]
+        if hand is None or not any(w["id"] == jid for w in self._live_waiting(db)):
+            return self._json(409, {"ok": False, "message": "This job is not waiting for answers right now. Reload the page."}, self.cookie)
+        fields = list(getattr(hand, "fields", None) or [])
+        if not fields:
+            return self._json(409, {"ok": False, "message": "There is nothing to answer here. Use Continue."}, self.cookie)
+        clean, keep, err = answers_mod.validate(fields, body)
+        if err:
+            return self._json(400, {"ok": False, "message": err}, self.cookie)
+        saved = 0
+        try:
+            saved = answers_mod.remember(app.settings, self._company_name(db, st), jid, fields, clean, keep)
+        except Exception as e:  # noqa: BLE001 - a bank that cannot be written never loses the answers
+            log.warning("answers: could not remember: %s", type(e).__name__)
+        hand.answers = clean
+        handoff.signal_resume(jid, app.data_dir)
+        app.audit.write(dev.id, "answers", ref)  # the job only, never the answers
+        return self._json(200, {"ok": True, "n": len(clean), "remembered": saved, "message": "Sent. Filling them in."}, self.cookie)
+
     def _account_post(self, db: Database, ref: str, action: str, body: dict) -> None:
         """Keychain sign-in steps of a waiting job (A112). save-login: {email, password} for the host the job waits at.
         create-account: {confirm: true} to "Create an account on <host>?". The host comes from the waiting job, never
@@ -1017,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
         parked = worker.has_parked(jid)  # type: ignore[attr-defined]
         lost = board.needs_reopen(key, worker, jid) and key in board.HANDOFF_STATES
         if lost and action in ("reopen", "skip"):
-            pass  # a hand-off with no page: Start again (the worker refuses a closed posting in words), or Skip it (A110)
+            pass  # a hand-off with no page: Resume (the worker refuses a closed posting in words), or Skip it (A110)
         elif not (key == "ready_to_review" or (key == "needs_you" and parked) or (action not in ("submit", "recheck") and key == "held")):
             if action == "submit":
                 app.audit.write(dev.id, "submit_refused", ref + ":not_waiting")

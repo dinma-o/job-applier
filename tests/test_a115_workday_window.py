@@ -146,9 +146,10 @@ class WindowTests(unittest.TestCase):
     def test_offscreen_and_visible(self):
         k = browser_launch.launch_kwargs(offscreen=True)
         self.assertFalse(k["headless"])
-        self.assertIn("--window-position=-32000,-32000", k["args"])
+        self.assertIn("--disable-renderer-backgrounding", k["args"])  # A116: minimized, not parked off screen
+        self.assertNotIn("--window-position=-32000,-32000", k["args"])
         browser_launch.configure("offscreen")
-        self.assertIn("--window-position=-32000,-32000", browser_launch.launch_kwargs()["args"])
+        self.assertIn("--disable-renderer-backgrounding", browser_launch.launch_kwargs()["args"])
         browser_launch.configure("visible")
         self.assertEqual(browser_launch.launch_kwargs(), {"headless": False})
 

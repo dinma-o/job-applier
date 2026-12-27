@@ -1,0 +1,24 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Apply</title></head><body>
+<div id="s1"><h3>Application Questions</h3>
+<div><label for="given">Given Name *</label><input id="given" name="given" value="Sam" required></div>
+<div><label for="sal">What is your target salary range? *</label>
+<button type="button" id="sal" aria-haspopup="listbox" aria-required="true" value="">Select One</button>
+<ul role="listbox" id="menu" style="display:none"><li role="option">$60,000 - $70,000</li><li role="option">$70,000 - $80,000</li></ul></div>
+<div><label for="bg">Would you be willing to complete a background security check? *</label><input type="checkbox" id="bg" name="bg" required></div>
+<div id="errs"></div>
+<button type="button" data-automation-id="pageFooterNextButton" id="next">Save and Continue</button></div>
+<div id="s2" style="display:none"><h3>Review</h3><label for="a1">Note one</label><input id="a1"><label for="a2">Note two</label><input id="a2"><label for="a3">Note three</label><input id="a3"><button type="button" id="sub">Submit</button></div>
+<script>
+var sal=document.getElementById('sal'),menu=document.getElementById('menu');
+document.addEventListener('keydown',function(e){if(e.key==='Escape')menu.style.display='none';});
+sal.onclick=function(){menu.style.display=menu.style.display==='none'?'block':'none';};
+Array.prototype.forEach.call(menu.children,function(li){li.onclick=function(){sal.textContent=li.textContent;sal.value=li.textContent;menu.style.display='none';};});
+document.getElementById('next').onclick=function(){
+  var e=[];
+  if(!sal.value)e.push('Error-What is your target salary range?');
+  if(!document.getElementById('bg').checked)e.push('Error-Would you be willing to complete a background security check?');
+  document.getElementById('errs').innerHTML=e.map(function(x){return '<div>'+x+'</div>';}).join('');
+  if(!e.length){document.getElementById('s1').style.display='none';document.getElementById('s2').style.display='block';}
+};
+if(location.search.indexOf('done=1')>=0){sal.textContent='$60,000 - $70,000';sal.value=sal.textContent;document.getElementById('bg').checked=true;}
+</script></body></html>

@@ -45,7 +45,7 @@ def action_buttons(r: dict, *, full: bool) -> str:
     k = board.needs_kind(r)
     ref = escape(r["ref"])
     if k["kind"] == "stopped":
-        out = f'<button type="button" class="primary js-again" data-ref="{ref}">Start again</button>'
+        out = f'<button type="button" class="primary js-again" data-ref="{ref}">Resume</button>'
         return out + (f' <button type="button" class="ghost js-skipjob" data-ref="{ref}">Skip</button>' if full else "")
     if k["kind"] == "noform":
         return noform_buttons(ref, r.get("url") or "", full=full)
@@ -70,7 +70,8 @@ def needs_row(r: dict, *, full: bool = False) -> str:
             f'data-name="{escape(r["company"])}" data-change="{escape(change)}"><div class="ntxt"><div class="nhead"><b>{escape(r["company"])}</b>'
             f'<span class="nrole">{escape(r["title"])}</span><span class="kchip">{escape(k["chip"])}</span>'
             f'<span class="mut small">{waited}</span><span class="chgtag small" hidden><i></i>New since <span class="chgat"></span></span></div>'
-            f'<div class="nline">{escape(r["text"])}</div></div>'
+            f'<div class="nline">{escape(r["text"])}</div>'
+            + (f'<div class="small mut pprog">{escape(r["progress"]["line"])}</div>' if r.get("progress") else "") + '</div>'
             f'<div class="nact">{action_buttons(r, full=full)}</div><span class="mut small" data-again-msg role="status"></span></div>')
 
 

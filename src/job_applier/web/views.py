@@ -290,7 +290,7 @@ _APPLY = {"direct": "Direct link to this posting", "general": "Company careers p
 
 
 def _again_btn(r: dict) -> str:
-    return f'<button type="button" class="primary js-again" data-ref="{escape(r["ref"])}">Start again</button>'
+    return f'<button type="button" class="primary js-again" data-ref="{escape(r["ref"])}">Resume</button>'
 
 
 def _card(r: dict, max_years: int = 0, hidden: bool = False) -> str:
@@ -471,12 +471,12 @@ def review_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> s
 
 
 def _lost_buttons(ref_e: str, kind: str, url: str, skip_label: str) -> str:
-    """No page: Start again is the one main button. When the tool never found a form (a re-run fails the same way)
-    the main action is the posting itself; Start again is then only a quiet option (A110)."""
+    """No page: Resume is the one main button. When the tool never found a form (a re-run fails the same way)
+    the main action is the posting itself; Resume is then only a quiet option (A110)."""
     if kind == "noform":
         from .pages_board import noform_buttons
         return noform_buttons(ref_e, url, full=True, again=True)
-    return (f'<button type="button" class="primary js-again" data-ref="{ref_e}">Start again</button> '
+    return (f'<button type="button" class="primary js-again" data-ref="{ref_e}">Resume</button> '
             f'<button type="button" class="ghost js-skipjob" data-ref="{ref_e}">{skip_label}</button>')
 
 
@@ -489,7 +489,8 @@ def _again_block(ref_e: str, line: str, *, hidden: bool = False, kind: str = "lo
 
 def live_page(ref: str, company: str, title: str, reason: str, interactive: bool, *, csrf: str,
               counts: dict | None = None, lost: bool = False, closed: bool = False, viewonly: bool = False,
-              kind: str = "lost", url: str = "", needs_kind: str = "", host: str = "") -> str:
+              kind: str = "lost", url: str = "", needs_kind: str = "", host: str = "",
+              fields: list | None = None, progress: dict | None = None) -> str:
     ref_e = escape(ref)
     if closed:
         body = (f'<h1>{escape(company)}</h1><p>{escape(title)}</p><p class="warn">This posting has closed, so there is nothing to start again. It was removed from your lists.</p>'
@@ -514,8 +515,12 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
         act = (f'<div class="nlist"><div class="nrow k-signin needact" data-ref="{ref_e}"><div class="ntxt"><div class="nline">{escape(reason)}</div></div>'
                f'<div class="nact">{action_buttons({"ref": ref, "needs_kind": needs_kind, "host": host, "reason": needs_kind, "text": reason, "waiting": True}, full=False)}</div>'
                '<span class="mut small" data-again-msg role="status"></span></div></div>')
-    body = (f'<h1>{escape(company)}</h1><p class="reason"><b>{escape(reason)}</b></p>{act}'
-            '<p class="mut">Tap the page where you would click (a checkbox, a field), type below, then press Continue.</p>'
+    from .pages_answers import answers_block, steps_block
+    fields = fields or []
+    top = (answers_block(ref, company, fields) if fields else "") + steps_block(progress or {})
+    hint = ('<p class="mut">Tap the page where you would click (a checkbox, a field), type below, then press Continue.</p>')
+    body = (f'<h1>{escape(company)}</h1>' + ('' if fields else f'<p class="reason"><b>{escape(reason)}</b></p>') + f'{act}{top}'
+            + ('<details class="seepage" id="seepage"><summary>See the page</summary>' if fields else '') + hint +
             f'<div id="live" class="livebox" data-ref="{ref_e}"><div class="frame"><img id="frame" alt="The browser page on the Mac" width="390" height="260"></div>'
             '<p id="framestatus" class="mut small" role="status">Loading the page...</p>'
             '<div class="typerow"><input id="typebox" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" '
@@ -524,8 +529,10 @@ def live_page(ref: str, company: str, title: str, reason: str, interactive: bool
             f'<div class="keys">{keys}</div>'
             '<p class="btnrow"><button type="button" class="js-signal primary" data-act="continue" data-ref="' + ref_e + '">Continue</button> '
             f'<button type="button" class="ghost js-signal" data-act="skip" data-ref="{ref_e}">Skip this job</button></p>'
-            '<p id="msg" role="status"></p></div>' + _again_block(ref_e, review_mod.LOST_LINE, hidden=True) + '<p><a href="/needs">Back</a></p>')
-    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts, scripts=("ui.js", "again.js", "signin.js", "live.js"))
+            '<p id="msg" role="status"></p></div>' + ('</details>' if fields else '')
+            + _again_block(ref_e, review_mod.LOST_LINE, hidden=True) + '<p><a href="/needs">Back</a></p>')
+    return layout("Live view", body, csrf=csrf, active="/needs", counts=counts,
+                  scripts=("ui.js", "again.js", "signin.js", "live.js", "answers.js"))
 
 
 def review_detail_page(ref: str, company: str, title: str, view: dict, *, status: str, message: str, can_act: bool,

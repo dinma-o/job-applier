@@ -750,3 +750,18 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
 .dismissed{flex:1 1 100%;margin:4px 0;display:flex;gap:8px;align-items:center;font-weight:600}
 .sec .nrow .nmore>summary{color:#17161A;border-color:#17161A}
 @media (max-width:899px){.nmore{display:block}.nmore>summary{width:100%;justify-content:center;box-sizing:border-box}.nmorebox{flex-direction:column}.nmorebox button{width:100%}}
+
+/* A116: answer the open questions in the app */
+.answers{max-width:40rem;margin:.6rem 0 1rem}
+.answers .ansh{margin:.2rem 0}.answers .ansq{margin:.1rem 0 .8rem}
+.answers fieldset.q{border:1px solid var(--line);border-radius:18px;padding:.7rem .9rem;margin:.6rem 0;background:var(--panel)}
+.answers legend{font-weight:600;padding:0;margin:0 0 .4rem;float:left;width:100%}.answers legend+*{clear:both}
+.answers .qc select,.answers .qc input[type=text],.answers .qc textarea{width:100%;min-height:44px;box-sizing:border-box}
+.answers .opt{display:flex;gap:.5rem;align-items:center;min-height:44px}
+.answers .rem{display:flex;gap:.5rem;align-items:center;min-height:36px;color:var(--mut)}
+.seepage{margin:1rem 0}.seepage summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-weight:600}
+.wprog{margin:.6rem 0}.wsteps{display:flex;flex-wrap:wrap;gap:.35rem;list-style:none;padding:0;margin:.3rem 0}
+.wsteps li{font-size:.8rem;padding:.2rem .6rem;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
+.wsteps li.st-done{background:#d9f2df;color:#14532d;border-color:transparent}
+.wsteps li.st-current{background:#ffe9a8;color:#5c4400;border-color:transparent;font-weight:600}
+.pprog{margin:.2rem 0 0}

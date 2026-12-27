@@ -207,7 +207,7 @@ def needs_reopen(status: str, worker, job_id: str) -> bool:
 
 def lost_kind(db: Database, job_id: str, status: str) -> str:
     """Why a hand-off has no page: "noform" when the tool never found a form (a re-run would fail the same way, so
-    the owner is sent to the posting), else "lost" (a page that was open and is gone: Start again)."""
+    the owner is sent to the posting), else "lost" (a page that was open and is gone: Resume)."""
     q = db.get_queue(job_id)
     sel = db.get_selection(job_id)
     if q is not None and q["status"] == "needs_human" and q["reason"] == "no_form" and (sel is None or sel["status"] == "needs_you"):
@@ -282,7 +282,7 @@ def needs_kind(r: dict) -> dict:
     text, reason = r.get("text", ""), (r.get("reason") or "").lower()
     if r.get("lost"):
         return ({"kind": "noform", "chip": "No form found", "action": "Open the posting"} if r.get("kind") == "noform"
-                else {"kind": "stopped", "chip": "Stopped", "action": "Start again"})
+                else {"kind": "stopped", "chip": "Stopped", "action": "Resume"})
     nk = (r.get("needs_kind") or "").lower()
     if nk in ("sign_in_needed", "sign_in_failed"):
         return {"kind": "signin", "chip": "Sign in", "action": "Save login", "form": nk}

@@ -136,7 +136,7 @@ def plain_reason(reason: str, company: str, message: str = "", page_kind: str = 
         return f"Captcha on {c}"
     if r == "consent":
         return f"Tick the consent boxes at {c}"
-    if r == "needs_input":
+    if r in ("needs_input", "form_errors"):
         n = question_count(message)
         if n == 1:
             return "1 question only you can answer"

@@ -22,7 +22,7 @@ from typing import Callable
 from .. import browser_launch
 from . import combobox
 from .extract_js import extract_script
-from .fields import FillPlan, FormField, FormSnapshot, parse_snapshot
+from .fields import FieldFill, FillPlan, FormField, FormSnapshot, parse_snapshot
 from .fill_js import fill_script
 from .handoff import HANDOFF_REASONS, Handoff
 
@@ -2039,6 +2039,7 @@ def run_application(
     park: Callable[[Parked], str | None] | None = None,
     escalate: Callable[[], object] | None = None,
     cover_path: str = "",
+    skip_complete: bool = False,
 ) -> BrowserResult:
     """Drive a (possibly multi-step, possibly gated) application up to the submit decision.
 
@@ -2070,14 +2071,21 @@ def run_application(
             raise NeedsHuman(classify_assist(message), message)
     def _attempt(ctx_, can_escalate: bool, own_page: bool, acc_: Summary) -> BrowserResult:
         try:
-            return _drive(ctx_, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc_,
+            res_ = _drive(ctx_, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc_,
                           unattended, cover_note, profile_city, login, profile_location, handoff, park=park,
-                          own_page=own_page, can_escalate=can_escalate, cover_path=cover_path)
+                          own_page=own_page, can_escalate=can_escalate, cover_path=cover_path, skip_complete=skip_complete)
+            log.info("attempt ended: status=%s reason=%s", res_.status, res_.reason or "-")
+            return res_
         except NeedsHuman as nh:
             acc_.notes.append(str(nh))
+            log.info("attempt ended: needs_human reason=%s", nh.reason)  # the reason only, never the message's values
             return BrowserResult("needs_human", acc_, None, nh.reason)
         except _Escalate:
+            log.info("attempt ended: bot wall in the hidden browser; retrying minimized")
             return BrowserResult("needs_human", acc_, None, "captcha")
+        except BaseException as e:
+            log.info("attempt ended: %s", type(e).__name__)
+            raise
 
     if browser_ctx is not None:
         before = list(browser_ctx.pages)
@@ -2085,6 +2093,12 @@ def run_application(
         try:
             res = _attempt(ctx_now, escalate is not None, True, acc)
             if _wants_escalation(res) and escalate is not None:
+                for pg in list(ctx_now.pages):  # this attempt's own page must not count as "another job's page" below
+                    if pg not in before and pg not in acc.held_pages:
+                        try:
+                            pg.close()
+                        except Exception:  # noqa: BLE001
+                            pass
                 new_ctx = escalate()  # the worker's own context, relaunched with an off-screen window
                 if new_ctx is not None:
                     ctx_now, before = new_ctx, list(new_ctx.pages)
@@ -2103,6 +2117,8 @@ def run_application(
     can_escalate = browser_launch.can_escalate(kwargs) and unattended and not headless
     with _sync_playwright()() as pw:
         ctx = pw.chromium.launch_persistent_context(str(profile_dir), **kwargs)
+        if browser_launch.needs_minimize(kwargs):
+            browser_launch.hide_window(ctx)
         try:
             res = _attempt(ctx, can_escalate, False, acc)
         finally:
@@ -2110,7 +2126,10 @@ def run_application(
         if can_escalate and _wants_escalation(res):
             acc = Summary(url=url)
             acc.notes.append("a bot wall showed in the hidden browser; retried once in an off-screen window")
-            ctx = pw.chromium.launch_persistent_context(str(profile_dir), **browser_launch.launch_kwargs(offscreen=True))
+            kw2 = browser_launch.launch_kwargs(offscreen=True)
+            prev = browser_launch.frontmost_app()
+            ctx = pw.chromium.launch_persistent_context(str(profile_dir), **kw2)
+            browser_launch.hide_window(ctx, prev)
             try:
                 res = _attempt(ctx, False, False, acc)
             finally:
@@ -2135,23 +2154,152 @@ def open_context(profile_dir: Path, headless: bool = False, offscreen: bool = Fa
     profile_dir.mkdir(parents=True, exist_ok=True)
     pw = _sync_playwright()().start()
     try:
-        return pw, pw.chromium.launch_persistent_context(
-            str(profile_dir), **browser_launch.launch_kwargs(offscreen=offscreen, force_hidden=headless))
+        kw = browser_launch.launch_kwargs(offscreen=offscreen, force_hidden=headless)
+        prev = browser_launch.frontmost_app() if browser_launch.needs_minimize(kw) else ""
+        ctx = pw.chromium.launch_persistent_context(str(profile_dir), **kw)
+        if browser_launch.needs_minimize(kw):
+            browser_launch.hide_window(ctx, prev)
+        return pw, ctx
     except Exception:
         pw.stop()
         raise
 
 
+# ---------------------------------------------------------------- questions for the owner, answered in the app (A116)
+
+_LEGAL_LABEL = re.compile(
+    r"background|criminal|reference check|consent|\bagree|terms|privacy|artificial intelligence|\bAI\b|"
+    r"authori[sz]|certify|acknowledg|declar|attest|disclos|accurate|legal|permission", re.I)
+MAX_OWNER_OPTIONS = 80
+
+
+def _norm_label(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split())
+
+
+def is_consent_label(label: str, kind: str = "") -> bool:
+    """A consent, legal or agreement item: the owner answers it, the tool never pre-selects it, and it is not
+    remembered unless the owner asks."""
+    return kind == "checkbox" or bool(_LEGAL_LABEL.search(label or ""))
+
+
+def _owner_kind(f: FormField) -> str:
+    if f.kind in ("select", "combobox"):
+        if sorted(_norm_label(o) for o in f.options) == ["no", "yes"]:
+            return "radio"  # a Yes/No dropdown is shown as two Yes/No choices
+        return "select" if f.options else "text"  # a search-as-you-type box with no list is typed into
+    if f.kind in ("radio", "checkbox", "textarea"):
+        return f.kind
+    return "text"
+
+
+def collect_open_fields(frame, snapshot: FormSnapshot, uploaded: set[str] | None = None,
+                        errors: list[str] | None = None) -> list[dict]:
+    """The questions still open on this step, as plain data for the app: the required fields that are empty plus
+    any field the site's own error list names. Each has id, label, kind (select | radio | checkbox | text |
+    textarea), options, searchable, consent, remember (the default of the "remember" box). No selectors, no values."""
+    empty = {_norm_label(x) for x in _required_empty(frame, snapshot, uploaded)}
+    err_text = _norm_label(" ".join(errors or []))
+    picked: list[FormField] = []
+    seen: set[str] = set()
+    for f in snapshot.fields:
+        label = f.label or f.name
+        key = _norm_label(label)
+        if not key or key in seen or f.kind == "file":
+            continue
+        if key in empty or (err_text and len(key) >= 8 and key[:60] in err_text):
+            seen.add(key)
+            picked.append(f)
+    for f in picked:  # a dropdown whose list was not read on this snapshot: open it once and read it
+        if f.kind == "combobox" and not f.options:
+            try:
+                combobox.populate_options(frame, FormSnapshot(page_url=snapshot.page_url, fields=[f]))
+            except Exception:  # noqa: BLE001
+                pass
+    out = []
+    for i, f in enumerate(picked, 1):
+        label = f.label or f.name
+        kind = _owner_kind(f)
+        consent = is_consent_label(label, f.kind)
+        out.append({"id": f"q{i}", "label": label[:300], "kind": kind, "ftype": f.kind,
+                    "options": [o[:160] for o in f.options[:MAX_OWNER_OPTIONS]] if kind in ("select", "radio") else
+                               ([f.options[0][:160]] if kind == "checkbox" and f.options else []),
+                    "searchable": bool(f.searchable), "required": bool(f.required), "consent": consent,
+                    "remember": not consent})
+    return out
+
+
+def fill_owner_answers(page, frame, snapshot: FormSnapshot, wanted: list[tuple[str, str]],
+                       profile_city: str = "", profile_location: str = "") -> list[str]:
+    """Put the owner's answers into the real page with the same code the tool's own answers use: the fill script
+    for text, select, radio and checkbox, then the combobox picker (Workday prompts). ``wanted`` is (label, value);
+    a checkbox is ticked with "yes". Returns the labels that could not be set (labels only, never values)."""
+    by_label = {_norm_label(f.label or f.name): f for f in snapshot.fields}
+    fills, failed = [], []
+    for label, value in wanted:
+        f = by_label.get(_norm_label(label))
+        if f is None:
+            failed.append(label)
+        else:
+            fills.append(FieldFill(f.selector, f.kind, f.label or f.name, value, "answer_bank"))
+    if not fills:
+        return failed
+    plan = FillPlan(job_id="", page_url=snapshot.page_url, fills=fills)
+    try:
+        rows = frame.evaluate(fill_script(plan, alert=False))
+    except Exception:  # noqa: BLE001
+        rows = []
+    missing = {r.get("field") for r in rows if isinstance(r, dict) and r.get("status") == "NOT FOUND"} if isinstance(rows, list) else set()
+    for i, f in enumerate(plan.fills):
+        if f.label in missing and f.kind in _TEXTISH and _not_fillable(frame, f.selector):
+            plan.fills[i] = dataclasses.replace(f, kind="combobox")  # a "text" box that is really a custom dropdown
+        elif f.label in missing and f.kind not in ("combobox",):
+            failed.append(f.label)
+    _, combo_failed = combobox.fill_comboboxes(frame, plan, profile_city, profile_location)
+    failed += [c.split(" [")[0] for c in combo_failed]
+    return failed
+
+
+_STEPS_JS = r"""
+(function () {
+  function last(n) {
+    var lines = String(n.innerText || n.textContent || "").split(/\n+/).map(function (x) { return x.trim(); }).filter(Boolean);
+    return lines.length ? lines[lines.length - 1].slice(0, 60) : "";
+  }
+  var out = {steps: [], heading: ""};
+  var items = document.querySelectorAll('[data-automation-id="progressBar"] li, ol[data-automation-id^="progressBar"] > li');
+  items.forEach(function (li) {
+    var id = (li.getAttribute("data-automation-id") || "") + " " + (li.className || "");
+    var state = /Completed/i.test(id) ? "done" : /Active/i.test(id) ? "current" : "todo";
+    var name = last(li);
+    if (name) out.steps.push({name: name, state: state});
+  });
+  var h = document.querySelector('h2, h1, h3');
+  if (h) out.heading = String(h.innerText || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  return out;
+})()
+"""
+
+
+def read_progress(page) -> dict:
+    """The application's own progress bar (Workday), else just the page heading: {steps: [{name, state}], heading}."""
+    try:
+        data = page.evaluate(_STEPS_JS)
+        return data if isinstance(data, dict) else {"steps": [], "heading": ""}
+    except Exception:  # noqa: BLE001 - a page mid-navigation has no progress yet
+        return {"steps": [], "heading": ""}
+
+
 def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, headless, learn, ask, acc, unattended, cover_note: str = "",
            profile_city: str = "", login: LoginConfig | None = None, profile_location: str = "",
            handoff: Handoff | None = None, park=None, own_page: bool = False, can_escalate: bool = False,
-           cover_path: str = "") -> BrowserResult:
+           cover_path: str = "", skip_complete: bool = False) -> BrowserResult:
     blocked = headless and not unattended  # hidden attended run: cannot ask anyone; unattended asks via NeedsHuman
     page = ctx.new_page() if own_page else (ctx.pages[0] if ctx.pages else ctx.new_page())
     page.on("dialog", lambda d: d.dismiss())  # the fill script ends with an alert
     hand = handoff if unattended else None
 
-    def _wait(message: str, reason: str | None = None) -> None:
+    def _wait(message: str, reason: str | None = None, fields: list | None = None) -> None:
         """Unattended: at a human step keep the page open and wait (hand-off); otherwise, or on expiry/skip, park it."""
         reason = reason or classify_assist(message)
         if can_escalate and reason == "captcha":
@@ -2161,13 +2309,60 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         if hand is None or why not in HANDOFF_REASONS:
             raise NeedsHuman(park, message)
         hand.page, hand.message, hand.host = page, message, _host_of(page.url)  # the web worker serves this page's live view while we wait
+        hand.fields, hand.answers = list(fields or []), None  # the questions the app shows as real controls (A116)
+        log.info("step: parked on %s for the owner (%d open question(s))", why, len(hand.fields))
         try:
             got = hand.wait(why, lambda: _handoff_cleared(page, why, acc), page_kind=_wall_kind(page))
         finally:
             hand.page = None
+            hand.fields = []
+        log.info("step: the owner's hand-off ended: %s", got)
         if got in ("expired", "skipped"):
             acc.notes.append(f"hand-off {got}: {message[:160]}")
             raise NeedsHuman(park, message)
+
+    def park_owner(message: str, frame, snapshot, errors=()) -> None:
+        """A step only the owner can finish. With the web hand-off the page stays open, the open questions go to the
+        app as structured fields, and the owner's answers are filled into this same page when they come back."""
+        if hand is None:
+            ask(message)
+            return
+        fields = collect_open_fields(frame, snapshot, set(acc.uploaded), list(errors))
+        log.info("owner questions: %s", [(f["label"][:50], f["kind"], len(f["options"])) for f in fields])  # labels and counts only
+        _wait(message, None, fields)
+        answers, hand.answers = hand.answers, None
+        if not answers:
+            return
+        now = _locate_form(page)
+        if now is None:
+            return
+        wanted = []
+        for f in fields:
+            v = answers.get(f["id"])
+            if v is True:
+                v = "yes"
+            if isinstance(v, str) and v.strip():
+                wanted.append((f["label"], v))
+        failed = fill_owner_answers(page, now[0], now[1], wanted, profile_city, profile_location)
+        log.info("owner answers: filled %d of %d; not set: %s", len(wanted) - len(failed), len(wanted), [x[:50] for x in failed])
+        if failed:
+            acc.notes.append("could not set from the app: " + "; ".join(failed))
+        _settle(page, 2000)
+
+    def note_step(sig_: tuple) -> None:
+        """Log the step the form is on and keep the progress the pages show (labels only)."""
+        prog = read_progress(page)
+        steps = prog["steps"] or ([{"name": prog["heading"], "state": "current"}] if prog["heading"] else [])
+        cur = next((x["name"] for x in steps if x["state"] == "current"), "")
+        total = len(steps)
+        log.info("step: %s (%s of %s)", cur or "?", next((i + 1 for i, x in enumerate(steps) if x["state"] == "current"), "?"), total or "?")
+        if hand is not None and steps:
+            hand.steps = steps
+            try:
+                from .handoff import save_steps
+                save_steps(hand.job_id, steps, cur, total, hand.data_dir)
+            except Exception:  # noqa: BLE001 - progress is a nicety
+                pass
 
     def human_step(message: str, reason: str) -> None:
         """A step only the owner can do, with an explicit reason (account creation: captcha, verify)."""
@@ -2224,7 +2419,9 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
     assists = 0
     entry_clicks = 0
     hosted_tried: set[str] = set()
-    for _step in range(MAX_STEPS * 2):
+    budget = MAX_STEPS * 2  # an owner hand-off that comes back to the same step does not use it up
+    while budget > 0:
+        budget -= 1
         _dismiss_consent(page, rounds=1)  # a banner can show up on any step
         if _login_wall(page):
             from urllib.parse import urlsplit
@@ -2348,16 +2545,30 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         frame, snapshot = found
         sig = _signature(snapshot)
         if sig == prev_sig:  # Next did not move us on: validation errors, usually
-            if blocked or assists >= MAX_ASSISTS:
+            if blocked or (assists >= MAX_ASSISTS and hand is None):  # never give up on a page the owner can still fix
                 acc.notes.append("could not get past a step (check the highlighted errors)")
                 return BrowserResult("held", acc, last[2] if last else None)
             assists += 1
             errs = _page_errors(page)
-            ask("The form did not advance. Fix the highlighted errors in the browser window"
-                + (": " + " | ".join(errs) if errs else "."))
+            log.info("step: the form did not advance; %d site error(s); parking again", len(errs))
+            if hand is not None:
+                budget += 1
+            park_owner("The form did not advance. Fix the highlighted errors in the browser window"
+                       + (": " + " | ".join(errs) if errs else "."), frame, snapshot, errs)
             _settle(page)
             _click_next(page)
             _settle(page)
+            continue
+        note_step(sig)
+        if skip_complete and any(f.required for f in snapshot.fields) and _find_next(page) is not None \
+                and not _required_empty(frame, snapshot, set(acc.uploaded)) and not _page_errors(page):
+            # resuming: this step already holds every required answer (saved in the account); leave it as it is
+            log.info("step: already complete, moving on without refilling")
+            acc.notes.append("a step already complete was skipped on resume")
+            prev_sig = sig
+            if _click_next(page):
+                _wait_step_change(page, sig)
+            _settle(page, 10000)
             continue
         notes_before = len(acc.notes)
         # a resume already attached on an earlier step is not attached again (a resume-first step's box can stay on the page)
@@ -2367,13 +2578,24 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
         nxt = _find_next(page, resume_only)
         if nxt is None:
             return _finish(page, frame, snapshot, plan, acc, approve, hold, learn, screenshot_path, unattended, park)
-        if (acc.required_empty or acc.captcha) and not blocked and assists < MAX_ASSISTS:
+        if (acc.required_empty or acc.captcha) and not blocked and (assists < MAX_ASSISTS or hand is not None):
             assists += 1
             todo = ", ".join(acc.required_empty) or "the CAPTCHA"
             fresh = acc.notes[notes_before:]  # this step's notes only
             why = " Details: " + " | ".join(fresh[-2:]) if fresh else ""
-            ask(f"This step still needs you: {todo}. Complete it in the browser window.{why}")
+            park_owner(f"This step still needs you: {todo}. Complete it in the browser window.{why}", frame, snapshot,
+                       _page_errors(page))
             now = _locate_form(page)
+            while hand is not None and now is not None and _signature(now[1]) == sig:
+                # Continue was pressed but required answers are still empty: park again on this page with exactly those
+                left = _required_empty(now[0], now[1], set(acc.uploaded))
+                if not left:
+                    break
+                log.info("step: Continue pressed with %d required answer(s) still open; parking again", len(left))
+                budget += 1
+                park_owner(f"This step still needs you: {', '.join(left)}. Complete it in the browser window.",
+                           now[0], now[1], _page_errors(page))
+                now = _locate_form(page)
             if now is None or _signature(now[1]) != sig:
                 _learn(learn, frame, snapshot, plan)
                 prev_sig = None
@@ -2390,6 +2612,7 @@ def _drive(ctx, url, make_plan, resume_pdf, screenshot_path, approve, hold, head
             ask("I could not click the Next button. Click it yourself in the browser window.")
             prev_sig = None
         _settle(page, 10000)
+    log.info("attempt ended: gave up after %d steps", MAX_STEPS)
     acc.notes.append(f"gave up after {MAX_STEPS} steps; finish by hand")
     return BrowserResult("held", acc, last[2] if last else None)
 

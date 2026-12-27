@@ -15,7 +15,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -26,7 +26,8 @@ POLL_SECONDS = 2.0
 # Keychain sign-in kinds (A112). Each is a needs-you "kind" the UI shows; the queue still files them as login/consent.
 SIGN_IN_KINDS = frozenset({"sign_in_needed", "sign_in_failed"})
 ACCOUNT_KINDS = frozenset({"create_account_confirm", "consent_boxes", "email_code"})
-HANDOFF_REASONS = frozenset({"login", "captcha", "consent", "needs_input", "verify"}) | SIGN_IN_KINDS | ACCOUNT_KINDS  # human steps worth waiting for; verify = emailed link/code (D44 reversed)
+HANDOFF_REASONS = frozenset({"login", "captcha", "consent", "needs_input", "form_errors", "verify"}) | SIGN_IN_KINDS | ACCOUNT_KINDS  # human steps worth waiting for; verify = emailed link/code (D44 reversed); form_errors = the site rejected the step (A116)
+EXTEND_CAP_HOURS = 6  # a heartbeat never keeps one wait open longer than this in total
 STATUSES = ("waiting", "resumed", "expired", "skipped")
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -137,6 +138,53 @@ def allow_account(job_id: str, data_dir: Path | str | None = None, *, vault=None
     return row["host"]
 
 
+def heartbeat(job_id: str, data_dir: Path | str | None = None, minutes: float = 30.0, now: datetime | None = None) -> bool:
+    """The owner is on the hand-off page: push the expiry of the job's waiting row to ``minutes`` from now (never
+    earlier than it was, never past EXTEND_CAP_HOURS after the wait began). True if a waiting row was extended."""
+    now = now or _utcnow()
+    conn = _connect(data_dir)
+    try:
+        row = conn.execute("SELECT id, started_at, expires_at FROM handoff WHERE job_id = ? AND status = 'waiting' "
+                           "ORDER BY id DESC LIMIT 1", (job_id,)).fetchone()
+        if row is None:
+            return False
+        cur = datetime.fromisoformat(row["expires_at"])
+        cap = datetime.fromisoformat(row["started_at"]) + timedelta(hours=EXTEND_CAP_HOURS)
+        new = min(max(cur, now + timedelta(minutes=minutes)), max(cap, cur))
+        if new > cur:
+            conn.execute("UPDATE handoff SET expires_at = ? WHERE id = ?", (_iso(new), row["id"]))
+            conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def _steps_path(data_dir, job_id: str) -> Path:
+    return _dir(data_dir) / f"{_safe(job_id)}.steps.json"
+
+
+def save_steps(job_id: str, steps: list[dict], current: str = "", total: int = 0, data_dir: Path | str | None = None) -> None:
+    """The application's progress for the pages: [{name, state: done|current|todo}]. Names are page headings (labels), never values."""
+    import json
+    clean = [{"name": str(s.get("name", ""))[:60], "state": s.get("state") if s.get("state") in ("done", "current", "todo") else "todo"}
+             for s in steps[:40]]
+    p = _steps_path(data_dir, job_id)
+    p.write_text(json.dumps({"steps": clean, "current": str(current)[:60], "total": int(total or len(clean))}), encoding="utf-8")
+    try:
+        p.chmod(0o600)
+    except OSError:
+        pass
+
+
+def load_steps(job_id: str, data_dir: Path | str | None = None) -> dict:
+    import json
+    try:
+        d = json.loads(_steps_path(data_dir, job_id).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("steps"), list) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def expire_waiting(job_ids: list[str], data_dir: Path | str | None = None) -> int:
     """End 'waiting' rows whose browser page no longer exists (the app that held it was restarted). Returns how many."""
     if not job_ids:
@@ -167,6 +215,14 @@ def list_waiting(data_dir: Path | str | None = None, now: datetime | None = None
     finally:
         conn.close()
     return out
+
+
+def _row_expiry(conn, row_id: int, fallback: datetime) -> datetime:
+    try:
+        r = conn.execute("SELECT expires_at FROM handoff WHERE id = ?", (row_id,)).fetchone()
+        return datetime.fromisoformat(r["expires_at"]) if r else fallback
+    except Exception:  # noqa: BLE001
+        return fallback
 
 
 def _consume(path: Path) -> bool:
@@ -217,6 +273,10 @@ class Handoff:
     page: object = None  # set by the browser while a wait is open (web app live view)
     host: str = ""  # exact employer host of a sign-in / account step (never an email or password)
     message: str = ""  # the internal text of the step; for the log and the plain-words mapping only
+    fields: list = field(default_factory=list)  # the questions still open on the page: id, label, kind, options... (A116)
+    answers: dict | None = None  # the owner's answers from the app, {field id: text or True}; the browser fills them in
+    skip_learn: set = field(default_factory=set)  # normalised labels the owner chose not to remember
+    steps: list = field(default_factory=list)  # [{name, state}] the application's progress
 
     def wait(self, reason: str, check: Callable[[], bool], *, page_kind: str = "") -> str:
         """Block until ``check()`` is true (cleared), a signal arrives (resumed/skipped) or time runs out (expired).
@@ -234,7 +294,7 @@ class Handoff:
             (self.job_id, self.company, reason, page_kind, _iso(start), _iso(expires), self.host))
         conn.commit()
         row = cur.lastrowid
-        caf = _caffeinate(self.wait_minutes * 60 + 60, self.runner)
+        caf = _caffeinate(max(self.wait_minutes * 60 + 60, EXTEND_CAP_HOURS * 3600), self.runner)
         outcome, final = "skipped", "skipped"  # what an interrupt records
         try:
             if self.notify is not None:
@@ -255,6 +315,7 @@ class Handoff:
                         break
                 except Exception:  # noqa: BLE001 - a page mid-navigation is "not yet"
                     pass
+                expires = _row_expiry(conn, row, expires)  # a heartbeat from the hand-off page may have extended it
                 if self.now() >= expires:
                     outcome = final = "expired"
                     break

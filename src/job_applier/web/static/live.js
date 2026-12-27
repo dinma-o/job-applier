@@ -7,7 +7,7 @@
   var csrf = meta ? meta.content : "";
   var img = document.getElementById("frame"), status = document.getElementById("framestatus");
   var box = document.getElementById("typebox"), msg = document.getElementById("msg");
-  var inflight = false, over = false, timer = null;
+  var inflight = false, over = false, timer = null, hiddenAt = 0;
 
   function post(path, body) {
     return fetch(path, {method: "POST", credentials: "same-origin",
@@ -16,7 +16,7 @@
   }
   function say(t) { if (msg) msg.textContent = t; }
 
-  /* The page is gone (the app restarted, or it closed): swap to the one-line "Start again" state, no reload. */
+  /* The page is gone (the app restarted, or it closed): swap to the one-line "Resume" state, no reload. */
   function gone() {
     fetch("/api/review/" + ref + "/state", {credentials: "same-origin", cache: "no-store"}).then(function (r) { return r.ok ? r.json() : {}; }).then(function (j) {
       var lost = document.getElementById("lost"), line = document.getElementById("lostline");
@@ -47,9 +47,15 @@
         });
       }
       if (r.status === 409) { over = true; status.textContent = ""; gone(); return; }
+      if (r.status === 503) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (j && j.error === "hidden") { status.textContent = "The page is hidden on the Mac, so there is no picture. Use the questions above."; hiddenAt = Date.now(); }
+          else status.textContent = "Waiting for the Mac...";
+        });
+      }
       status.textContent = "Waiting for the Mac...";
     }).catch(function () { status.textContent = "Cannot reach the Mac."; })
-      .then(function () { inflight = false; if (!over) timer = setTimeout(tick, 700); });
+      .then(function () { inflight = false; if (!over) timer = setTimeout(tick, hiddenAt && Date.now() - hiddenAt < 6000 ? 5000 : 700); });
   }
   function soon() { if (timer) clearTimeout(timer); timer = setTimeout(tick, 350); }
 
@@ -75,5 +81,8 @@
     if (!(t instanceof HTMLElement) || !t.classList.contains("js-key")) return;
     post("/api/live/" + ref + "/key", {key: t.dataset.key}).then(function (j) { if (j.http !== 200) say(j.message || "Not sent."); soon(); });
   });
-  tick();
+  /* Under "See the page" the picture is only fetched while the section is open. */
+  var see = document.getElementById("seepage");
+  if (see) { see.addEventListener("toggle", function () { if (see.open) tick(); }); if (see.open) tick(); }
+  else tick();
 })();

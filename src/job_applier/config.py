@@ -214,8 +214,8 @@ class AutoSettings:
 class ApplySettings:
     """How the browser behaves while filling and reading pages."""
 
-    # hidden: new headless Chromium, retried once in an off-screen window on a bot wall or CAPTCHA;
-    # offscreen: a window parked far off screen; visible: a normal window (the old behaviour)
+    # hidden: new headless Chromium, retried once in a minimized headed window on a bot wall or CAPTCHA;
+    # minimized (alias offscreen): always a headed window, minimized at once; visible: a normal window (the old behaviour)
     browser_window: str = "hidden"
 
 

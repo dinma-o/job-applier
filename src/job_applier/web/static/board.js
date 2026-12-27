@@ -53,7 +53,7 @@
     var s = el("span", "st st-" + key, LABEL[key] || key.replace(/_/g, " ")); cell.appendChild(s);
     if (msg && key !== "new") cell.appendChild(el("small", "msg", msg));
     var li = cell.closest ? cell.closest("li.job") : null;
-    if (key === "interrupted" && li) { var b = el("button", "primary js-again", "Start again"); b.type = "button"; b.dataset.ref = li.dataset.ref; cell.appendChild(b); }
+    if (key === "interrupted" && li) { var b = el("button", "primary js-again", "Resume"); b.type = "button"; b.dataset.ref = li.dataset.ref; cell.appendChild(b); }
   }
 
   function avatar(company) {

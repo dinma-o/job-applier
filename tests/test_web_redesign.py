@@ -73,7 +73,7 @@ class BoardHelpersTests(unittest.TestCase):
         self.assertEqual(board.needs_kind({"text": "3 questions only you can answer"})["action"], "Answer 3 questions")
         self.assertEqual(board.needs_kind({"text": "Create your Acme account", "reason": "login"})["action"], "Create account")
         self.assertEqual(board.needs_kind({"text": "Sign in to Acme", "reason": "login"})["action"], "Sign in")
-        self.assertEqual(board.needs_kind({"text": "x", "lost": True, "kind": "lost"})["action"], "Start again")
+        self.assertEqual(board.needs_kind({"text": "x", "lost": True, "kind": "lost"})["action"], "Resume")
         nf = board.needs_kind({"text": "x", "lost": True, "kind": "noform"})
         self.assertEqual((nf["chip"], nf["action"]), ("No form found", "Open the posting"))
 

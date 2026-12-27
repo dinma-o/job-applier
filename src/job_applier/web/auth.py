@@ -272,7 +272,7 @@ def clear_cookie_header(*, secure: bool) -> str:
 _ACTIONS = frozenset({"pair", "pair_fail", "pair_locked", "select", "select_forced", "unselect", "start", "continue", "marked_applied", "save_login", "create_account", "skip", "submit",
                       "hold", "revoke", "cancel", "live_click", "live_type", "live_key", "check_start", "check_stop",
                       "check_fixlink", "check_exit", "recheck", "revoke_all", "stage",
-                      "submit_refused", "reopen", "hide", "unhide", "rescue", "rescue_undo", "lead_dismiss", "company_add", "company_add_bulk", "company_add_bulk_undo", "rule_add", "rule_undo", "form_link", "dismiss", "dismiss_undo"})
+                      "submit_refused", "reopen", "hide", "unhide", "rescue", "rescue_undo", "lead_dismiss", "company_add", "company_add_bulk", "company_add_bulk_undo", "rule_add", "rule_undo", "form_link", "dismiss", "dismiss_undo", "answers"})
 _SAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 

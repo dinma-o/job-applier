@@ -48,7 +48,7 @@ LIVE_KINDS = frozenset({"frame", "click", "type", "key"})
 def reconcile_interrupted(db: Database, data_dir, keep: frozenset | set = frozenset()) -> list[str]:
     """A job waiting at a hand-off (needs_you) whose browser page is gone, because the app that held it was restarted,
     becomes 'interrupted' with a plain message. Nothing is deleted: the packet, tailored resume and answers stay, and
-    "Start again" re-fills from them. ``keep`` = jobs whose page really is open right now. Returns the job ids."""
+    "Resume" re-fills from them. ``keep`` = jobs whose page really is open right now. Returns the job ids."""
     moved = []
     for row in db.list_selections(["needs_you"]):
         if row["job_id"] not in keep:
@@ -125,6 +125,7 @@ class Worker:
         self.plan_hashes: dict[str, str] = {}  # job_id -> hash of the plan the review page showed the owner
         self.reloaded: set[str] = set()  # jobs whose form was reopened and re-filled: the owner must review again
         self.frames: dict[str, tuple[float, bytes]] = {}
+        self.frames_dead: dict[str, float] = {}  # job_id -> when a screenshot of its (minimized) page last failed
         self.db: Database | None = None
         self._stopping = False
         self._alerted: set[str] = set()
@@ -414,7 +415,18 @@ class Worker:
             return {"ok": False, "gone": True, "message": "This job is not waiting at a step right now."}
         k, a = cmd.kind, cmd.args
         if k == "frame":
-            data = page.screenshot(type="jpeg", quality=FRAME_QUALITY, scale="css", timeout=5000)
+            dead = self.frames_dead.get(cmd.job_id)
+            if dead is not None and time.monotonic() - dead < 60:  # a minimized window draws nothing: do not stall the worker
+                return {"ok": False, "hidden": True, "message": "The page is hidden on the Mac, so there is no picture."}
+            try:
+                data = page.screenshot(type="jpeg", quality=FRAME_QUALITY, scale="css", timeout=2500 if self.frames_dead else 5000)
+            except Exception:  # noqa: BLE001
+                from .. import browser_launch
+                if browser_launch.get_mode() in ("minimized", "offscreen") or getattr(self.backend, "minimized", False):
+                    self.frames_dead[cmd.job_id] = time.monotonic()
+                    return {"ok": False, "hidden": True, "message": "The page is hidden on the Mac, so there is no picture."}
+                raise
+            self.frames_dead.pop(cmd.job_id, None)
             self.frames[cmd.job_id] = (time.monotonic(), data)
             return {"ok": True, "jpeg": data}
         if k == "click":
@@ -541,7 +553,7 @@ class Worker:
         if jid not in self.reopen:
             self.reopen.append(jid)
         self.commands.put("start")
-        return {"ok": True, "message": "Starting it again. The form will be re-filled from your saved answers; review it again and type submit again."}
+        return {"ok": True, "message": "Resuming it. The form will be re-filled from your saved answers; review it again and type submit again."}
 
     def _refresh(self, jid: str) -> dict:
         """Refresh and re-check: re-read the parked page and make it the new baseline, telling the owner what moved."""
@@ -631,6 +643,8 @@ class RealBackend:
     are only touched here). It reuses the existing CLI steps (``cli._apply_one``), so a fill is the same as
     `autoapply --unattended` and a reopen-and-submit refills through the same `reuse=True` path as `./run review`."""
 
+    minimized = False  # the shared context was relaunched headed and minimized: it draws no screenshots
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self._state: dict = {}
@@ -651,11 +665,13 @@ class RealBackend:
         self.release(force=True)
         from ..apply import browser
         self._state["browser"] = browser.open_context(self.settings.path(self.settings.auto.browser_profile),
-                                                      offscreen=True)
+                                                      offscreen=True)  # headed, then minimized at once (A116)
+        self.minimized = True
         return self._state["browser"][1]
 
     def release(self, force: bool = False) -> None:
         b = self._state.pop("browser", None)
+        self.minimized = False
         if b is None:
             return
         for closer in (b[1].close, b[0].stop):
