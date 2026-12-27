@@ -2262,6 +2262,16 @@ def fill_owner_answers(page, frame, snapshot: FormSnapshot, wanted: list[tuple[s
             failed.append(f.label)
     _, combo_failed = combobox.fill_comboboxes(frame, plan, profile_city, profile_location)
     failed += [c.split(" [")[0] for c in combo_failed]
+    for f in plan.fills:  # React forms (Workday) ignore a value set by script: type it like a person, then leave the box
+        if f.kind in _TEXTISH and f.label not in failed:
+            try:
+                box = frame.locator(f.selector).first
+                box.click(timeout=3000)
+                box.fill("")
+                box.press_sequentially(f.value, delay=15)
+                box.press("Tab")
+            except Exception:  # noqa: BLE001 - the script fill above already ran; the page's own check decides
+                pass
     return failed
 
 
