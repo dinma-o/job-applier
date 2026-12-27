@@ -200,6 +200,7 @@ max_open_reviews = 3           # filled applications that may keep a browser pag
 worker = true                  # run the tailor-and-fill worker inside `./run web`
 max_review_age_hours = 2.0     # a parked review page older than this must be refreshed and re-checked before a submit
 followup_days = 7              # a submitted application gets a follow-up nudge this many days later
+weekly_target = 5              # applications per week you aim for (shown on Home and Insights)
 
 [boards]
 # Daily self-healing of job-board sources. EVERY company gets a board status each run (confirmed / repaired / no_openings /

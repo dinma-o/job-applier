@@ -149,8 +149,16 @@ _STATUS_OF = {"offer": "offer", "rejection": "rejected", "interview": "interview
 _STATUS_RANK = {"unclassified": 0, "applied": 1, "assessment": 2, "interview": 3, "rejected": 4, "offer": 5}
 
 
+_MAIL_EVENT_COLUMNS = (("application_id", "TEXT"), ("needs_review", "INTEGER DEFAULT 0"), ("applied_at", "TEXT"),
+                       ("subtype", "TEXT DEFAULT ''"))
+
+
 def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(mail_events)")}
+    for col, ddl in _MAIL_EVENT_COLUMNS:
+        if col not in have:
+            conn.execute(f"ALTER TABLE mail_events ADD COLUMN {col} {ddl}")
 
 
 def set_meta(conn, key: str, value: str) -> None:

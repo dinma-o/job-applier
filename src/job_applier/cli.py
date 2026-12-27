@@ -827,7 +827,7 @@ def cmd_applied(ctx: Context) -> int:
 
     version = ctx.args.resume or _resume_version(_packet_folder(ctx.require_job(ctx.args.job_id)))
     app = mark_applied(ctx.db, ctx.args.job_id, date=ctx.args.date, resume_version=version,
-                       notes=ctx.args.notes or "")
+                       notes=ctx.args.notes or "", source="cli")
     print(f"Tracked: {app.company} / {app.role} applied {app.date_applied}; "
           f"next: {app.next_action} on {app.next_action_date}")
     return 0
@@ -855,7 +855,8 @@ def cmd_stage(ctx: Context) -> int:
     """Move one submitted application to a stage (Applied, Online assessment, Interview, Offer, Rejected, Withdrawn)."""
     from .web import outcomes
     try:
-        app = outcomes.update_stage(ctx.db, ctx.args.ref, ctx.args.stage, followup_days=ctx.settings.web.followup_days)
+        app = outcomes.update_stage(ctx.db, ctx.args.ref, ctx.args.stage, followup_days=ctx.settings.web.followup_days,
+                                     source="cli")
     except ValueError as e:
         print(str(e))
         return 1

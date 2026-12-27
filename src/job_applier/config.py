@@ -247,6 +247,7 @@ class WebSettings:
     worker: bool = True  # run the background worker (tailor + fill) inside ./run web
     max_review_age_hours: float = 2.0  # a parked review older than this must be refreshed and re-checked before submit
     followup_days: int = 7  # a submitted application gets a follow-up nudge this many days after it was applied
+    weekly_target: int = 5  # applications per week target shown on Home/Insights; set in settings.toml [web]
     greeting_name: str = ""  # shown as "Good morning, <name>"; set it in config/settings.local.toml (git-ignored)
 
 
