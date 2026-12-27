@@ -513,9 +513,13 @@ def ingest_all(
 
     def company_timeout(c: Company) -> float:
         h = hint_map.get(c.company_id)
-        if h is not None and h.first_budget > 0 and slow_timeout > 0:
-            return min(timeout, slow_timeout) if timeout > 0 else slow_timeout
-        return timeout
+        t, st = timeout, slow_timeout
+        if c.ats_type == AtsType.WORKDAY and timeout > 0:  # paged list: the limit scales with its pages
+            t = max(timeout, float(getattr(ingest_settings, "workday_company_timeout_seconds", 0) or 0))
+            st = max(slow_timeout, float(getattr(ingest_settings, "workday_slow_company_timeout_seconds", 0) or 0))
+        if h is not None and h.first_budget > 0 and st > 0:
+            return min(t, st) if t > 0 else st
+        return t
 
     def fetch(c: Company) -> _Fetched:
         if stop is not None and stop():
