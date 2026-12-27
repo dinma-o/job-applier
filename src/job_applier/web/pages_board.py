@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from html import escape
 
-from . import board, outcomes, plain, views
+from . import board, outcomes, plain, staticfiles, views
 from .views import ICONS, _banner, _card, _check_card, _gave_reason, _plural, need_phrase
 
 AVAILABLE = ("new", "failed", "cancelled", "skipped")  # a role in any other state is already in Applications
@@ -93,8 +93,17 @@ def needs_block(needs: list[dict], n_cos: int, progress: dict | None) -> str:
     line = board.progress_line(progress) if progress else ""
     prog = (f'<p class="inprog"><b>In progress:</b> {escape(line)} <a href="/queue">Applications</a></p>' if line else "")
     _ = head_note
-    return (f'<section class="needsblk" id="needsblock" aria-label="Needs you"><div class="nbh"><h2>Needs you'
-            f'{f" <span class=nbadge>{n}</span>" if n else ""}</h2><span class="mut">{escape(sub)}</span>{more}</div>{rows}{prog}</section>')
+    refs = " ".join([r["ref"] for r in needs] + [f"co{i}" for i in range(n_cos)])
+    if not n:
+        return f'<section class="needsblk" id="needsblock" aria-label="Needs you"><div class="nbh"><h2>Needs you</h2></div>{rows}{prog}</section>'
+    hide = (f'<button type="button" class="nbx" id="needshide" aria-label="Hide Needs you">'
+            '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" '
+            'stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button>')
+    # data-refs lists every item (not just the three shown) so the choice is stored with what was there.
+    # The script sits right after the block (external, so CSP-safe) and hides it before first paint.
+    return (f'<section class="needsblk" id="needsblock" aria-label="Needs you" data-refs="{escape(refs)}"><div class="nbh"><h2>Needs you'
+            f' <span class=nbadge>{n}</span></h2><span class="mut">{escape(sub)}</span>{more}{hide}</div>{rows}{prog}</section>'
+            f'<script src="{staticfiles.url("needs-hide.js")}"></script>')
 
 
 def _bars(week: dict) -> str:
