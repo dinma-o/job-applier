@@ -4,11 +4,13 @@ over the rows rendered here."""
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from html import escape
 
+from .. import dashboard
 from . import board, outcomes, plain, staticfiles, views
-from .views import ICONS, _banner, _card, _check_card, _gave_reason, _plural, need_phrase
+from .views import ICONS, _APPLY, _banner, _card, _check_card, _gave_reason, _plural, _why, avatar, need_phrase, pill, short_date
 
 AVAILABLE = ("new", "failed", "cancelled", "skipped")  # a role in any other state is already in Applications
 BEST_NOTE = "Strong, score 50 and up"
@@ -314,3 +316,167 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
         '<p id="msg" role="status" class="mut"></p></div></div>')
     return views.layout("Job board", body, csrf=csrf, active=active, counts=counts, roles=len(avail), page="board",
                         scripts=("ui.js", "again.js", "signin.js", "formlink.js"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Discover (UI reorg P1b): the role list and its details pane. discover.js filters, sorts, groups and picks over the
+# rows rendered here. The older Board `page` above stays until Home has replaced it.
+
+CLOSING_DAYS = 14
+VIEWS = ("all", "new", "intern", "selected", "stretch", "maybe", "hidden")
+VIEW_NAMES = {"all": "All", "new": "New", "intern": "Internships", "selected": "Picked", "stretch": "Stretch", "maybe": "Maybe", "hidden": "Hidden"}
+SORTS = (("rank", "Best fit"), ("newest", "Newest"), ("closes", "Closing soon"), ("company", "Company A to Z"))
+SCOPES = (("all", "All"), ("roles", "Roles"), ("companies", "Companies"), ("cities", "Cities"))
+
+
+def _ago(iso: str, today: date | None = None) -> str:
+    """'2026-12-18' -> '1d ago' ('today', '3w ago', '2mo ago'); '' when unknown."""
+    try:
+        d = date.fromisoformat(iso[:10])
+    except ValueError:
+        return ""
+    n = ((today or date.today()) - d).days
+    if n <= 0:
+        return "today"
+    return f"{n}d ago" if n < 14 else f"{n // 7}w ago" if n < 60 else f"{n // 30}mo ago"
+
+
+def _days_to(iso: str, today: date | None = None) -> int:
+    """Whole days until an ISO date (-1 when unknown or already past)."""
+    try:
+        n = (date.fromisoformat(iso[:10]) - (today or date.today())).days
+    except ValueError:
+        return -1
+    return n if n >= 0 else -1
+
+
+def _city(location: str) -> str:
+    """The first place's city for the City menu ('' for a remote-only or unknown place)."""
+    short = plain.short_location(location)
+    first = short.split(" +")[0].split(",")[0].strip()
+    return "" if not first or first.lower().startswith("remote") else first
+
+
+def _row(r: dict, max_years: int, *, hidden: bool = False) -> str:
+    """One role. Everything the script needs is in data attributes; every value is escaped."""
+    url = dashboard.safe_url(r["url"]) if r["url"] else ""
+    flag_list = [f for f in r["flags"] if not (f == "Internship" and r.get("intern"))]
+    place = r["location"] or "location n/a"
+    short = plain.short_location(r["location"]) or "location n/a"
+    posted = short_date(r["iso"])
+    ago, closes = _ago(r["iso"]), r.get("closes", "")
+    band, score = r.get("band", ""), int(r.get("rank", -1))
+    whyrank = r.get("whyrank", "")
+    text = " ".join((r["company"], r["title"], r["location"])).lower()
+    when = (f'<span>Posted <b>{escape(ago)}</b></span>' if ago else "") + (f'<span>Closes <b>{escape(short_date(closes))}</b></span>' if closes else "")
+    dot = band.lower() if band else "none"
+    sc = (f'<span class="dsc"><i class="dd {dot}" aria-hidden="true"></i><span class="dscore" title="{escape(band or "Score")} match"><span class="sr">{escape(band)} score </span>{score}</span></span>'
+          if score >= 0 else '<span class="dsc"></span>')
+    new = '<span class="dnew">New</span>' if r["new"] else ""
+    attrs = (f'data-ref="{escape(r["ref"])}" data-company="{escape(r["company"].lower())}" data-cname="{escape(r["company"])}" '
+             f'data-title="{escape(r["title"])}" data-loc="{escape(r["location"].lower())}" data-city="{escape(_city(r["location"]).lower())}" '
+             f'data-text="{escape(text)}" data-rank="{score}" data-band="{escape(band)}" data-whyrank="{escape(whyrank)}" '
+             f'data-whyfull="{escape(r.get("whyfull", "") or whyrank)}" data-hidden="{1 if hidden else 0}" data-gaveup="{1 if r.get("gave_up") else 0}" '
+             f'data-marked="{1 if r.get("marked") else 0}" data-posted="{escape(ago)}" data-iso="{escape(r["iso"])}" data-flags="{len(flag_list)}" '
+             f'data-new="{1 if r["new"] else 0}" data-intern="{1 if r.get("intern") else 0}" data-remote="{1 if r.get("remote") else 0}" '
+             f'data-closes="{escape(closes)}" data-closein="{_days_to(closes)}" data-maybe="{1 if r.get("maybe") else 0}" '
+             f'data-maybewhy="{escape(r.get("maybe") or "")}" data-status="{escape(r["status"])}" data-pickable="{1 if r["pickable"] else 0}" '
+             f'data-url="{escape(url)}" data-place="{escape(place)}" data-years="{escape(str(r["years"]) if r["years"] else "")}" '
+             f'data-why="{escape(_why(r, max_years))}" data-apply="{escape((plain.ats_name(r.get("source", "")) + " · " + _APPLY.get(r.get("link", ""), "")).strip(" ·"))}" '
+             f'data-flaglist="{escape(" · ".join(flag_list))}"')
+    return (f'<li class="job" {attrs}>{avatar(r["company"])}<div class="dmain"><button type="button" class="dtitle js-details">{escape(r["title"])}</button>{new}'
+            f'<span class="dsub">{escape(r["company"])} · {escape(short)}</span></div>'
+            f'<div class="dwhen">{when}</div>{sc}<div class="dact"><button type="button" class="dpick" aria-pressed="false" aria-label="Pick {escape(r["title"])}">Pick</button>'
+            f'<span class="stcell">{pill(r["status"], r["message"])}</span><button type="button" class="unhide ghost" aria-label="Unhide {escape(r["title"])}">Unhide</button></div></li>')
+
+
+def _reqs_block(rows: list[dict]) -> str:
+    """Requirement assessments for the details pane, one data block (never executed, so the CSP allows it)."""
+    data = {r["ref"]: r["reqs"] for r in rows if r.get("reqs")}
+    return '<script type="application/json" id="d-reqs">' + json.dumps(data, separators=(",", ":")).replace("<", "\\u003c") + "</script>"
+
+
+def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | None = None, max_years: int = 0,
+             giveup_attempts: int = 4, filtered: int = 0, view: str = "all", active: str = "/discover") -> str:
+    counts = dict(counts or {})
+    all_maybe = list(d.get("maybe_rows", []))
+    gave = [r for r in all_maybe if r.get("gave_up")]
+    maybe_rows = [r for r in all_maybe if not r.get("gave_up")] + gave  # waiting first, gave-up last
+    hidden_rows = list(d.get("hidden_rows", []))
+    unconf = len(d.get("unconfirmed", []))
+    avail = [r for r in rows if r["status"] in AVAILABLE]
+    nothing = not (rows or all_maybe or hidden_rows)
+    note = "" if worker else '<p class="warn">Viewing only: the worker is off, so nothing will be tailored.</p>'
+    n = len(avail)
+    sub = (f'{n} {"role" if n == 1 else "roles"} passed your filters, ranked by fit. Pick the ones you want to apply to.' if n
+           else "No roles to show yet. Run a check to find some.")
+    seg = ('<div class="dseg" role="group" aria-label="Discover views"><a class="on" href="/discover" aria-current="page">Roles</a>'
+           f'<a href="/discover?view=filtered">Filtered out{f" ({filtered})" if filtered else ""}</a></div>')
+
+    def toggle(key: str, text: str) -> str:
+        return f'<button type="button" class="dchip" data-toggle="{key}" aria-pressed="false">{text}</button>'
+
+    def menu(key: str, label: str, opts: list[tuple[str, str]]) -> str:
+        o = "".join(f'<option value="{escape(v)}">{escape(t)}</option>' for v, t in opts)
+        return (f'<label class="dchip dsel"><span class="sr">{label}</span><select id="f-{key}" aria-label="{label}"><option value="">{label}</option>{o}</select></label>')
+    companies = sorted({r["company"] for r in rows}, key=str.lower)
+    cities = sorted({c for c in (_city(r["location"]) for r in rows) if c}, key=str.lower)
+    chips = (toggle("strong", "Best matches") + toggle("ok", "Worth a look") + toggle("closing", "Closing soon") + toggle("remote", "Remote")
+             + menu("city", "City", [(c.lower(), c) for c in cities]) + toggle("week", "Posted this week")
+             + menu("company", "Company", [(c.lower(), c) for c in companies])
+             + '<button type="button" class="dchip" id="openmore" aria-haspopup="dialog">More filters</button>')
+    sort_sel = ('<label class="dsort"><span>Sort:</span><select id="f-sort" aria-label="Sort roles">'
+                + "".join(f'<option value="{k}">{t}</option>' for k, t in SORTS) + '</select></label>')
+    scope = ('<select id="f-scope" class="dscope" aria-label="Search in">' + "".join(f'<option value="{k}">{t}</option>' for k, t in SCOPES) + "</select>")
+    n_view = {"all": n, "new": sum(1 for r in avail if r["new"]), "intern": sum(1 for r in avail if r.get("intern")),
+              "selected": len(rows) - n, "stretch": sum(1 for r in avail if r["flags"]), "maybe": len(all_maybe) - len(gave),
+              "hidden": len(hidden_rows)}
+    view_chips = "".join(
+        f'<button type="button" class="dchip{" on" if k == view else ""}" data-chip="{k}" aria-pressed="{"true" if k == view else "false"}"'
+        f'{" hidden" if k == "hidden" and not hidden_rows else ""}>{VIEW_NAMES[k]} <span class="n" data-n="{k}">{n_view[k]}</span></button>'
+        for k in VIEWS)
+    gavewrap = (f'<div class="gavewrap" id="gavewrap" hidden><button type="button" class="ghost" id="gavebtn" aria-expanded="false">'
+                f'Gave up · <span id="gaven">{len(gave)}</span><small> {escape(_gave_reason(giveup_attempts))}. Still pickable. Show</small></button></div>' if gave else "")
+    roles_html = ("".join(_row(r, max_years) for r in rows + maybe_rows) + "".join(_row(r, max_years, hidden=True) for r in hidden_rows))
+    empty = "Nothing here yet. Run a check to find roles." if nothing else "No roles match."
+    body = (
+        f'{note}<div class="dc" id="dc" data-view="{escape(view)}"><div class="dhead"><div><h1>Discover</h1><p class="mut" id="dsub">{escape(sub)}</p></div>{seg}</div>'
+        f'<label class="dsearch">{ICONS["search"]}<input type="search" id="filter" placeholder="Search roles, companies, cities" '
+        f'aria-label="Search roles, companies, cities" enterkeyhint="search">{scope}</label>'
+        f'<div class="dfilters"><div class="dchips" role="group" aria-label="Filter roles">{chips}</div>'
+        f'<div class="dtools"><span class="dlegend"><span class="dnew">New</span> = since you last looked</span>{sort_sel}</div></div>'
+        '<div id="bar" class="dbar" hidden><div class="dbarx"><b id="selcount">0 picked</b><span id="selnames"></span></div>'
+        '<button type="button" id="selnone" class="dclear">Clear</button>'
+        '<button type="button" id="go" class="dgo">Tailor &amp; apply 0 picked</button></div>'
+        '<div class="dgrid"><section aria-label="Roles"><div id="dlist" class="dlist" role="list"><ul class="dul" id="dul">'
+        f'{roles_html}</ul></div>{gavewrap}'
+        f'<p id="empty" class="mut dempty" data-none="{1 if nothing else 0}"{"" if nothing else " hidden"}>{escape(empty)}</p>'
+        '<div class="dmore"><span class="mut small" id="total"></span><button type="button" id="showmore" class="ghost" hidden>Show 50 more</button></div>'
+        f'<p class="mut small dlinks"><a href="/discover?view=unconfirmed">Location unconfirmed ({unconf})</a> · <a href="/manual">Manual-only companies</a></p></section>'
+        '<div class="dwrap" id="dsheet"><aside class="dpane" id="dpane" role="dialog" aria-label="Role details"><span class="grab" aria-hidden="true"></span>'
+        '<button type="button" class="ghost js-close dclose">Close</button>'
+        '<div class="dco"><span id="d-av"></span><div><b id="d-co"></b><div class="sm mut" id="d-meta"></div></div></div>'
+        '<div class="dtop"><h2 id="d-title">Pick a role</h2><span id="d-ring"></span></div><div class="dtags" id="d-tags"></div>'
+        '<section id="d-reqs-sec" hidden><h4>Requirements <span class="mut sm" id="d-reqn"></span></h4><div class="dreq" id="d-req"></div></section>'
+        '<section id="d-rank-sec"><h4>Why it fits</h4><p id="d-rank"></p><p class="sm mut" id="d-score"></p></section>'
+        '<h4>Why it is on your board</h4><p id="d-why"></p><h4>How you apply</h4><p id="d-apply"></p><p class="mut sm" id="d-status"></p>'
+        '<div class="dacts"><button type="button" class="dprimary" id="d-select" aria-pressed="false">Pick this role</button>'
+        '<button type="button" class="dghost" id="d-hide">Hide</button>'
+        '<a id="d-open" class="dghost" target="_blank" rel="noopener noreferrer">Open posting &#8599;</a>'
+        '<button type="button" class="dquiet" id="d-applied">Mark as applied</button></div></aside></div></div></div>'
+        f'<div class="dspace" aria-hidden="true"></div>{_reqs_block(rows + maybe_rows)}'
+        '<div class="sheet" id="moresheet" hidden role="dialog" aria-label="More filters"><div class="panel">'
+        f'<h2>More filters</h2><div class="dchips wrap" role="group" aria-label="More views">{view_chips}</div>'
+        '<label>Location contains<input type="search" id="f-loc" placeholder="e.g. Toronto"></label>'
+        '<label>Posted within<select id="f-posted"><option value="">Any time</option><option value="7">7 days</option>'
+        '<option value="14">14 days</option><option value="30">30 days</option></select></label>'
+        '<label class="chk"><input type="checkbox" id="f-flags"> Only roles with stretch flags</label>'
+        '<label class="chk"><input type="checkbox" id="group"> Group by company</label>'
+        '<button type="button" class="primary js-close">Done</button></div></div>'
+        '<div class="sheet" id="confirmsheet" hidden role="dialog" aria-label="Confirm"><div class="panel">'
+        '<h2 id="c-head">Tailor &amp; apply</h2><ul id="c-list"></ul>'
+        '<p>The Mac will tailor and fill these. Nothing is sent until you check it and type submit on each one.</p>'
+        '<p class="btnrow"><button type="button" class="ghost js-close">Cancel</button> <button type="button" id="c-start" class="primary" data-busy="Starting...">Start</button></p>'
+        '<p id="msg" role="status" class="mut"></p></div></div>')
+    return views.layout("Discover", body, csrf=csrf, active=active, counts=counts, roles=n, page="discover",
+                        scripts=("ui.js", "again.js", "discover.js"), styles=("discover.css",))

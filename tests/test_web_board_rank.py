@@ -20,17 +20,17 @@ class RankAndHideTests(WebBase):
         self.token, self.csrf = self.pair()
 
     def page(self):
-        return self.request("GET", "/", cookie=self.token)[2].decode()
+        return self.request("GET", "/discover", cookie=self.token)[2].decode()
 
     def test_best_match_first_with_a_why_line_and_band(self):
         html = self.page()
         refs = re.findall(r'<li class="job" data-ref="([0-9a-f]{8})"', html)
         self.assertEqual(refs[0], board.job_ref(self.newgrad.job_id))
-        self.assertIn('class="why"', html)
+        self.assertIn('data-whyrank="', html)  # the why text moved into the details pane (Discover)
         self.assertIn("New-grad or entry-level title", html)
-        self.assertRegex(html, r'class="band b-(strong|ok)"')
-        self.assertNotRegex(html, r'class="why">[^<]*\d{2,3}/100')  # a band, never a fake-precise number
-        self.assertIn('<select id="f-sort" aria-label="Sort roles"><option value="rank">Best fit first</option>', html)
+        self.assertRegex(html, r'<i class="dd (strong|ok)"')  # the band dot beside the raw score
+        self.assertNotRegex(html, r'data-whyrank="[^"]*\d{2,3}/100')  # a band, never a fake-precise number
+        self.assertIn('<select id="f-sort" aria-label="Sort roles"><option value="rank">Best fit</option>', html)
 
     def test_why_line_is_escaped(self):
         self.add_job("<script>alert(1)</script> Engineer")
