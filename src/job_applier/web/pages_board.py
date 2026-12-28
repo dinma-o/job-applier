@@ -11,7 +11,7 @@ from html import escape
 
 from .. import dashboard
 from . import board, outcomes, plain, staticfiles, views
-from .views import ICONS, _APPLY, _banner, _card, _check_card, _gave_reason, _plural, _why, avatar, need_phrase, pill, short_date
+from .views import ICONS, _APPLY, _banner, _card, _check_card, _gave_reason, _plural, _why, avatar, need_phrase, short_date
 
 AVAILABLE = ("new", "failed", "cancelled", "skipped")  # a role in any other state is already in Applications
 BEST_NOTE = "Strong, score 50 and up"
@@ -325,7 +325,7 @@ def page(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | N
 
 CLOSING_DAYS = 14
 VIEWS = ("all", "new", "intern", "selected", "stretch", "maybe", "hidden")
-VIEW_NAMES = {"all": "All", "new": "New", "intern": "Internships", "selected": "Picked", "stretch": "Stretch", "maybe": "Maybe", "hidden": "Hidden"}
+VIEW_NAMES = {"all": "All", "new": "New", "intern": "Internships", "selected": "In Applications", "stretch": "Stretch", "maybe": "Maybe", "hidden": "Hidden"}
 SORTS = (("rank", "Best fit"), ("newest", "Newest"), ("closes", "Closing soon"), ("company", "Company A to Z"))
 SCOPES = (("all", "All"), ("roles", "Roles"), ("companies", "Companies"), ("cities", "Cities"))
 
@@ -371,7 +371,7 @@ def switch(filtered: int, *, active: str = "roles") -> str:
             f'<a href="/discover?view=filtered"{on if active == "filtered" else ""}>Filtered out{f" ({filtered})" if filtered else ""}</a></div>')
 
 
-def _row(r: dict, max_years: int, *, hidden: bool = False) -> str:
+def _row(r: dict, max_years: int, *, hidden: bool = False, need: dict | None = None) -> str:
     """One role. Everything the script needs is in data attributes; every value is escaped."""
     url = dashboard.safe_url(r["url"]) if r["url"] else ""
     flag_list = [f for f in r["flags"] if not (f == "Internship" and r.get("intern"))]
@@ -387,6 +387,9 @@ def _row(r: dict, max_years: int, *, hidden: bool = False) -> str:
     sc = (f'<span class="dsc"><i class="dd {dot}" aria-hidden="true"></i><span class="dscore" title="{escape(band or "Score")} match"><span class="sr">{escape(band)} score </span>{score}</span></span>'
           if score >= 0 else '<span class="dsc"></span>')
     new = '<span class="dnew">New</span>' if r["new"] else ""
+    # the words for a role already in Applications come from the shared mapping: a Needs-you role says what Needs you
+    # says (needs_kind chip), the rest use board.label. The free-text status message is not shown in the row.
+    state = board.needs_kind(need)["chip"] if need else board.label(r["status"])
     attrs = (f'data-ref="{escape(r["ref"])}" data-company="{escape(r["company"].lower())}" data-cname="{escape(r["company"])}" '
              f'data-title="{escape(r["title"])}" data-loc="{escape(r["location"].lower())}" data-city="{escape(_city(r["location"]).lower())}" '
              f'data-text="{escape(text)}" data-rank="{score}" data-band="{escape(band)}" data-whyrank="{escape(whyrank)}" '
@@ -397,11 +400,11 @@ def _row(r: dict, max_years: int, *, hidden: bool = False) -> str:
              f'data-maybewhy="{escape(r.get("maybe") or "")}" data-status="{escape(r["status"])}" data-pickable="{1 if r["pickable"] else 0}" '
              f'data-url="{escape(url)}" data-place="{escape(place)}" data-years="{escape(str(r["years"]) if r["years"] else "")}" '
              f'data-why="{escape(_why(r, max_years))}" data-apply="{escape((plain.ats_name(r.get("source", "")) + " · " + _APPLY.get(r.get("link", ""), "")).strip(" ·"))}" '
-             f'data-flaglist="{escape(" · ".join(flag_list))}"')
+             f'data-flaglist="{escape(" · ".join(flag_list))}" data-statuslabel="{escape(state)}"')
     return (f'<li class="job" {attrs}>{avatar(r["company"])}<div class="dmain"><button type="button" class="dtitle js-details">{escape(r["title"])}</button>{new}'
             f'<span class="dsub">{escape(r["company"])} · {escape(short)}</span></div>'
             f'<div class="dwhen">{when}</div>{sc}<div class="dact"><button type="button" class="dpick" aria-pressed="false" aria-label="Pick {escape(r["title"])}">Pick</button>'
-            f'<span class="stcell">{pill(r["status"], r["message"])}</span><button type="button" class="unhide ghost" aria-label="Unhide {escape(r["title"])}">Unhide</button></div></li>')
+            f'<span class="stcell"><span class="st st-{escape(r["status"])}">{escape(state)}</span></span><button type="button" class="unhide ghost" aria-label="Unhide {escape(r["title"])}">Unhide</button></div></li>')
 
 
 def _reqs_block(rows: list[dict]) -> str:
@@ -411,7 +414,8 @@ def _reqs_block(rows: list[dict]) -> str:
 
 
 def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict | None = None, max_years: int = 0,
-             giveup_attempts: int = 4, filtered: int = 0, view: str = "all", active: str = "/discover") -> str:
+             giveup_attempts: int = 4, filtered: int = 0, view: str = "all", needs: list[dict] | None = None,
+             active: str = "/discover") -> str:
     counts = dict(counts or {})
     all_maybe = list(d.get("maybe_rows", []))
     gave = [r for r in all_maybe if r.get("gave_up")]
@@ -455,10 +459,12 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
         for k in VIEWS)
     gavewrap = (f'<div class="gavewrap" id="gavewrap" hidden><button type="button" class="ghost" id="gavebtn" aria-expanded="false">'
                 f'Gave up · <span id="gaven">{len(gave)}</span><small> {escape(_gave_reason(giveup_attempts))}. Still pickable. Show</small></button></div>' if gave else "")
-    roles_html = ("".join(_row(r, max_years) for r in rows + maybe_rows) + "".join(_row(r, max_years, hidden=True) for r in hidden_rows))
+    need_by_ref = {n["ref"]: n for n in needs or [] if n.get("ref")}
+    roles_html = ("".join(_row(r, max_years, need=need_by_ref.get(r["ref"])) for r in rows + maybe_rows)
+                  + "".join(_row(r, max_years, hidden=True) for r in hidden_rows))
     empty = "Nothing here yet. Run a check to find roles." if nothing else "No roles match."
     body = (
-        f'{note}<div class="dc" id="dc" data-view="{escape(view)}"><div class="dhead"><div><h1>Discover</h1><p class="mut" id="dsub">{escape(sub)}</p>'
+        f'{note}<div class="dc" id="dc" data-view="{escape(view)}" data-labels="{escape(json.dumps({k: board.label(k) for k in board.LABELS}))}"><div class="dhead"><div><h1>Discover</h1><p class="mut" id="dsub">{escape(sub)}</p>'
         f'<p class="dayline small" id="dayline" hidden><span id="daytext"></span> <a class="textlink" href="/discover" id="dayclear">Show all</a></p></div>{seg}</div>'
         f'<label class="dsearch">{ICONS["search"]}<input type="search" id="filter" placeholder="Search roles, companies, cities" '
         f'aria-label="Search roles, companies, cities" enterkeyhint="search">{scope}</label>'

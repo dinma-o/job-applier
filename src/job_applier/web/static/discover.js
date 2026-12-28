@@ -11,7 +11,8 @@
   function show(e, on) { e.hidden = !on; }
   function toast(t, undo) { if (window.jaToast) window.jaToast(t, undo); }
   function say(t) { $("msg").textContent = t; }
-  var LABEL = {selected: "picked", filling: "filling the form", needs_you: "needs you", needs_human: "needs you", interrupted: "stopped", ready_to_review: "ready to check", submitted: "sent", cancelled: "new"};
+  var LABEL = {};  // status -> words, from board.label on the server (the same words as Applications and Needs you)
+  try { LABEL = JSON.parse($("dc").dataset.labels || "{}"); } catch (e) { LABEL = {}; }
   var AVAIL = ["new", "failed", "cancelled", "skipped"];  // a role in any other state is already in Applications
   var reqs = {};
   try { reqs = JSON.parse($("d-reqs").textContent || "{}"); } catch (e) { reqs = {}; }
@@ -28,10 +29,11 @@
   var picks = {};  // ref -> true
   var desk = window.matchMedia("(min-width:1100px)");
   var sortKey = "rank";
-  var GROUPS = [["Strong", "Best matches", "strong"], ["OK", "Worth a look", "ok"], ["", "More roles", "none"]];
+  var GROUPS = [["Strong", "Best matches", "strong"], ["OK", "Worth a look", "ok"], ["", "More roles", "none"], ["late", "Tried before", "none"]];
 
   function rows() { return Array.prototype.slice.call(list.querySelectorAll("li.job")); }
   function isHidden(r) { return r.dataset.hidden === "1"; }
+  function late(r) { return r.dataset.status === "skipped" || r.dataset.status === "failed"; }  // tried before: listed last
   function avail(r) { return AVAIL.indexOf(r.dataset.status) >= 0; }
   function isPicked(r) { return !!picks[r.dataset.ref]; }
   function pickedRows() { return rows().filter(isPicked); }
@@ -68,7 +70,8 @@
 
   function byOrd(a, b) { return a.dataset.ord - b.dataset.ord; }
   function cmp(a, b) {
-    var x, y;
+    var x, y, l = late(a) - late(b);
+    if (l) return l;
     if (sortKey === "rank") return (parseFloat(b.dataset.rank) - parseFloat(a.dataset.rank)) || byOrd(a, b);
     if (sortKey === "newest") { x = b.dataset.iso || ""; y = a.dataset.iso || ""; return x < y ? -1 : x > y ? 1 : byOrd(a, b); }
     if (sortKey === "closes") {
@@ -106,7 +109,11 @@
     var grouped = sortKey === "rank" && !byCo && (view === "all" || view === "new" || view === "intern" || view === "stretch");
     if (grouped) {
       GROUPS.forEach(function (g) {
-        var mine = ok.filter(function (r) { var b = r.dataset.band; return g[0] ? b === g[0] : (b !== "Strong" && b !== "OK"); });
+        var mine = ok.filter(function (r) {
+          var b = r.dataset.band;
+          if (g[0] === "late") return late(r);
+          return !late(r) && (g[0] ? b === g[0] : (b !== "Strong" && b !== "OK"));
+        });
         if (!mine.length) return;
         var k = 0;
         mine.forEach(function (r) { if (n < shown) { r.hidden = false; n++; k++; } else hiddenByLimit++; });
@@ -191,7 +198,7 @@
     fill("d-score", band && sc >= 0 ? "Score " + sc + ". Strong is 50 and up. OK is 34 to 49." : "");
     show($("d-rank-sec"), !!rk);
     fill("d-why", d.why); fill("d-apply", d.apply || "Not stated");
-    fill("d-status", !avail(r) ? "Already in Applications: " + (LABEL[d.status] || d.status) : "");
+    fill("d-status", !avail(r) ? "In Applications: " + (d.statuslabel || LABEL[d.status] || d.status) : "");
     var hid = isHidden(r), hb = $("d-hide");
     hb.hidden = !hid && d.pickable !== "1"; hb.textContent = hid ? "Unhide" : "Hide"; hb.dataset.busy = hid ? "Unhiding..." : "Hiding...";
     var a = $("d-open"); a.hidden = !d.url; if (d.url) a.href = d.url;
@@ -299,7 +306,7 @@
     var r = current;
     JA.post("/api/roles/" + r.dataset.ref + "/applied", {}).then(function (j) {
       toast(JA.words(j, "That didn't work. Nothing was changed."));
-      if (j.ok) { r.dataset.status = "submitted"; delete picks[r.dataset.ref]; r.querySelector(".stcell").textContent = LABEL.submitted; render(); }
+      if (j.ok) { r.dataset.status = "submitted"; delete picks[r.dataset.ref]; r.querySelector(".stcell").textContent = (LABEL.submitted || "sent"); r.dataset.statuslabel = ""; render(); }
     });
   });
 
@@ -342,10 +349,11 @@
       var changed = false;
       rows().forEach(function (li) {
         var s = j.status[li.dataset.ref], key = s ? s[0] : "new";
-        if (li.dataset.status !== key) changed = true;
-        li.dataset.status = key;
+        if (li.dataset.status === key) return;  // the server already drew this one with the shared words
+        changed = true;
+        li.dataset.status = key; li.dataset.statuslabel = "";
         if (AVAIL.indexOf(key) < 0) delete picks[li.dataset.ref];
-        pillInto(li.querySelector(".stcell"), key, s ? s[1] : "");
+        pillInto(li.querySelector(".stcell"), key, "");
       });
       if (changed) render();
     }).catch(function () {});
