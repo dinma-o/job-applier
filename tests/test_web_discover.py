@@ -103,3 +103,16 @@ class DiscoverTests(WebBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiscoverDayFilterTests(DiscoverTests):
+    def test_rows_carry_first_seen_day_and_the_day_link_filters(self):
+        """The Home 'This week' grid links to /discover?day=YYYY-MM-DD; Discover lists only the roles first seen that day."""
+        html = self.page("/discover?day=2026-01-05")
+        days = re.findall(r'<li class="job" [^>]*data-seen="([\d-]*)"', html)
+        self.assertEqual(len(days), 2)
+        self.assertTrue(all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) for d in days))
+        self.assertIn('id="dayline" hidden', html)
+        js = JS.read_text()
+        self.assertIn('get("day")', js)
+        self.assertIn("d.seen !== dayKey", js)

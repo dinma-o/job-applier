@@ -244,7 +244,7 @@ def _banner(ch: dict | None) -> str:
         return (f'<div class="ban red" id="checkbanner">{ico}<div class="tx"><b>{when} check stopped early.</b>'
                 f'<span>{"The internet went down. " if ch.get("outage") else ""}Only {ch["checked"]} of {ch["total"]} companies were checked.</span></div><div class="bt">'
                 f'<button type="button" class="pill" data-start="resume">{"Check the rest" if ch.get("outage") else "Run again"}</button>'
-                '<a class="ghost" href="/settings#companies">See which</a></div></div>')
+                '<a class="ghost" href="/needs#unchecked">See which</a></div></div>')
     n, x, y, w = ch["unread"], ch["retry_n"], ch["run_link_n"], ch["wait_n"]
     bits = ([f"{x} can be retried now"] if x else []) + ([f"{w} {'after' if x else 'can be retried after'} {ch['retry_after']}"] if w else []) \
         + ([f"{y} {'needs' if y == 1 else 'need'} a new link"] if y else [])
@@ -257,9 +257,11 @@ def _banner(ch: dict | None) -> str:
     short = f"{n} not checked {'today' if ch.get('today') else ch.get('day', '')}".strip()
     retry = (f'<button type="button" class="pill" data-start="retry">Retry {x}<span class="dsk"> {"company" if x == 1 else "companies"}</span></button>'
              if x else "")
+    # only new links to give -> the company list in Settings; anything to retry or wait on -> the Needs you list of them
+    see = "/settings#companies" if (y or z) and not (x or w) else "/needs#unchecked"
     return (f'<div class="ban" id="checkbanner">{ico}<div class="tx"><b><span class="dsk">{escape(head)}</span><span class="mob">{escape(short)}</span></b>'
             f'<span class="dsk">{escape(sub)}</span></div>'
-            f'<div class="bt">{retry}<a class="ghost" href="/settings#companies">See which</a></div></div>')
+            f'<div class="bt">{retry}<a class="ghost" href="{see}">See which</a></div></div>')
 
 
 def _check_card(ch: dict | None) -> str:

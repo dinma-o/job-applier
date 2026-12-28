@@ -209,3 +209,14 @@ class CardActionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackParamTests(unittest.TestCase):
+    def test_back_param_is_a_fixed_list_and_rewrites_the_backlink(self):
+        from pathlib import Path
+        from job_applier.web import board
+        js = (Path(board.__file__).parent / "static" / "ui.js").read_text()
+        self.assertIn('applications: ["/applications", "Back to Applications"]', js)
+        self.assertIn('home: ["/", "Back to Home"]', js)
+        self.assertIn('a.backlink', js)
+        self.assertIn("?back=applications", board.card_action({"ref": "abcd1234", "status": "ready_to_review"})["href"])

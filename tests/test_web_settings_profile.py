@@ -192,7 +192,11 @@ class SettingsTests(WebBase):
     def test_banner_see_which_points_at_settings_companies(self):
         from job_applier.web import views
         ch = {"state": "red", "today": True, "day": "today", "outage": False, "checked": 3, "total": 9}
-        self.assertIn('href="/settings#companies">See which', views._banner(ch))
+        self.assertIn('href="/needs#unchecked">See which', views._banner(ch))  # a stopped check: the unchecked list
+        amber = {"state": "amber", "today": True, "day": "today", "unread": 2, "retry_n": 0, "run_link_n": 2, "wait_n": 0}
+        self.assertIn('href="/settings#companies">See which', views._banner(amber))  # only links to give: Settings
+        amber["retry_n"] = 1
+        self.assertIn('href="/needs#unchecked">See which', views._banner(amber))
 
 
 class ProfileTests(WebBase):

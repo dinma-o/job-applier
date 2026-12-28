@@ -18,6 +18,13 @@
 
   var view = $("dc").dataset.view || "all", scope = "all", shown = PAGE, current = null, gaveOpen = false;
   var tog = {strong: false, ok: false, closing: false, remote: false, week: false};
+  // ?day=YYYY-MM-DD (the Home "This week" grid): only the roles first seen that day
+  var dayKey = (/^\d{4}-\d{2}-\d{2}$/.test(new URLSearchParams(location.search).get("day") || "")) ? new URLSearchParams(location.search).get("day") : "";
+  if (dayKey && $("dayline")) {
+    var dd = new Date(dayKey + "T12:00:00");
+    $("daytext").textContent = "Roles first seen " + (isNaN(dd) ? dayKey : dd.toLocaleDateString(undefined, {weekday: "long", month: "short", day: "numeric"})) + ".";
+    $("dayline").hidden = false;
+  }
   var picks = {};  // ref -> true
   var desk = window.matchMedia("(min-width:1100px)");
   var sortKey = "rank";
@@ -37,6 +44,7 @@
     if (view === "maybe" && d.gaveup === "1" && !gaveOpen) return false;
     var mb = d.maybe === "1";  // Maybe roles show under their own view (or when picked), never in All
     if (view === "maybe" ? !mb : (mb && view !== "selected")) return false;
+    if (dayKey && d.seen !== dayKey) return false;
     if (view === "new" && d.new !== "1") return false;
     if (view === "intern" && d.intern !== "1") return false;
     if (view === "stretch" && d.flags === "0") return false;
