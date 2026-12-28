@@ -33,12 +33,16 @@ class AppliedRouteTests(WebBase):
         self.assertIn('href="/applications" aria-current="page"', html)  # sidebar item: History is the Sent tab of Applications (UI reorg)
 
     def test_board_shows_followups_due_only_when_positive(self):
+        # the follow-up nudge moved from the Board's "Follow-ups due" panel to Home (focus bar, timeline, Pipeline tile)
         html = self.request("GET", "/", cookie=self.token)[2].decode()
-        self.assertIn("Follow-ups due <span class=\"cnt\">1</span>", html)
+        self.assertIn("Follow up: Acme", html)
+        self.assertIn("Next: follow up Acme overdue", html)
         self.db.conn.execute("UPDATE applications SET next_action_date='2999-01-01'")
         self.db.conn.commit()
         html = self.request("GET", "/", cookie=self.token)[2].decode()
         self.assertNotIn("follow-up", html.replace("follow-up nudge", ""))
+        self.assertNotIn("ollow up: Acme", html)
+        self.assertNotIn("follow up Acme", html)
 
     def test_stage_post_needs_auth_and_csrf(self):
         path = f"/api/applied/{self.ref}/stage"
