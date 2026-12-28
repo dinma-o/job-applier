@@ -720,6 +720,40 @@ class Handler(BaseHTTPRequestHandler):
                     db.set_selection(jid, "submitted", "You applied by hand")
                 app.audit.write(dev.id, "marked_applied", m.group(1))
                 return self._json(200, {"ok": True, "message": "Marked as applied. It is in your Applied list."}, self.cookie)
+            m = re.fullmatch(r"/api/roles/([0-9a-f]{8})/applied", path)
+            if m:  # Discover's "Mark as applied": the owner applied outside the tool. Records it; submits nothing.
+                st = board.resolve_ref(db, m.group(1))
+                if st is None:
+                    return self._json(404, {"ok": False, "message": "That job is not there anymore. Reload the page."}, self.cookie)
+                jid = st.job.job_id
+                from .. import tracker
+                existing = db.get_application(jid)
+                if existing is not None and existing.status.value != "draft":
+                    return self._json(200, {"ok": True, "message": "Already in your Sent list."}, self.cookie)
+                sel = db.get_selection(jid)
+                if sel is not None and sel["status"] not in ("submitted", "skipped", "failed", "cancelled"):
+                    # a pick in flight belongs to the worker: never change it under its feet
+                    return self._json(409, {"ok": False, "message": "This role is in progress. Finish or skip it in Applications first."}, self.cookie)
+                tracker.mark_applied(db, jid, notes="marked applied by hand from Discover", source="manual",
+                                     followup_days=app.settings.web.followup_days)
+                app.audit.write(dev.id, "marked_applied", m.group(1))
+                return self._json(200, {"ok": True, "message": "Marked as applied. It is in Applications, Sent."}, self.cookie)
+            if path == "/api/applications/add":  # "+ Add an application": one made outside the tool (manual capture)
+                from .. import app_events
+                args = {k: body.get(k) if isinstance(body.get(k), str) else "" for k in ("company", "title", "url", "date")}
+                if len(args["company"]) > 120 or len(args["title"]) > 200 or len(args["url"]) > 500:
+                    return self._json(400, {"ok": False, "message": "That is too long."}, self.cookie)
+                if args["url"]:
+                    from .. import dashboard
+                    if not dashboard.safe_url(args["url"].strip()):
+                        return self._json(400, {"ok": False, "message": "The posting link must start with http:// or https://."}, self.cookie)
+                try:
+                    a = app_events.add_manual_application(db, args["company"], args["title"], url=args["url"],
+                                                          date_applied=args["date"] or None)
+                except ValueError:
+                    return self._json(400, {"ok": False, "message": "Type the company and the role. The date must look like 2026-12-27."}, self.cookie)
+                app.audit.write(dev.id, "application_add", outcomes.app_ref(a.application_id))
+                return self._json(200, {"ok": True, "message": "Added to Sent.", "ref": outcomes.app_ref(a.application_id)}, self.cookie)
             if path in ("/api/continue", "/api/skip"):
                 ref = body.get("ref") if isinstance(body.get("ref"), str) else ""
                 st = board.resolve_ref(db, ref)
