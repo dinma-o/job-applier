@@ -122,13 +122,17 @@ def _db_signature(db: Database):
                                      "(SELECT COUNT(*) FROM fetch_run_summaries WHERE state = 'running')").fetchone())
     except Exception:  # noqa: BLE001 - no fingerprint, no cache
         return None
+    try:
+        resc = tuple(db.conn.execute("SELECT COUNT(*), MAX(rowid) FROM rescues").fetchone())
+    except Exception:  # noqa: BLE001 - an old database without the table
+        resc = (None,)
     extra = []
     for name in ("board_overrides.json", STATUS_FILE):
         try:
             extra.append(os.stat(os.path.join(os.path.dirname(raw), name)).st_mtime_ns)
         except OSError:
             extra.append(None)
-    return jobs + hid + cos + runs + tuple(extra)
+    return jobs + hid + cos + runs + resc + tuple(extra)
 
 
 def _counted_roles_memo(db: Database, criteria, scorer):

@@ -83,8 +83,22 @@ def _group(g: rs.RejectedGroup, window: str, open_: bool, show_all: bool) -> str
 
 def default_count(db: Database, criteria, now: datetime | None = None) -> int:
     """The number the page shows by default (today's roles turned away for their title): the switch on Discover uses it."""
-    rep = rs.rejected_groups(db, criteria, since=window_start("today", now), now=now)
-    return sum(g.count for g in rep.groups if g.code in rs.RESCUABLE_CODES)
+    since = window_start("today", now)
+    sig = None
+    if now is None:  # cache only for the live clock: same data, same day -> same number (rejected_groups is ~0.7 s)
+        from . import board
+        sig = board._db_signature(db)
+        hit = _COUNT_MEMO.get(str(getattr(db, "path", "")))
+        if sig is not None and hit and hit[0] == (sig, since, repr(criteria)):
+            return hit[1]
+    rep = rs.rejected_groups(db, criteria, since=since, now=now)
+    n = sum(g.count for g in rep.groups if g.code in rs.RESCUABLE_CODES)
+    if sig is not None:
+        _COUNT_MEMO[str(getattr(db, "path", ""))] = ((sig, since, repr(criteria)), n)
+    return n
+
+
+_COUNT_MEMO: dict = {}
 
 
 def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None = None, now: datetime | None = None) -> str:
@@ -120,7 +134,7 @@ def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None 
             '<span class="rj-done" hidden><span class="rj-rule-msg"></span> <button type="button" class="rj-undo" data-rule-undo>Undo</button></span>'
             '<span class="rj-err" role="status"></span></span></li>' for x in sugg)
         hint = f'<section class="rj-hint" id="rj-rules"><h2>Rules you keep rescuing</h2><ul class="rj-rules">{items}</ul></section>'
-    body = (f'<div class="dhead">{pages_board.switch(default_count(db, criteria, now), active="filtered")}</div>'
+    body = (f'<div class="dhead">{pages_board.switch(sum(g.count for g in can) if window == "today" else default_count(db, criteria, now), active="filtered")}</div>'
             f'<h1 class="ph">Filtered out roles</h1><div class="rj-switch" role="group" aria-label="Time window">{switch}</div>'
             f'{lead}<div id="rj" data-csrf="1">{groups}</div>{tail}{hint}')
     return views.layout("Filtered out roles", body, csrf=csrf, active="/rejected", counts=counts, scripts=("ui.js", "rejected.js"), styles=("discover.css",))
