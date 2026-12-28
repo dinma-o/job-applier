@@ -392,7 +392,7 @@ def _row(r: dict, max_years: int, *, hidden: bool = False) -> str:
              f'data-text="{escape(text)}" data-rank="{score}" data-band="{escape(band)}" data-whyrank="{escape(whyrank)}" '
              f'data-whyfull="{escape(r.get("whyfull", "") or whyrank)}" data-hidden="{1 if hidden else 0}" data-gaveup="{1 if r.get("gave_up") else 0}" '
              f'data-marked="{1 if r.get("marked") else 0}" data-posted="{escape(ago)}" data-iso="{escape(r["iso"])}" data-flags="{len(flag_list)}" '
-             f'data-new="{1 if r["new"] else 0}" data-intern="{1 if r.get("intern") else 0}" data-remote="{1 if r.get("remote") else 0}" '
+             f'data-new="{1 if r["new"] else 0}" data-seen="{escape(r.get("seen") or "")}" data-intern="{1 if r.get("intern") else 0}" data-remote="{1 if r.get("remote") else 0}" '
              f'data-closes="{escape(closes)}" data-closein="{_days_to(closes)}" data-maybe="{1 if r.get("maybe") else 0}" '
              f'data-maybewhy="{escape(r.get("maybe") or "")}" data-status="{escape(r["status"])}" data-pickable="{1 if r["pickable"] else 0}" '
              f'data-url="{escape(url)}" data-place="{escape(place)}" data-years="{escape(str(r["years"]) if r["years"] else "")}" '
@@ -458,7 +458,8 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
     roles_html = ("".join(_row(r, max_years) for r in rows + maybe_rows) + "".join(_row(r, max_years, hidden=True) for r in hidden_rows))
     empty = "Nothing here yet. Run a check to find roles." if nothing else "No roles match."
     body = (
-        f'{note}<div class="dc" id="dc" data-view="{escape(view)}"><div class="dhead"><div><h1>Discover</h1><p class="mut" id="dsub">{escape(sub)}</p></div>{seg}</div>'
+        f'{note}<div class="dc" id="dc" data-view="{escape(view)}"><div class="dhead"><div><h1>Discover</h1><p class="mut" id="dsub">{escape(sub)}</p>'
+        f'<p class="dayline small" id="dayline" hidden><span id="daytext"></span> <a class="textlink" href="/discover" id="dayclear">Show all</a></p></div>{seg}</div>'
         f'<label class="dsearch">{ICONS["search"]}<input type="search" id="filter" placeholder="Search roles, companies, cities" '
         f'aria-label="Search roles, companies, cities" enterkeyhint="search">{scope}</label>'
         f'<div class="dfilters"><div class="dchips" role="group" aria-label="Filter roles">{chips}</div>'

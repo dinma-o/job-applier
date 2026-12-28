@@ -132,7 +132,7 @@ class RedesignRouteTests(WebBase):
         for path in ("/applications?tab=sent",):
             st, html = self.get(path)
             self.assertEqual(st, 200)
-            self.assertIn("<h1 class=\"ph\">History", html)
+            self.assertIn("<h1 class=\"ph\">Applications", html)  # heading is now Applications (Sent tab)
             self.assertIn('class="stagesel st-interview"', html)
             self.assertIn('data-hstage="interview"', html)
             self.assertIn('href="https://example.com/j1"', html)
@@ -154,7 +154,7 @@ class RedesignRouteTests(WebBase):
         self.assertIn("Filtered out", disc)
 
     def test_applications_page_and_fragment(self):
-        st, html = self.get("/applications")
+        st, html = self.get("/applications?tab=progress")  # nothing in flight, so the bare URL opens Sent
         self.assertIn("<title>Applications</title>", html)
         self.assertIn("apps.js", html)
         self.assertIn("Remembered on this device only", html)

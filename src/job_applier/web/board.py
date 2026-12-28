@@ -122,13 +122,17 @@ def _db_signature(db: Database):
                                      "(SELECT COUNT(*) FROM fetch_run_summaries WHERE state = 'running')").fetchone())
     except Exception:  # noqa: BLE001 - no fingerprint, no cache
         return None
+    try:
+        resc = tuple(db.conn.execute("SELECT COUNT(*), MAX(rowid) FROM rescues").fetchone())
+    except Exception:  # noqa: BLE001 - an old database without the table
+        resc = (None,)
     extra = []
     for name in ("board_overrides.json", STATUS_FILE):
         try:
             extra.append(os.stat(os.path.join(os.path.dirname(raw), name)).st_mtime_ns)
         except OSError:
             extra.append(None)
-    return jobs + hid + cos + runs + tuple(extra)
+    return jobs + hid + cos + runs + resc + tuple(extra)
 
 
 def _counted_roles_memo(db: Database, criteria, scorer):
@@ -361,9 +365,9 @@ def needs_kind(r: dict) -> dict:
     if nk == "create_account_confirm":
         return {"kind": "confirm", "chip": "Account", "action": "Create account"}
     if nk == "email_code":
-        return {"kind": "account", "chip": "Email code", "action": "Open"}
+        return {"kind": "account", "chip": "Email code", "action": "Enter email code"}
     if nk == "consent_boxes":
-        return {"kind": "consent", "chip": "Consent", "action": "Open"}
+        return {"kind": "consent", "chip": "Consent", "action": "Tick consent boxes"}
     if reason in ("login", "verify_login", "needs_login") or text.startswith(("Create your", "Sign in to")):
         return {"kind": "account", "chip": "Account", "action": "Create account" if text.startswith("Create your") else "Sign in"}
     if reason == "needs_input" or "question" in text.lower():
@@ -373,10 +377,47 @@ def needs_kind(r: dict) -> dict:
     if reason == "verify":
         return {"kind": "account", "chip": "Email", "action": "Open"}
     if reason == "captcha":
-        return {"kind": "captcha", "chip": "Captcha", "action": "Open"}
+        return {"kind": "captcha", "chip": "Captcha", "action": "Solve on the Mac", "note": "A captcha has to be solved in the Mac window."}
     if reason == "consent":
-        return {"kind": "consent", "chip": "Consent", "action": "Open"}
+        return {"kind": "consent", "chip": "Consent", "action": "Tick consent boxes"}
     return {"kind": "other", "chip": "Needs you", "action": "Open"}
+
+
+# One primary action per card, the same on the Applications board and list (Home and Needs you can use it too).
+# Returns {"label", "href", "act", "secondary": [{"label", "href", "act"}], "note"}: exactly one of href (a link) or act
+# (a button hook: start, reopen, login, account, formlink, confirm) is set. Needs-you labels come from needs_kind,
+# so the words match the Needs you page; pages_board.action_buttons renders those same buttons.
+def card_action(r: dict, col: str = "") -> dict:
+    """``col``: picked | filling | needs | ready | sent (derived from r["status"] when empty)."""
+    ref = r.get("ref", "")
+    col = col or {"selected": "picked", "tailoring": "filling", "filling": "filling", "ready_to_review": "ready",
+                  "submitted": "sent"}.get(r.get("status", ""), "needs" if r.get("status") in NEEDS_STATES or r.get("text") else "sent")
+    back = "?back=applications"
+    if col == "picked":
+        ahead = int(r.get("ahead") or 0)
+        return {"label": "Start now", "href": "", "act": "start", "note": f"Starts after {ahead} other{'' if ahead == 1 else 's'}" if ahead else "",
+                "secondary": [{"label": "Remove", "href": "", "act": "unselect"}]}
+    if col == "filling":
+        if r.get("needs_reopen"):
+            return {"label": "Resume", "href": "", "act": "reopen", "note": "", "secondary": []}
+        return {"label": "Watch", "href": f"/live/{ref}{back}", "act": "", "note": "", "secondary": []}
+    if col == "needs":
+        k = needs_kind(r)
+        act = {"stopped": "reopen", "signin": "login", "confirm": "account", "noform": "formlink"}.get(k["kind"], "")
+        href = "" if act else f"/live/{ref}{back}"
+        if k["kind"] == "noform":
+            return {"label": "Give the form link", "href": "", "act": "formlink", "note": "",
+                    "secondary": [{"label": "Dismiss", "href": "", "act": "dismiss"}]}
+        return {"label": k["action"], "href": href, "act": act, "note": k.get("note", ""), "secondary": []}
+    if col == "ready":
+        return {"label": "Re-open" if r.get("needs_reopen") else "Check and send", "href": f"/review/{ref}{back}", "act": "",
+                "note": "", "secondary": []}
+    # sent: email hooks first (nothing sets them today), else View opens the row in the Sent list
+    if r.get("email_suggestion"):
+        return {"label": f"Confirm: {r['email_suggestion']}", "href": "", "act": "confirm", "note": "", "secondary": []}
+    if r.get("email_configured") and r.get("no_confirmation"):
+        return {"label": "Add confirmation", "href": "", "act": "markconfirmed", "note": "", "secondary": []}
+    return {"label": "View", "href": f"/applications?tab=sent#app-{ref}", "act": "", "note": "", "secondary": []}
 
 
 def progress_counts(rows: list[dict]) -> dict:

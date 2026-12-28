@@ -18,7 +18,7 @@ class WebEmailTests(WebBase):
         for aid, co, role in (("q1", "Quillon Labs", "Data Engineer"), ("b1", "Brindle Co", "Web Developer"),
                               ("z1", "Zephyr Works", "Backend Engineer")):
             self.db.upsert_application(Application(application_id=aid, job_id=aid, company=co, role=role,
-                                                   status=AppStatus.APPLIED, date_applied="2027-02-20"))
+                                                   status=AppStatus.APPLIED, date_applied="2020-01-01"))
         apply.run_sync(self.db, ENV, Opener(FEED), NOW)
 
     def page(self, path):
@@ -59,6 +59,19 @@ class WebEmailTests(WebBase):
         self.assertEqual(st, 200)
         self.assertNotIn("tok-secret", json.dumps(out))
         self.assertNotIn("script.example.com", json.dumps(out))
+
+    def test_home_inbox_tile_and_sent_cards(self):
+        with mock.patch.dict(os.environ, ENV):
+            h = self.page("/")
+            sent = self.page("/applications?tab=sent")
+            board = self.page("/applications")
+        self.assertIn("to confirm", h)
+        self.assertNotIn("Email not connected", h)
+        self.assertIn("No confirmation yet", sent + board)
+        self.assertIn("js-mailconfirm", board)
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("MAILTRACK_URL", None)
+            self.assertIn("Email not connected", self.page("/"))
 
     def test_settings_with_and_without_email(self):
         with mock.patch.dict(os.environ, {}):

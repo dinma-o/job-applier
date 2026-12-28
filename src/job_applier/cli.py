@@ -2033,6 +2033,17 @@ def cmd_health(ctx: Context) -> int:
     return 0
 
 
+def cmd_skills(ctx: Context) -> int:
+    """Refresh the skills tables behind the Insights page (free: no model, no network)."""
+    from . import skills
+
+    n = skills.refresh(ctx.db, ctx.settings)
+    print(f"Skills refreshed: {n['skills']} in the taxonomy, {n['jobs_with_text']} roles with text, "
+          f"{n['jobs_with_score']} roles with scored requirements, {n['job_skill_rows']} role-skill rows, "
+          f"{n['profile_skills']} profile skills.")
+    return 0
+
+
 # ------------------------------------------------------------------------ parser
 
 
@@ -2244,6 +2255,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--next-date", help="ISO date for the next action")
     sp.add_argument("--notes")
 
+    add("skills", cmd_skills, "refresh the skills taxonomy tables behind the Insights page (free, no model, no network)")
     sp = add("digest", cmd_digest, "write the daily digest markdown (and email it if enabled)")
     sp.add_argument("--since", help="ISO timestamp, default 24h ago")
     sp.add_argument("--email", action="store_true")

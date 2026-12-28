@@ -1,0 +1,225 @@
+# Canonical skills for the Insights page (`./run skills`). Matching is free: no LLM, no network.
+#
+# Each skill:  id, name, cat, aliases = [...]  (the name is always an alias too; add noname = true to drop it)
+# Matching is case-insensitive with word boundaries, so "java" never matches "javascript" and "c" never matches "c++".
+# Ambiguous words (Go, R, C, Rust, Swift ...) go in `cs` instead: they match only with that exact capitalisation AND
+# one of the `ctx` words within 70 characters, and not when followed by one of the `nb` words ("Go to market").
+# Categories: language, framework, cloud, db, tool, practice, domain.
+
+skills = [
+  # languages
+  {id="python", name="Python", cat="language", aliases=["python3"]},
+  {id="java", name="Java", cat="language", aliases=["jdk", "j2ee", "jvm"]},
+  {id="javascript", name="JavaScript", cat="language", aliases=["js", "ecmascript", "es6"]},
+  {id="typescript", name="TypeScript", cat="language", aliases=[]},
+  {id="cpp", name="C++", cat="language", aliases=["cpp", "c plus plus", "c++11", "c++14", "c++17", "c++20"], noname=false},
+  {id="csharp", name="C#", cat="language", aliases=["c sharp", "csharp"]},
+  {id="c", name="C", cat="language", noname=true, cs=["C"], ctx=["c++", "embedded", "linux", "kernel", "firmware", "programming", "language", "python", "rust", "assembly", "systems", "rtos"], nb=["level", "suite", "team", "section"]},
+  {id="go", name="Go", cat="language", aliases=["golang"], noname=true, cs=["Go"], ctx=["python", "java", "kubernetes", "backend", "programming", "language", "rust", "docker", "microservices", "c++", "node", "grpc", "software", "engineer", "developer"], nb=["-to", "to", "beyond", "above", "the", "further", "forward", "live", "through", "with us", "after", "for it", "ahead", "into", "from"]},
+  {id="rust", name="Rust", cat="language", noname=true, cs=["Rust"], ctx=["c++", "systems", "programming", "language", "memory", "go", "python", "backend", "software", "engineer", "developer"]},
+  {id="r", name="R", cat="language", noname=true, cs=["R"], ctx=["statistic", "python", "ggplot", "tidyverse", "data", "programming", "language", "sql", "shiny", "analysis", "matlab", "sas", "spss"], nb=["&"]},
+  {id="swift", name="Swift", cat="language", noname=true, cs=["Swift"], ctx=["ios", "apple", "xcode", "objective-c", "macos", "swiftui", "mobile", "programming", "language", "uikit"]},
+  {id="kotlin", name="Kotlin", cat="language"},
+  {id="objective-c", name="Objective-C", cat="language", aliases=["objc", "objective c"]},
+  {id="ruby", name="Ruby", cat="language", noname=true, cs=["Ruby"], ctx=["rails", "gem", "rspec", "programming", "language", "python", "backend", "software", "engineer", "developer"]},
+  {id="php", name="PHP", cat="language"},
+  {id="scala", name="Scala", cat="language", noname=true, cs=["Scala"], ctx=["spark", "java", "jvm", "functional", "programming", "language", "akka", "kafka", "software", "engineer", "developer"]},
+  {id="dart", name="Dart", cat="language", noname=true, cs=["Dart"], ctx=["flutter", "programming", "language", "mobile", "app"]},
+  {id="julia", name="Julia", cat="language", noname=true, cs=["Julia"], ctx=["python", "matlab", "programming", "language", "numerical", "scientific", "r"]},
+  {id="perl", name="Perl", cat="language", noname=true, cs=["Perl"], ctx=["python", "bash", "scripting", "programming", "language", "unix", "linux", "ruby"]},
+  {id="bash", name="Bash", cat="language", aliases=["shell scripting", "shell script", "shell scripts", "zsh", "sh scripting"]},
+  {id="powershell", name="PowerShell", cat="language"},
+  {id="sql", name="SQL", cat="language", aliases=["t-sql", "pl/sql", "plsql", "tsql"]},
+  {id="matlab", name="MATLAB", cat="language", aliases=["simulink"]},
+  {id="lua", name="Lua", cat="language", noname=true, cs=["Lua"], ctx=["scripting", "game", "programming", "language", "embedded"]},
+  {id="haskell", name="Haskell", cat="language"},
+  {id="elixir", name="Elixir", cat="language", aliases=["phoenix framework"]},
+  {id="erlang", name="Erlang", cat="language"},
+  {id="clojure", name="Clojure", cat="language"},
+  {id="assembly", name="Assembly", cat="language", noname=true, aliases=["assembly language", "x86 assembly", "arm assembly"]},
+  {id="verilog", name="Verilog", cat="language", aliases=["systemverilog", "vhdl"]},
+  {id="html-css", name="HTML/CSS", cat="language", aliases=["html", "css", "html5", "css3", "sass", "scss", "less css"]},
+  {id="graphql", name="GraphQL", cat="language", aliases=["apollo graphql"]},
+  {id="cobol", name="COBOL", cat="language"},
+  {id="abap", name="ABAP", cat="language"},
+  {id="apex", name="Apex", cat="language", noname=true, aliases=["salesforce apex"]},
+  # web and app frameworks
+  {id="react", name="React", cat="framework", aliases=["react.js", "reactjs", "react js"]},
+  {id="react-native", name="React Native", cat="framework"},
+  {id="angular", name="Angular", cat="framework", aliases=["angularjs", "angular.js"]},
+  {id="vue", name="Vue", cat="framework", aliases=["vue.js", "vuejs", "vue js", "nuxt", "nuxt.js"]},
+  {id="svelte", name="Svelte", cat="framework", aliases=["sveltekit"]},
+  {id="nextjs", name="Next.js", cat="framework", aliases=["nextjs", "next js"]},
+  {id="redux", name="Redux", cat="framework"},
+  {id="jquery", name="jQuery", cat="framework"},
+  {id="nodejs", name="Node.js", cat="framework", aliases=["nodejs", "node js", "express.js", "expressjs", "nestjs", "nest.js"]},
+  {id="django", name="Django", cat="framework", aliases=["django rest framework", "drf"]},
+  {id="flask", name="Flask", cat="framework", noname=true, cs=["Flask"], ctx=["python", "api", "django", "fastapi", "web", "backend"]},
+  {id="fastapi", name="FastAPI", cat="framework"},
+  {id="spring", name="Spring", cat="framework", noname=true, aliases=["spring boot", "springboot", "spring framework", "spring mvc", "spring cloud"], cs=["Spring"], ctx=["java", "boot", "framework", "kotlin", "backend", "microservices"]},
+  {id="dotnet", name=".NET", cat="framework", aliases=["dotnet", "asp.net", "asp.net core", ".net core", "net framework", "blazor", "entity framework"]},
+  {id="rails", name="Ruby on Rails", cat="framework", aliases=["rails", "ror"], noname=false},
+  {id="laravel", name="Laravel", cat="framework", aliases=["symfony"]},
+  {id="flutter", name="Flutter", cat="framework"},
+  {id="android", name="Android", cat="framework", aliases=["android sdk", "android studio", "jetpack compose"]},
+  {id="ios", name="iOS", cat="framework", aliases=["swiftui", "uikit", "xcode", "cocoa touch"]},
+  {id="qt", name="Qt", cat="framework", noname=true, cs=["Qt", "QT"], ctx=["c++", "gui", "qml", "desktop", "embedded", "cross-platform"]},
+  {id="electron", name="Electron", cat="framework", noname=true, cs=["Electron"], ctx=["desktop", "javascript", "node", "app", "chromium"]},
+  {id="unity", name="Unity", cat="framework", noname=true, cs=["Unity"], ctx=["game", "c#", "3d", "xr", "vr", "ar", "engine", "unreal"]},
+  {id="unreal", name="Unreal Engine", cat="framework", aliases=["unreal"]},
+  {id="tailwind", name="Tailwind", cat="framework", aliases=["tailwindcss", "tailwind css", "bootstrap"]},
+  {id="webpack", name="Webpack", cat="tool", aliases=["vite", "babel"]},
+  {id="rest", name="REST APIs", cat="practice", aliases=["rest api", "rest apis", "restful", "restful api", "restful apis", "rest services", "web services", "http apis", "web apis", "api development", "api design"], cs=["REST"], ctx=["api", "apis", "http", "json", "service", "services", "web"]},
+  {id="grpc", name="gRPC", cat="practice", aliases=["protobuf", "protocol buffers", "thrift"]},
+  {id="microservices", name="Microservices", cat="practice", aliases=["microservice", "service-oriented architecture", "soa", "distributed systems", "distributed system"]},
+  {id="websockets", name="WebSockets", cat="practice", aliases=["websocket", "web sockets"]},
+  # cloud and platforms
+  {id="aws", name="AWS", cat="cloud", aliases=["amazon web services", "ec2", "lambda", "s3", "cloudformation", "dynamodb", "amazon ec2", "cloudwatch", "eks", "ecs", "sqs", "sns", "redshift", "aws glue"]},
+  {id="azure", name="Azure", cat="cloud", aliases=["microsoft azure", "azure devops", "azure functions", "azure data factory", "synapse"]},
+  {id="gcp", name="GCP", cat="cloud", aliases=["google cloud", "google cloud platform", "bigquery", "gke", "cloud run", "dataflow", "pub/sub", "vertex ai"]},
+  {id="kubernetes", name="Kubernetes", cat="cloud", aliases=["k8s", "helm", "openshift", "kubectl"]},
+  {id="docker", name="Docker", cat="cloud", aliases=["containers", "containerization", "containerized", "containerisation", "podman", "dockerfile"]},
+  {id="terraform", name="Terraform", cat="cloud", aliases=["infrastructure as code", "iac", "pulumi", "cloudformation templates"]},
+  {id="ansible", name="Ansible", cat="cloud", aliases=["puppet", "chef", "saltstack", "configuration management"]},
+  {id="serverless", name="Serverless", cat="cloud", aliases=["serverless computing", "faas"]},
+  {id="openstack", name="OpenStack", cat="cloud"},
+  {id="vmware", name="VMware", cat="cloud", aliases=["vsphere", "esxi", "virtualization", "virtualisation", "hyper-v"]},
+  {id="linux", name="Linux", cat="tool", aliases=["unix", "ubuntu", "debian", "rhel", "red hat", "centos", "linux/unix"]},
+  {id="windows-server", name="Windows Server", cat="tool", aliases=["active directory", "group policy", "windows administration", "powershell dsc"]},
+  {id="macos", name="macOS", cat="tool", aliases=["mac os", "os x", "jamf"]},
+  {id="networking", name="Networking", cat="tool", aliases=["tcp/ip", "tcp", "dns", "dhcp", "vpn", "bgp", "ospf", "vlan", "lan/wan", "routing and switching", "cisco", "firewalls", "firewall", "load balancing", "load balancer", "cdn"]},
+  # data stores
+  {id="postgres", name="PostgreSQL", cat="db", aliases=["postgres", "postgresql", "psql", "postgis"]},
+  {id="mysql", name="MySQL", cat="db", aliases=["mariadb", "aurora"]},
+  {id="sqlserver", name="SQL Server", cat="db", aliases=["mssql", "ms sql", "microsoft sql server", "ssis", "ssrs"]},
+  {id="oracle", name="Oracle", cat="db", noname=true, aliases=["oracle database", "oracle db", "oracle sql", "oracle 12c", "oracle 19c"], cs=["Oracle"], ctx=["database", "sql", "pl/sql", "dba", "rdbms", "db"]},
+  {id="sqlite", name="SQLite", cat="db"},
+  {id="mongodb", name="MongoDB", cat="db", aliases=["mongo", "dynamodb nosql"]},
+  {id="nosql", name="NoSQL", cat="db", aliases=["no-sql", "cassandra", "couchbase", "couchdb", "hbase", "cosmos db", "cosmosdb"]},
+  {id="redis", name="Redis", cat="db", aliases=["memcached", "valkey"]},
+  {id="elasticsearch", name="Elasticsearch", cat="db", aliases=["elastic search", "opensearch", "solr", "lucene", "elk stack", "elk"]},
+  {id="snowflake", name="Snowflake", cat="db", aliases=["databricks sql"]},
+  {id="databases", name="Relational databases", cat="db", aliases=["rdbms", "relational database", "relational databases", "database design", "data modeling", "data modelling", "schema design", "query optimization", "query optimisation", "stored procedures"]},
+  {id="neo4j", name="Neo4j", cat="db", aliases=["graph database", "graph databases"]},
+  {id="vector-db", name="Vector databases", cat="db", aliases=["vector database", "pinecone", "weaviate", "pgvector", "faiss"]},
+  # data and ML
+  {id="spark", name="Apache Spark", cat="tool", aliases=["pyspark", "spark sql", "spark streaming", "apache spark"], cs=["Spark"], ctx=["hadoop", "databricks", "scala", "big data", "data", "pyspark", "cluster", "etl"]},
+  {id="kafka", name="Kafka", cat="tool", aliases=["apache kafka", "kinesis", "rabbitmq", "pulsar", "message queue", "message queues", "message broker", "event streaming", "event-driven"]},
+  {id="airflow", name="Airflow", cat="tool", aliases=["apache airflow", "dagster", "prefect", "luigi"]},
+  {id="dbt", name="dbt", cat="tool", aliases=["data build tool"]},
+  {id="hadoop", name="Hadoop", cat="tool", aliases=["hdfs", "big data", "trino", "flink"]},
+  {id="etl", name="ETL", cat="practice", aliases=["elt", "data pipelines", "data pipeline", "data warehousing", "data warehouse", "data lake", "data integration", "data engineering"]},
+  {id="pandas", name="pandas", cat="tool", aliases=["numpy", "scipy", "polars", "jupyter", "jupyter notebooks"]},
+  {id="scikit", name="scikit-learn", cat="tool", aliases=["sklearn", "scikit learn", "xgboost", "lightgbm"]},
+  {id="pytorch", name="PyTorch", cat="tool", aliases=["torch"]},
+  {id="tensorflow", name="TensorFlow", cat="tool", aliases=["keras", "jax", "tflite"]},
+  {id="ml", name="Machine learning", cat="domain", aliases=["machine-learning", "ml", "deep learning", "neural networks", "neural network", "mlops", "ml models", "ml systems", "model training"]},
+  {id="nlp", name="NLP", cat="domain", aliases=["natural language processing", "text mining", "transformers", "hugging face", "huggingface", "spacy", "nltk"]},
+  {id="llm", name="LLMs", cat="domain", aliases=["llm", "large language models", "large language model", "generative ai", "gen ai", "genai", "prompt engineering", "rag", "retrieval augmented generation", "langchain", "openai api", "agentic", "ai agents", "chatgpt", "gpt-4", "copilot"]},
+  {id="cv", name="Computer vision", cat="domain", aliases=["image processing", "opencv", "object detection", "image recognition", "yolo"]},
+  {id="statistics", name="Statistics", cat="domain", aliases=["statistical analysis", "statistical modeling", "statistical modelling", "hypothesis testing", "a/b testing", "ab testing", "experimentation", "regression analysis", "forecasting", "time series"]},
+  {id="data-analysis", name="Data analysis", cat="domain", aliases=["data analytics", "data analyst", "exploratory data analysis", "eda", "data mining", "data science"], generic=true},
+  {id="tableau", name="Tableau", cat="tool", aliases=["power bi", "powerbi", "looker", "metabase", "superset", "qlik", "qlikview", "business intelligence", "data visualization", "data visualisation", "dashboards", "grafana"]},
+  {id="excel", name="Excel", cat="tool", noname=true, aliases=["microsoft excel", "ms excel", "excel spreadsheets", "excel macros", "vba", "google sheets", "spreadsheets", "spreadsheet", "pivot tables"], cs=["Excel"], ctx=["microsoft", "spreadsheet", "word", "powerpoint", "office", "vba", "formulas", "pivot", "sql", "tableau", "data"], nb=["at", "in", "as", "under", "with", "on", "when", "within"]},
+  {id="ms-office", name="Microsoft Office", cat="tool", aliases=["microsoft office", "office 365", "microsoft 365", "m365", "powerpoint", "sharepoint", "outlook"]},
+  # devops, tooling
+  {id="git", name="Git", cat="tool", aliases=["github", "gitlab", "bitbucket", "version control", "source control", "gitflow", "git flow", "subversion", "svn"]},
+  {id="cicd", name="CI/CD", cat="practice", aliases=["ci/cd", "cicd", "ci-cd", "continuous integration", "continuous delivery", "continuous deployment", "build pipelines", "deployment pipelines", "release engineering", "build and release"]},
+  {id="jenkins", name="Jenkins", cat="tool", aliases=["github actions", "gitlab ci", "circleci", "travis ci", "teamcity", "bamboo", "argo cd", "argocd", "azure pipelines", "buildkite"]},
+  {id="devops", name="DevOps", cat="practice", aliases=["site reliability", "sre", "platform engineering", "infrastructure engineering", "devsecops"]},
+  {id="monitoring", name="Monitoring", cat="tool", aliases=["observability", "prometheus", "datadog", "splunk", "new relic", "opentelemetry", "pagerduty", "sentry", "logging and monitoring", "alerting", "nagios", "dynatrace", "grafana loki"], noname=true},
+  {id="jira", name="Jira", cat="tool", aliases=["confluence", "trello", "asana", "azure boards", "servicenow", "service now", "zendesk", "ticketing systems", "itsm", "itil"]},
+  {id="postman", name="Postman", cat="tool", aliases=["swagger", "openapi", "insomnia"]},
+  {id="vscode", name="IDEs", cat="tool", aliases=["visual studio", "vs code", "vscode", "intellij", "eclipse", "pycharm", "vim", "emacs"]},
+  {id="figma", name="Figma", cat="tool", aliases=["sketch app", "adobe xd", "invision", "photoshop", "illustrator", "adobe creative suite", "adobe creative cloud", "wireframes", "wireframing", "prototyping"]},
+  {id="cmake", name="CMake", cat="tool", aliases=["makefile", "makefiles", "bazel", "gradle", "maven", "ninja build", "npm", "conda", "nuget"]},
+  # testing and practices
+  {id="testing", name="Testing", cat="practice", aliases=["unit testing", "unit tests", "unit test", "integration testing", "integration tests", "automated testing", "test automation", "automated tests", "test-driven development", "tdd", "bdd", "regression testing", "functional testing", "test cases", "test plans", "test planning", "end-to-end testing", "e2e testing", "software testing", "test strategy", "testing frameworks"], noname=true},
+  {id="qa", name="QA", cat="practice", aliases=["quality assurance", "quality engineering", "manual testing", "exploratory testing", "uat", "user acceptance testing", "defect tracking", "bug tracking", "sdet", "qa engineer"]},
+  {id="selenium", name="Selenium", cat="tool", aliases=["webdriver", "appium", "robot framework", "testng", "cucumber", "katalon", "testcomplete", "ranorex"]},
+  {id="playwright", name="Playwright", cat="tool", aliases=["cypress", "puppeteer", "testcafe", "webdriverio"]},
+  {id="junit", name="JUnit", cat="tool", aliases=["pytest", "unittest", "nunit", "xunit", "mocha", "jest", "jasmine", "mockito", "gtest", "googletest", "rspec"]},
+  {id="load-testing", name="Performance testing", cat="practice", aliases=["load testing", "performance testing", "stress testing", "jmeter", "gatling", "locust", "k6"]},
+  {id="agile", name="Agile", cat="practice", aliases=["scrum", "kanban", "sprint planning", "sprints", "safe framework", "agile methodologies", "agile methodology", "agile development"]},
+  {id="code-review", name="Code review", cat="practice", aliases=["code reviews", "pull requests", "peer review", "pair programming"], generic=true},
+  {id="oop", name="OOP", cat="practice", aliases=["object-oriented", "object oriented", "object-oriented programming", "design patterns", "solid principles", "software design", "software architecture", "system design", "architecture patterns", "domain-driven design", "ddd", "clean architecture"], generic=true},
+  {id="algorithms", name="Data structures and algorithms", cat="practice", aliases=["data structures", "algorithms", "algorithm design", "computer science fundamentals", "cs fundamentals", "problem solving algorithms"], generic=true},
+  {id="multithreading", name="Concurrency", cat="practice", aliases=["multithreading", "multi-threading", "multithreaded", "concurrency", "concurrent programming", "parallel programming", "async programming", "asynchronous programming", "asyncio", "cuda", "gpu programming", "openmp"]},
+  {id="performance", name="Performance tuning", cat="practice", aliases=["performance optimization", "performance optimisation", "performance tuning", "profiling", "low latency", "scalability", "high availability", "high-availability", "caching"], generic=true},
+  {id="debugging", name="Debugging", cat="practice", aliases=["troubleshooting", "root cause analysis", "root-cause analysis", "incident response", "on-call", "production support", "application support", "technical support"], generic=true},
+  {id="documentation", name="Technical documentation", cat="practice", aliases=["technical documentation", "technical writing", "documentation", "api documentation", "runbooks"], generic=true},
+  {id="api-integration", name="API integration", cat="practice", aliases=["api integrations", "third-party integrations", "webhooks", "oauth", "oauth2", "jwt", "soap", "xml", "json", "yaml"], generic=true},
+  {id="auth", name="Authentication", cat="practice", aliases=["authentication", "authorization and authentication", "sso", "saml", "openid", "oidc", "ldap", "identity and access management", "iam", "okta"]},
+  # security
+  {id="security", name="Security", cat="domain", aliases=["cybersecurity", "cyber security", "information security", "infosec", "application security", "appsec", "owasp", "penetration testing", "pen testing", "vulnerability management", "vulnerability assessment", "secure coding", "threat modeling", "threat modelling", "encryption", "cryptography", "siem", "soc analyst", "incident handling", "security operations"], noname=true},
+  {id="compliance", name="Compliance", cat="domain", aliases=["soc 2", "soc2", "iso 27001", "hipaa", "gdpr", "pci", "pci-dss", "nist", "sox", "regulatory compliance", "risk management"], noname=true},
+  # embedded and hardware
+  {id="embedded", name="Embedded systems", cat="domain", aliases=["embedded software", "embedded firmware", "firmware", "microcontroller", "microcontrollers", "rtos", "freertos", "arduino", "raspberry pi", "stm32", "arm cortex", "device drivers", "bare metal", "bare-metal", "yocto", "buildroot", "can bus", "i2c", "spi", "uart", "iot"]},
+  {id="fpga", name="FPGA", cat="domain", aliases=["asic", "rtl", "circuit design", "pcb design", "schematic capture", "altium", "oscilloscope", "analog circuits", "digital design"]},
+  {id="robotics", name="Robotics", cat="domain", aliases=["ros2", "slam", "motion planning", "control systems", "pid control", "autonomous systems", "autonomous vehicles"]},
+  {id="gamedev", name="Game development", cat="domain", aliases=["game development", "game engine", "game engines", "gameplay programming", "graphics programming", "opengl", "vulkan", "directx", "shaders", "webgl", "three.js", "3d graphics"]},
+  # business / product
+  {id="salesforce", name="Salesforce", cat="tool", aliases=["sfdc", "salesforce crm", "lightning web components", "lwc", "visualforce", "hubspot", "crm", "dynamics 365", "workday", "sap", "netsuite", "servicenow development"]},
+  {id="sap", name="SAP", cat="tool", noname=true, aliases=["sap erp", "sap hana", "sap s/4hana", "s/4hana", "erp systems", "erp", "oracle ebs", "oracle fusion", "peoplesoft"], cs=["SAP"], ctx=["erp", "abap", "hana", "modules", "implementation", "functional"]},
+  {id="wordpress", name="WordPress", cat="tool", aliases=["shopify", "drupal", "magento", "woocommerce", "wix", "squarespace", "cms", "content management system", "contentful", "strapi"]},
+  {id="seo", name="SEO", cat="domain", aliases=["search engine optimization", "search engine optimisation", "google analytics", "google tag manager", "digital marketing", "adwords", "marketing automation", "email marketing", "content marketing", "social media"]},
+  {id="product", name="Product management", cat="domain", aliases=["product management", "product manager", "roadmap", "roadmaps", "product roadmap", "user stories", "requirements gathering", "stakeholder management", "business analysis", "business requirements", "business analyst", "process improvement"], generic=true},
+  {id="ux", name="UX design", cat="domain", aliases=["ux", "ui design", "ui/ux", "user experience", "user interface design", "user research", "usability testing", "design systems", "accessibility", "wcag", "aria", "responsive design", "interaction design"]},
+  {id="fintech", name="Fintech", cat="domain", aliases=["payments", "payment processing", "banking", "financial services", "trading systems", "capital markets", "fintech", "stripe"], generic=true},
+  {id="healthcare", name="Healthcare IT", cat="domain", aliases=["healthcare", "health care", "ehr", "emr", "hl7", "fhir", "medical devices"]},
+  {id="gis", name="GIS", cat="domain", aliases=["arcgis", "qgis", "geospatial", "remote sensing", "openstreetmap"]},
+  {id="blockchain", name="Blockchain", cat="domain", aliases=["web3", "solidity", "smart contracts", "ethereum", "bitcoin", "cryptocurrency", "defi"]},
+  {id="mobile", name="Mobile development", cat="domain", aliases=["mobile development", "mobile apps", "mobile app development", "mobile applications", "cross-platform mobile", "app store", "google play"]},
+  {id="frontend", name="Front-end", cat="domain", aliases=["front-end", "front end", "frontend", "single page applications", "single-page applications", "state management", "web components"], generic=true},
+  {id="backend", name="Back-end", cat="domain", aliases=["back-end", "back end", "backend", "server-side", "server side", "full-stack", "full stack", "fullstack"], generic=true},
+  {id="etl-tools", name="Informatica", cat="tool", aliases=["talend", "datastage", "fivetran", "airbyte", "mulesoft", "boomi", "alteryx"]},
+  {id="rpa", name="RPA", cat="tool", aliases=["uipath", "automation anywhere", "blue prism", "power automate", "power apps", "zapier", "low-code", "low code", "no-code", "no code", "n8n"]},
+  {id="technical-support", name="Help desk", cat="practice", aliases=["help desk", "helpdesk", "service desk", "desktop support", "it support", "end user support", "end-user support", "hardware troubleshooting", "mdm", "intune", "sccm"]},
+  {id="scripting", name="Scripting", cat="practice", aliases=["scripting", "automation scripts", "task automation"], generic=true},
+  {id="data-structures-sql", name="Database administration", cat="db", aliases=["database administration", "dba", "backup and recovery", "replication", "sharding", "database performance", "index tuning"]},
+  {id="web-scraping", name="Web scraping", cat="tool", aliases=["scraping", "scrapy", "beautifulsoup", "web crawling", "crawlers", "crawler", "selenium scraping"]},
+  {id="mlops-tools", name="MLflow", cat="tool", aliases=["kubeflow", "sagemaker", "weights and biases", "wandb", "feature store", "model deployment", "model serving"]},
+  {id="spreadsheets-sql", name="Reporting", cat="practice", aliases=["reporting", "report writing", "kpi", "kpis", "data reporting", "ad hoc reporting"], generic=true},
+  {id="communication", name="Cross-team collaboration", cat="practice", aliases=["cross-functional", "cross functional", "cross-team", "mentoring", "mentorship", "technical leadership", "tech lead", "team lead"], generic=true},
+  {id="open-source", name="Open source", cat="practice", aliases=["open-source", "open source contributions"], generic=true},
+  {id="web-performance", name="Web fundamentals", cat="practice", aliases=["http", "https", "web standards", "browser", "cross-browser", "cross browser", "ajax", "cookies", "tls", "ssl"], generic=true},
+  {id="threejs", name="Data visualisation libraries", cat="tool", aliases=["d3", "d3.js", "chart.js", "highcharts", "plotly", "matplotlib", "seaborn", "ggplot", "ggplot2"]},
+  {id="ai", name="AI", cat="domain", aliases=["artificial intelligence", "ai/ml", "ai systems", "ai-powered", "applied ai"], noname=true, cs=["AI"], ctx=["ml", "machine learning", "model", "models", "llm", "generative", "deep learning", "neural", "nlp"], generic=true},
+  {id="spark-streaming", name="Stream processing", cat="practice", aliases=["stream processing", "real-time processing", "real time processing", "streaming data", "event sourcing", "cqrs"]},
+  {id="api-gateway", name="API gateway", cat="tool", aliases=["kong", "nginx", "apache http server", "haproxy", "envoy", "istio", "service mesh", "tomcat", "iis", "gunicorn", "uwsgi"]},
+  {id="orm", name="ORM", cat="tool", aliases=["sqlalchemy", "hibernate", "jpa", "prisma", "sequelize", "typeorm", "active record", "activerecord", "mybatis"]},
+  {id="sdlc", name="SDLC", cat="practice", aliases=["software development life cycle", "software development lifecycle", "software development life-cycle", "full software development lifecycle", "full-lifecycle", "release management", "release planning", "change management", "waterfall", "v-model"], generic=true},
+  {id="linux-admin", name="System administration", cat="practice", aliases=["system administration", "systems administration", "sysadmin", "system administrator", "server administration", "capacity planning", "patch management", "disaster recovery", "backup", "backups"], generic=true}]
+
+# Role family from the job title. The first family with a matching keyword wins; no match = "Other".
+[[family]]
+name = "QA / testing"
+words = ["qa", "quality", "test", "tester", "sdet", "verification"]
+
+[[family]]
+name = "Data / ML"
+words = ["data", "machine learning", "ml", "ai", "scientist", "bi", "etl", "mlops"]
+
+[[family]]
+name = "DevOps / cloud"
+words = ["devops", "sre", "site reliability", "cloud", "infrastructure", "platform", "systems engineer", "network", "sysadmin", "administrator"]
+
+[[family]]
+name = "IT support"
+words = ["support", "help desk", "helpdesk", "technician", "service desk", "desktop"]
+
+[[family]]
+name = "Security"
+words = ["security", "cyber", "soc analyst", "penetration"]
+
+[[family]]
+name = "Embedded / hardware"
+words = ["embedded", "firmware", "hardware", "fpga", "electrical", "robotics", "controls"]
+
+[[family]]
+name = "Analyst"
+words = ["analyst", "business analyst", "consultant", "product", "project", "scrum"]
+
+[[family]]
+name = "Software dev"
+words = ["software", "developer", "engineer", "programmer", "full stack", "full-stack", "backend", "back-end", "frontend", "front-end", "web", "mobile", "ios", "android", "java", "python", "application", "sde", "swe", "intern", "co-op", "coop"]

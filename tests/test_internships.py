@@ -62,12 +62,15 @@ class InternBoardTests(WebBase):
         ok = self.add_job("Software Engineer Intern", desc="Students or recent graduates welcome.")
         bad = self.add_job("Software Developer Intern", desc="Must be returning to school after the work term.")
         token, _ = self.pair()
-        _, _, body = self.request("GET", "/", cookie=token)
+        _, _, body = self.request("GET", "/discover", cookie=token)  # the roles list moved from Home to Discover
         html = body.decode()
         from job_applier.web import board
         self.assertIn(f'data-ref="{board.job_ref(ok.job_id)}"', html)
         self.assertNotIn(board.job_ref(bad.job_id), html)
-        self.assertIn('<span class="tag">Internship</span>', html)
+        import re
+        row = re.search(r'<li[^>]*data-ref="%s"[^>]*>' % board.job_ref(ok.job_id), html).group(0)
+        self.assertIn('data-intern="1"', row)  # Discover marks internships on the row and counts them in the Internships chip
+        self.assertIn("Internships", html)
 
 
 if __name__ == "__main__":

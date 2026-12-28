@@ -131,3 +131,5 @@
  .pg-discover .dspace{height:84px}
  .pg-discover .toast{bottom:calc(150px + env(safe-area-inset-bottom))}
 }
+.pg-discover .dayline{margin:6px 0 0;padding:6px 12px;border-radius:999px;background:#F6D9E6;display:inline-block}
+.pg-discover .dayline a{margin-left:6px;display:inline-block;min-height:24px}

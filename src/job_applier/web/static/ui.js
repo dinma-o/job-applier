@@ -91,3 +91,13 @@
   }
   window.JA = {post: post, get: get, words: words, confirm: confirmSheet, toast: toast, csrf: csrf};
 })();
+/* ?back=applications|home on a hand-off or Check and send link: the page's back link returns there (fixed list, no open redirect) */
+(function () {
+  "use strict";
+  var to = {applications: ["/applications", "Back to Applications"], home: ["/", "Back to Home"]}[new URLSearchParams(location.search).get("back") || ""];
+  if (!to) return;
+  function go() {
+    Array.prototype.forEach.call(document.querySelectorAll("a.backlink"), function (a) { a.href = to[0]; a.textContent = to[1]; });
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", go); else go();
+})();

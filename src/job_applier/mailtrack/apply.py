@@ -319,6 +319,16 @@ def _age(iso: str, now: datetime) -> str:
     return "under an hour ago" if hours < 1 else f"{hours} hours ago" if hours < 48 else f"{hours // 24} days ago"
 
 
+def _hours(iso: str, now: datetime):
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (now - dt).total_seconds() / 3600
+
+
 def email_status(settings, db, env=None, now: datetime | None = None) -> dict:
     """Settings > Email. Env presence only; never the values."""
     env = env if env is not None else os.environ
@@ -332,6 +342,7 @@ def email_status(settings, db, env=None, now: datetime | None = None) -> dict:
             "last_sync": meta.get("last_sync_at", ""), "last_sync_age": _age(meta.get("last_sync_at", ""), now),
             "status": meta.get("last_sync_status", "never"), "error": meta.get("last_error", ""),
             "heartbeat": meta.get("heartbeat", ""), "heartbeat_age": _age(meta.get("heartbeat", ""), now),
+            "heartbeat_age_hours": _hours(meta.get("heartbeat", ""), now),
             "items": int(meta.get("last_item_count", "0") or 0), "unmatched": unmatched, "syncing": syncing(),
             "steps": []}
 
@@ -357,3 +368,31 @@ def _late(db, application_id, env, today) -> bool:
         return (( today or date.today()) - date.fromisoformat(app.date_applied[:10])).days > 2
     except ValueError:
         return False
+
+
+_SUGGEST = {"rejection": "employer said no", "interview": "interview invite", "assessment": "online test",
+            "offer": "offer"}
+
+
+def annotate(db, rows: list[dict], env=None, today: date | None = None) -> None:
+    """Set the Sent-list flags on outcome rows (keys id, key): confirmed_by_email, email_configured, no_confirmation,
+    email_suggestion (plain words) and email_message_id. Four queries however many rows."""
+    cfg = configured(env)
+    for r in rows:
+        r["email_configured"] = cfg
+    if not cfg or not rows or not _ready(db):
+        for r in rows:
+            r["confirmed_by_email"] = r["no_confirmation"] = False
+        return
+    ok = {x[0] for x in db.conn.execute("SELECT DISTINCT application_id FROM application_events WHERE source='mail' "
+                                        "AND to_status='applied' AND undone=0")}
+    sug = {}
+    for aid, typ, mid in db.conn.execute("SELECT application_id,type,message_id FROM mail_events WHERE decision='pending' "
+                                         "AND application_id IS NOT NULL ORDER BY received"):
+        if typ in _SUGGEST:
+            sug[aid] = (_SUGGEST[typ], mid)
+    for r in rows:
+        r["confirmed_by_email"] = r["id"] in ok
+        r["no_confirmation"] = (not r["confirmed_by_email"]) and r.get("key") == "applied" and _late(db, r["id"], env, today)
+        if r["id"] in sug:
+            r["email_suggestion"], r["email_message_id"] = sug[r["id"]]

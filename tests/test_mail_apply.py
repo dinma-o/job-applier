@@ -140,6 +140,20 @@ class ApplyTests(Base):
         self.assertEqual(apply.confirmation(self.db, "q1", ENV, date(2027, 3, 1)), "none_after_2d")
         self.assertIsNone(apply.confirmation(self.db, "q1", ENV, date(2027, 2, 21)))
 
+    def test_annotate_sets_sent_flags(self):
+        self.sync()
+        rows = [{"id": a, "key": "applied"} for a in ("z1", "q1", "b1")]
+        apply.annotate(self.db, rows, ENV, date(2027, 3, 4))
+        by = {r["id"]: r for r in rows}
+        self.assertTrue(by["z1"]["confirmed_by_email"])
+        self.assertFalse(by["z1"]["no_confirmation"])
+        self.assertTrue(by["q1"]["no_confirmation"])
+        self.assertEqual(by["q1"]["email_suggestion"], "interview invite")
+        self.assertEqual(by["q1"]["email_message_id"], "a2")
+        off = [{"id": "q1", "key": "applied"}]
+        apply.annotate(self.db, off, {})
+        self.assertEqual((off[0]["email_configured"], off[0]["no_confirmation"]), (False, False))
+
     def test_apply_never_imports_mailtrack(self):
         for f in (Path(__file__).parents[1] / "src" / "job_applier" / "apply").glob("*.py"):
             self.assertNotIn("mailtrack", f.read_text(), f.name)

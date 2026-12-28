@@ -257,9 +257,11 @@ def _banner(ch: dict | None) -> str:
     short = f"{n} not checked {'today' if ch.get('today') else ch.get('day', '')}".strip()
     retry = (f'<button type="button" class="pill" data-start="retry">Retry {x}<span class="dsk"> {"company" if x == 1 else "companies"}</span></button>'
              if x else "")
+    # only new links to give -> the company list in Settings; anything to retry or wait on -> the Needs you list of them
+    see = "/settings#companies" if (y or z) and not (x or w) else "/needs#unchecked"
     return (f'<div class="ban" id="checkbanner">{ico}<div class="tx"><b><span class="dsk">{escape(head)}</span><span class="mob">{escape(short)}</span></b>'
             f'<span class="dsk">{escape(sub)}</span></div>'
-            f'<div class="bt">{retry}<a class="ghost" href="/needs#unchecked">See which</a></div></div>')
+            f'<div class="bt">{retry}<a class="ghost" href="{see}">See which</a></div></div>')
 
 
 def _check_card(ch: dict | None) -> str:
