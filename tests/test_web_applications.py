@@ -70,6 +70,18 @@ class BoardTests(AppsBase):
         self.assertRegex(sent, r'href="/applications\?tab=sent#app-[0-9a-f]{8}">View')
         self.assertIn('<span class="otag o-interview">Interview</span>', sent)
 
+    def test_selection_only_and_queue_only_ready_items_land_in_ready_to_check(self):
+        j1 = self.pick("ready_to_review")  # a pick row only
+        j2 = self.add_job()  # a queue row only
+        self.db.set_queue(j2.job_id, "ready_to_review")
+        html = self.get("/applications?fragment=1")[1]
+        ready = re.search(r'<section class="bcol bk-ready".*?</section>', html, re.S).group(0)
+        self.assertEqual(ready.count('<li class="bcard bc-ready"'), 2)
+        self.assertIn('<span class="bn">2</span>', ready)
+        self.assertEqual(len(board.review_rows(self.db)), 2)  # the Home / Needs you number
+        self.assertEqual(board.counts(self.db, 0)["queue"], 2)  # the nav badge counts the same in-progress items
+        self.assertEqual(j1.job_id in {r["job_id"] for r in board.queue_rows(self.db)}, True)
+
     def test_fragment_returns_board_and_list_body_only(self):
         self.put((AppStatus.INTERVIEW, {}))
         frag = self.get("/applications?fragment=1")[1]
