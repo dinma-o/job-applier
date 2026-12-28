@@ -58,3 +58,4 @@
  .pf-bank{grid-template-columns:1fr}.pf-bm{justify-content:flex-start}
  .pf-h1{font-size:1.7rem}
 }
+.pf-opt{color:var(--mut);font-size:13px}
