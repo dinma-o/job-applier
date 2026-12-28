@@ -316,6 +316,25 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
                     "needs_reopen": needs_reopen(r["status"], worker, r["job_id"]),
                     "kind": lost_kind(db, r["job_id"], r["status"]) if r["status"] in HANDOFF_STATES else "",
                     "url": (st.job.url if st else "") or ""})
+    # A ready-to-check form can live only in the apply queue (no pick row): the same sources review_rows and the
+    # counts use, so Home, Needs you and the Applications board agree on "Ready to check".
+    by_job = {r["job_id"]: r for r in out}
+    for q in db.list_queue(["ready_to_review"]):
+        jid = q["job_id"]
+        row = by_job.get(jid)
+        if row is not None:
+            if row["status"] not in NEEDS_STATES and row["status"] != "ready_to_review":
+                row["status"] = "ready_to_review"
+                row["needs_reopen"] = needs_reopen("ready_to_review", worker, jid)
+            continue
+        st = db.get_job(jid)
+        if st is None:
+            continue
+        c = db.get_company(st.job.company_id)
+        name = c.name if c else st.job.company_id
+        out.append({"ref": job_ref(jid), "job_id": jid, "company": name, "title": st.job.title, "status": "ready_to_review",
+                    "message": "", "updated": q["updated_at"], "minutes": minutes_since(q["updated_at"]),
+                    "needs_reopen": needs_reopen("ready_to_review", worker, jid), "kind": "", "url": st.job.url or ""})
     return out
 
 
@@ -464,7 +483,9 @@ def needs_counts(needs: list, ch: dict | None) -> dict:
 def counts(db: Database, needs: int) -> dict:
     review = {r["job_id"] for r in db.list_selections(["ready_to_review"])} | \
              {r["job_id"] for r in db.list_queue(["ready_to_review"])}
-    waiting = [r for r in db.list_selections() if r["status"] not in ("cancelled", "submitted", "skipped", "failed", "held")]
+    waiting = {r["job_id"] for r in db.list_selections() if r["status"] not in ("cancelled", "submitted", "skipped", "failed", "held")}
+    # the Applications badge counts what is in progress (Picked, Filling, Needs you, Ready to check), from every source
+    waiting |= review | {r["job_id"] for r in db.list_queue(["needs_human"])}
     out = {"needs": needs, "review": len(review), "queue": len(waiting)}
     try:  # sidebar footer: the latest full / scheduled run (never a subset), honestly described
         run = last_full_run(db)

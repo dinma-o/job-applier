@@ -50,8 +50,17 @@
       var m = c.querySelector("[data-more]"); if (m) m.hidden = true;
     });
   }
+  function boardEl() { return body.querySelector(".board"); }
+  function focusBoard() {  // on a phone the board scrolls sideways: open on Needs you, else the first column with cards
+    var b = boardEl(); if (!b || b.scrollWidth <= b.clientWidth) return;
+    var col = b.querySelector(".bk-needs .bcard") ? b.querySelector(".bk-needs") : null;
+    if (!col) { var c = b.querySelector(".bcard"); col = c ? c.closest(".bcol") : null; }
+    if (col) b.scrollLeft = col.offsetLeft - b.offsetLeft - 8;
+  }
   function render(html) {
+    var old = boardEl(), keep = old ? old.scrollLeft : 0;
     body.innerHTML = html;  // the server's own escaped markup (same origin, same CSP)
+    var nb = boardEl(); if (nb) nb.scrollLeft = keep;  // the poll must not snap the board back
     applyFilter(); since(); cols();
   }
   function refresh() {
@@ -93,6 +102,7 @@
     root.dataset.view = v;
     Array.prototype.forEach.call(document.querySelectorAll(".vbtn"), function (b) { b.setAttribute("aria-pressed", b.dataset.view === v ? "true" : "false"); });
     if (save) { try { localStorage.setItem("ja.appsView", v); } catch (e) { /* private mode */ } }
+    if (v === "board") focusBoard();
   }
   if (root && !root.dataset.force) {
     var sv = null; try { sv = localStorage.getItem("ja.appsView"); } catch (e) { /* ignore */ }
@@ -112,5 +122,5 @@
   document.addEventListener("ja:apps", function () { refresh(); });
   baseline = load();
   if (!baseline) save(current(), Date.now());
-  applyFilter(); since(); schedule();
+  applyFilter(); since(); schedule(); focusBoard();
 })();
