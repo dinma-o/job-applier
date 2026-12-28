@@ -369,7 +369,9 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
     companies = {}
     for cid in {st.job.company_id for st in states}:
         companies[cid] = db.get_company(cid)
-    states = [st for st in states if companies[st.job.company_id] is None or companies[st.job.company_id].active]
+    # a job added by link (source manual_link) belongs to the owner's own list: it stays whatever its company or the rules say
+    states = [st for st in states if st.job.source == "manual_link" or companies[st.job.company_id] is None
+              or companies[st.job.company_id].active]
     titles_at: dict[str, dict[str, set]] = {}  # company -> url -> distinct cleaned titles (a list page has many)
     for st in states:
         n = _norm_url(st.job.url)
@@ -407,16 +409,17 @@ def _counted_roles(db: Database, criteria: Criteria, cname, now: datetime, start
 
     for st in states:
         job = st.job
-        status = location_status(job, criteria)
+        manual = job.source == "manual_link"
+        status = "ok" if manual else location_status(job, criteria)
         if status == "provisional":
             unconfirmed.append(st)
             continue
         if status != "ok":
             continue
-        if not job.description_text.strip():
+        if not job.description_text.strip() and not manual:
             lacking += 1  # the years rule never ran: not counted until the description loads
             continue
-        if blocked(job):
+        if not manual and blocked(job):
             continue  # render-time guard: a stale stored stage never shows a job the title/years rule excludes
         roles.append(role_row(st, ""))
     roles = _collapse_duplicates(roles, companies)

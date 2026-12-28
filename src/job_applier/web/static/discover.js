@@ -61,6 +61,7 @@
     if (tog.week && !within(d.iso, 7)) return false;
     var city = $("f-city").value; if (city && d.city !== city) return false;
     var co = $("f-company").value; if (co && d.company !== co) return false;
+    var sr = $("f-src"); if (sr && sr.value && d.src !== sr.value) return false;
     var loc = $("f-loc").value.toLowerCase().trim(); if (loc && d.loc.indexOf(loc) < 0) return false;
     var days = parseInt($("f-posted").value, 10); if (days && !within(d.iso, days)) return false;
     if ($("f-flags").checked && d.flags === "0") return false;
@@ -192,6 +193,8 @@
     if (d.marked === "1") t.appendChild(tag("Marked company"));
     if (d.intern === "1") t.appendChild(tag("Internship"));
     if (d.flaglist) d.flaglist.split(" · ").forEach(function (f) { t.appendChild(tag(f)); });
+    if (d.src === "link") t.appendChild(tag("Added by link", "b"));
+    if (d.linkwarn) d.linkwarn.split(" · ").forEach(function (f) { t.appendChild(tag(f, "y")); });
     requirements(d.ref);
     var rk = d.whyfull || d.whyrank;
     fill("d-rank", rk ? (d.whyrank && d.whyrank !== rk ? d.whyrank + ". " : "") + rk : "");
@@ -238,7 +241,7 @@
   function reset() { shown = PAGE; render(); }
   $("filter").addEventListener("input", reset);
   $("f-scope").addEventListener("change", function () { scope = $("f-scope").value; reset(); });
-  ["f-city", "f-company", "f-posted", "f-flags", "group"].forEach(function (id) { $(id).addEventListener("change", reset); });
+  ["f-city", "f-company", "f-src", "f-posted", "f-flags", "group"].forEach(function (id) { $(id).addEventListener("change", reset); });
   $("f-loc").addEventListener("input", reset);
   $("f-sort").addEventListener("change", function () { sortKey = $("f-sort").value; reset(); });
   Array.prototype.forEach.call(document.querySelectorAll("[data-toggle]"), function (b) {
@@ -362,4 +365,10 @@
   document.addEventListener("ja:refresh", poll);
 
   setView(view);
+  // ?ref=<job>: from the Add jobs by link results, open that role
+  var refQ = new URLSearchParams(location.search).get("ref");
+  if (refQ) {
+    var target = rows().filter(function (r) { return r.dataset.ref === refQ; })[0];
+    if (target) { $("filter").value = target.dataset.title; $("filter").dispatchEvent(new Event("input")); var bt = target.querySelector(".js-details"); if (bt) bt.click(); }
+  }
 })();
