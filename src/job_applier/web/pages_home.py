@@ -123,18 +123,6 @@ def _followups(apps: list[dict]) -> list[dict]:
     return out
 
 
-def _handoffs(needs: list[dict], now: datetime) -> list[dict]:
-    out = []
-    for r in needs:
-        if r.get("waited") is None:
-            continue
-        at = now - timedelta(minutes=float(r["waited"]))
-        k = board.needs_kind(r)
-        out.append({"date": at.date(), "time": f"{at:%H:%M}", "kind": "handoff", "title": f'{r["company"]} · {k["chip"]}',
-                    "sub": r["title"], "href": "/needs"})
-    return out[:3]
-
-
 # ------------------------------------------------------------------ pieces
 
 def greeting_html(ctx: PageCtx, now: datetime, name: str, n_needs: int, new_since: int, interview: dict | None,
@@ -165,7 +153,7 @@ def needs_tile(needs: list[dict], n_cos: int, now: datetime) -> str:
         since = f", oldest since {_day_word((now - timedelta(minutes=max(waits))).date(), now.date())}"
     rows = "".join(pages_board.needs_row(r) for r in needs[:3])
     if not rows:
-        rows = f'<p class="hm-note">{_plural(n_cos, "company needs", "companies need")} a new link.</p>'
+        rows = f'<p class="hm-note">Companies that need a new link: {n_cos}.</p>'
     more = f'<a class="seeall" href="/needs">See all {n} in Needs you</a>' if n > 3 or n_cos else '<a class="seeall" href="/needs">See all in Needs you</a>'
     refs = " ".join([r["ref"] for r in needs] + [f"co{i}" for i in range(n_cos)])
     x = ('<button type="button" class="nbx" id="needshide" aria-label="Hide Needs you"><svg width="16" height="16" viewBox="0 0 16 16" '
@@ -475,11 +463,10 @@ def render(ctx: PageCtx):
         ym = (int(mm.group(1)), int(mm.group(2)))
 
     todays = [i for i in items if i["date"] == today or (i["kind"] == "followup" and i["date"] < today)]
-    todays += [h for h in _handoffs(needs, now) if h["date"] == today]
     week_end = today + timedelta(days=7)
     soon = sorted((i for i in items if today < i["date"] <= week_end and i["kind"] in ("interview", "assessment", "followup")),
                   key=lambda i: (i["date"], i["time"]))
-    future = sorted((i for i in items if i["date"] > today), key=lambda i: (i["date"], i["time"]))
+    future = sorted((i for i in items if today < i["date"] <= today + timedelta(days=30)), key=lambda i: (i["date"], i["time"]))
     upcoming = soon or future[:1]
     happened = [] if todays else board.timeline(db, new_n=b["ov"].get("new"))
     followup = next(iter(stats.followups_due(db.list_applications(), today, limit=1)), None)

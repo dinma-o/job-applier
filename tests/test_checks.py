@@ -1058,7 +1058,7 @@ class NeedsBadgeAgreesTests(WebChecksBase):
         _, needs = self.get("/needs")
         side = int(re.search(r'href="/needs"[^>]*>.*?<span class="nl">Needs you</span><span class="badge ">(\d+)</span>', home, re.S).group(1))
         counts_line = int(re.search(r'id="counts">[^<]*?(\d+) need you', home).group(1))
-        block = int(re.search(r'<h2>Needs you <span class=nbadge>(\d+)</span>', home).group(1))
+        block = int(re.search(r'id="needsblock".*?class="hm-bignum">(\d+)</div>', home, re.S).group(1))  # Home's Needs-you tile
         page = int(re.search(r'<h1 class="ph">Needs you <small>(\d+):', needs).group(1))
         return side, counts_line, block, page
 
