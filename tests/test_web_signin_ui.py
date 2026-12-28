@@ -37,9 +37,9 @@ class RenderTests(unittest.TestCase):
         self.assertIn(">Create account<", h)
         self.assertIn('data-act="skip"', h)
         self.assertIn(f"Create an account on {HOST}?", h)
-        for kind in ("consent_boxes", "email_code", "captcha"):
-            h = self.html(kind)
-            self.assertIn('<a class="btn primary" href="/live/abcd1234">Open</a>', h, kind)
+        for kind, words in (("consent_boxes", "Tick consent boxes"), ("email_code", "Enter email code"), ("captcha", "Solve on the Mac")):
+            h = self.html(kind)  # button words now name the task (owner's one-clear-button rule)
+            self.assertIn(f'<a class="btn primary" href="/live/abcd1234">{words}</a>', h, kind)
             self.assertNotIn("js-login", h)
 
     def test_form_is_not_in_the_html_and_no_password_field(self):

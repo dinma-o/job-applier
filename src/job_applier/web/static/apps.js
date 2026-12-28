@@ -42,9 +42,17 @@
     document.getElementById("sinceat").textContent = at;
     box.hidden = n === 0;
   }
+  var openCols = {};  // columns whose "+ N more" was opened, kept across the poll
+  function cols() {
+    Array.prototype.forEach.call(body.querySelectorAll(".bcol"), function (c) {
+      if (!openCols[c.dataset.col]) return;
+      Array.prototype.forEach.call(c.querySelectorAll(".bcard[hidden]"), function (x) { x.hidden = false; });
+      var m = c.querySelector("[data-more]"); if (m) m.hidden = true;
+    });
+  }
   function render(html) {
     body.innerHTML = html;  // the server's own escaped markup (same origin, same CSP)
-    applyFilter(); since();
+    applyFilter(); since(); cols();
   }
   function refresh() {
     if (document.hidden || body.querySelector(".sform, .signing, .dismissed")) return Promise.resolve();  // never wipe a login being typed
@@ -60,9 +68,41 @@
     timer = setTimeout(function () { refresh().then(schedule); }, busy ? 3000 : 15000);
   }
   body.addEventListener("click", function (e) {
-    var c = e.target.closest("[data-asec]"); if (!c) return;
-    filter = c.dataset.asec; applyFilter();
+    var c = e.target.closest("[data-asec]");
+    if (c) { filter = c.dataset.asec; applyFilter(); return; }
+    var more = e.target.closest("[data-more]");
+    if (more) { openCols[more.closest(".bcol").dataset.col] = true; cols(); return; }
+    var t = e.target.closest(".js-startnow, .js-cancel");
+    if (t && window.JA) {
+      t.disabled = true;
+      var start = t.classList.contains("js-startnow");
+      window.JA.post(start ? "/api/start" : "/api/unselect", start ? {refs: [t.dataset.ref], force: []} : {refs: [t.dataset.ref]})
+        .then(function () { refresh().then(schedule); });
+      return;
+    }
+    /* a card is one big button: a click anywhere on it does what its primary button does */
+    var card = e.target.closest(".bcard");
+    if (!card || e.target.closest("a, button, input, select, textarea, summary, .sform, .signing, details")) return;
+    var go = card.querySelector(".bprimary, .nact .primary");
+    if (go) go.click();
   });
+  /* Board | List, remembered on this device; a deep link (?tab=sent) wins */
+  var root = document.getElementById("appsroot");
+  function setView(v, save) {
+    if (!root) return;
+    root.dataset.view = v;
+    Array.prototype.forEach.call(document.querySelectorAll(".vbtn"), function (b) { b.setAttribute("aria-pressed", b.dataset.view === v ? "true" : "false"); });
+    if (save) { try { localStorage.setItem("ja.appsView", v); } catch (e) { /* private mode */ } }
+  }
+  if (root && !root.dataset.force) {
+    var sv = null; try { sv = localStorage.getItem("ja.appsView"); } catch (e) { /* ignore */ }
+    if (sv === "list" || sv === "board") setView(sv, false);
+  }
+  Array.prototype.forEach.call(document.querySelectorAll(".vbtn"), function (b) { b.addEventListener("click", function () { setView(b.dataset.view, true); }); });
+  if (location.hash && root && root.dataset.view === "list") {
+    var tgt = document.getElementById(location.hash.slice(1));
+    if (tgt) { tgt.scrollIntoView({block: "center"}); tgt.classList.add("flash"); }
+  }
   document.getElementById("sinceseen").addEventListener("click", function () {
     baseline = {t: Date.now(), m: current()}; save(baseline.m, baseline.t); since();
   });
