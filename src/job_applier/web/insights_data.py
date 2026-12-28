@@ -546,17 +546,16 @@ def skill_group(skill_id: str, category: str) -> str:
 
 
 def skill_status(req: dict[str, int], in_profile: bool, on_resume: bool, have_profile: bool) -> str:
-    """have / partial / gap / unknown for one skill. ``req`` = counts of the scorer's met/partial/gap over the roles."""
+    """have / partial / gap / unknown for one skill. In Profile, or met by the scorer, counts as have. Partial only comes
+    from the scorer. ``req`` = counts of the scorer's met/partial/gap over the roles."""
     n = sum(req.values())
+    if in_profile:
+        return "have"
     if n:
         if req.get("met", 0) / n >= 0.6:
             return "have"
-        if req.get("gap", 0) / n >= 0.5:
-            return "partial" if in_profile else "gap"
-        return "partial"
-    if not have_profile:
-        return "unknown"
-    return "have" if (in_profile and on_resume) else "partial" if in_profile else "gap"
+        return "gap" if req.get("gap", 0) / n >= 0.5 else "partial"
+    return "gap" if have_profile else "unknown"
 
 
 def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20, strong: bool = False) -> dict:
@@ -591,7 +590,6 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
             c = reqs.setdefault(r["skill_id"], {})
             c[r["status"]] = c.get(r["status"], 0) + 1
     generic = skills.default_taxonomy().generic
-    resume_ok = skills.resume_found(db)
     rows = []
     for sid, n in n_cur.items():
         if sid not in meta:
@@ -605,8 +603,6 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
             delta = n / len(cur) - n_prev.get(sid, 0) / len(prev)
             trend = "up" if delta >= 0.03 else "down" if delta <= -0.03 else "flat"
         st = skill_status(reqs.get(sid, {}), sid in prof, prof.get(sid, False), bool(prof))
-        if st == "have" and resume_ok and sid in prof and not prof[sid]:
-            st = "partial"  # in Profile but the resume does not say it
         rows.append({"id": sid, "name": name, "group": grp, "n": n, "share": n / len(cur), "status": st, "trend": trend,
                      "verb": ("" if st == "have" else f"Add {name} to your resume if true" if sid in prof else f"Learn {name}")})
     rows.sort(key=lambda r: (-r["n"], r["name"]))

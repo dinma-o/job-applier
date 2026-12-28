@@ -289,10 +289,12 @@ def refresh(db: Database, settings=None, tax: Taxonomy | None = None, *, profile
             profile = None
     if resume_tex is None:
         resume_tex = ""
-        if settings is not None:
-            p = settings.path("config/resume_template.tex")
-            if p.exists():
+        p = latest_resume(settings) if settings is not None else None
+        if p is not None:
+            try:
                 resume_tex = p.read_text(errors="replace")
+            except OSError:
+                resume_tex = ""
     qs = ",".join("?" for _ in JOB_STAGES)
     rows = db.conn.execute(f"SELECT job_id, description_text, score_json FROM jobs WHERE is_open = 1 AND stage IN ({qs})",
                            JOB_STAGES).fetchall()
@@ -343,7 +345,7 @@ def fingerprint(db: Database, settings=None) -> str:
     tax = settings.path("config/skills.toml") if settings is not None else Path(__file__).resolve().parents[2] / "config" / "skills.toml"
     prof = resume = None
     if settings is not None:
-        prof, resume = settings.path(settings.paths.profile), settings.path("config/resume_template.tex")
+        prof, resume = settings.path(settings.paths.profile), latest_resume(settings)
     return "|".join([str(r["n"]), r["m"], str(r["s"] or 0), str(r["d"] or 0), _file_stamp(tax), _file_stamp(prof), _file_stamp(resume)])
 
 
@@ -360,6 +362,28 @@ def ensure_fresh(db: Database, settings=None) -> bool:
             return False
         refresh(db, settings)
         return True
+
+
+def latest_resume(settings) -> Path | None:
+    """The most recent tailored resume (resume.tex, .md or .txt in an application packet). The layout template is not one."""
+    try:
+        root = settings.path(settings.paths.packets_dir)
+    except Exception:  # noqa: BLE001
+        return None
+    best, best_t = None, -1.0
+    try:
+        for p in root.glob("*/resume.*") if root.is_dir() else ():
+            if p.suffix.lower() in (".tex", ".md", ".txt"):
+                t = p.stat().st_mtime
+                if t > best_t:
+                    best, best_t = p, t
+        if best is None and root.is_dir():
+            for p in root.glob("*/*/resume.*"):
+                if p.suffix.lower() in (".tex", ".md", ".txt") and p.stat().st_mtime > best_t:
+                    best, best_t = p, p.stat().st_mtime
+    except OSError:
+        return None
+    return best
 
 
 def resume_found(db: Database) -> bool:

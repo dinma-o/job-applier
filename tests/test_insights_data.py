@@ -112,18 +112,30 @@ class DataTests(unittest.TestCase):
         self.assertEqual(rows["docker"]["trend"], "")  # period "all": no arrow
         self.assertIn("Learn Docker", out["takeaway"])
 
-    def test_have_needs_the_resume_to_say_it_when_a_resume_exists(self):
-        self.n += 1
-        jid = Job.make_id("acme", "greenhouse", str(self.n))
-        self.db.upsert_seen_jobs([Job(jid, "acme", "greenhouse", str(self.n), "Dev", description_text="Python services")])
-        self.db.conn.execute("UPDATE jobs SET stage='passed_filter'")
-        self.db.conn.commit()
-        from job_applier.models import Profile
-        prof = Profile(name="Alex", skills={"languages": ["Python"]})
-        skills.refresh(self.db, tax=skills.load_taxonomy(), profile=prof, resume_tex="Experience with Java only")
-        self.assertEqual(d.skills_demand(self.db, date.today())["rows"][0]["status"], "partial")
-        skills.refresh(self.db, tax=skills.load_taxonomy(), profile=prof, resume_tex="Built things in Python")
-        self.assertEqual(d.skills_demand(self.db, date.today())["rows"][0]["status"], "have")
+    def test_profile_or_scorer_means_have_and_partial_is_scorer_only(self):
+        self.assertEqual(d.skill_status({}, True, False, True), "have")
+        self.assertEqual(d.skill_status({"gap": 5}, True, False, True), "have")
+        self.assertEqual(d.skill_status({"met": 4, "partial": 1}, False, False, True), "have")
+        self.assertEqual(d.skill_status({"partial": 3, "met": 1}, False, False, True), "partial")
+        self.assertEqual(d.skill_status({"gap": 4, "met": 1}, False, False, True), "gap")
+        self.assertEqual(d.skill_status({}, False, False, True), "gap")
+        self.assertEqual(d.skill_status({}, False, False, False), "unknown")
+
+    def test_latest_tailored_resume_is_used_and_the_template_is_not(self):
+        import os, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            class P: packets_dir = "packets"
+            class S:
+                paths = P()
+                def path(self, rel): return Path(tmp) / rel
+            self.assertIsNone(skills.latest_resume(S()))
+            (Path(tmp) / "packets" / "a").mkdir(parents=True)
+            (Path(tmp) / "packets" / "b").mkdir()
+            old, new = Path(tmp) / "packets/a/resume.tex", Path(tmp) / "packets/b/resume.md"
+            old.write_text("old"); new.write_text("new")
+            os.utime(old, (1, 1))
+            self.assertEqual(skills.latest_resume(S()), new)
 
     def test_skills_demand_is_empty_without_tables(self):
         out = d.skills_demand(self.db, date.today())

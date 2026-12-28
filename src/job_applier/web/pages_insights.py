@@ -206,8 +206,8 @@ def card_resume(d: dict) -> str:
         return _card("resume", "Resume keyword coverage", "", _nothing("Needs the skills tables. Run ./run skills in a terminal."),
                      take="Run ./run skills, and fill in your skills in Profile.", n="needs ./run skills", nxt=True)
     if not d["resume"]:
-        return _card("resume", "Resume keyword coverage", "", _nothing("No resume found at config/resume_template.tex."),
-                     take="Add your resume at config/resume_template.tex so keywords can be compared.", n="no resume", nxt=True)
+        return _card("resume", "Resume keyword coverage", "", _nothing("No tailored resume yet. Coverage shows after your first tailored resume."),
+                     take="Tailor a resume for a role you pick; this panel then compares it with what roles ask for.", n="no tailored resume", nxt=True)
     if not d["add"] and not d["have"]:
         return _card("resume", "Resume keyword coverage", "", _nothing("No skills from your profile are asked for yet."),
                      take="Add your skills in Profile so roles can be compared with them.", n=f"n = {d['pool']} roles", nxt=True)

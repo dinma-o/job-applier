@@ -204,7 +204,7 @@ class CoverageTests(InsightsBase):
         for _, r, t in rows:
             self.assertLessEqual(r, t)
 
-    def test_resume_card_says_so_when_no_resume_is_found(self):
+    def test_resume_card_says_so_when_no_tailored_resume_exists(self):
         from job_applier import skills
         from job_applier.models import Profile
         j = self.add_job("Dev", stage=Stage.PASSED_FILTER)
@@ -213,7 +213,7 @@ class CoverageTests(InsightsBase):
         skills.refresh(self.db, tax=skills.load_taxonomy(), profile=Profile(name="Alex", skills={"languages": ["Python"]}), resume_tex="")
         self.db.set_meta(skills.FP_KEY, skills.fingerprint(self.db, self.settings))
         text = visible_text(self.page())
-        self.assertIn("No resume found at config/resume_template.tex", text)
+        self.assertIn("No tailored resume yet", text)
         self.assertNotIn("Add Python to the resume", text)
 
     def test_generic_words_stay_out_of_unlock_and_default_hero(self):
