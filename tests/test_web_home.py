@@ -62,6 +62,8 @@ class HomeTests(unittest.TestCase):
         self.assertIn('href="/needs"', html)
         self.assertIn('id="needshide"', html)
         self.assertIn('data-refs="abcd1234"', html)
+        stopped = {"ref": "ab12cd34", "company": "Acme", "title": "Eng", "text": "Paused", "waited": 5}
+        self.assertIn('href="/live/ab12cd34?back=home"', home.needs_tile([stopped], 0, datetime(2026, 12, 26, 9, 0)))
         self.assertNotIn("Check and send", html)
         self.assertNotIn("/review/", html)
         self.assertIn("Nothing needs you", home.needs_tile([], 0, datetime(2026, 12, 26, 9, 0)))
@@ -131,7 +133,7 @@ class HomeTests(unittest.TestCase):
     def test_ready_to_check_list(self):
         self.assertEqual(home.ready_card([]), "")
         html = home.ready_card([{"ref": "abcd1234", "company": "Acme", "title": "Engineer", "needs_reopen": False}])
-        self.assertIn('href="/review/abcd1234"', html)
+        self.assertIn('href="/review/abcd1234?back=home"', html)
         self.assertIn("Check and send", html)
         self.assertIn("See all 1 ready", html)
         self.assertIn('href="/applications"', html)
@@ -158,12 +160,25 @@ class HomeTests(unittest.TestCase):
         self.assertNotIn("Top new matches", html)
 
     def test_focus_bar_only_true_facts(self):
-        today = date(2026, 12, 23)
+        today = date(2026, 12, 28)  # a Monday
         self.assertEqual(home.focus_bar(0, None, None, None, today), "")
-        both = home.focus_bar(2, {"company": "Quill Labs", "date": date(2026, 12, 25)}, None, None, today)
-        self.assertIn("Send the 2 reviewed applications, then apply to Quill Labs before Friday.", both)
-        self.assertIn("Open ready to review", both)
+        both = home.focus_bar(3, {"company": "Quill Labs", "date": date(2026, 12, 31)}, None, None, today)
+        self.assertIn("Check and send the 3 ready applications, then apply to Quill Labs by Thursday.", both)
+        self.assertNotIn("reviewed", both)
+        self.assertIn(">Check and send</a>", both)
+        self.assertIn('href="/applications"', both)
+        reopen = home.focus_bar(2, None, None, None, today, reopen=2)
+        self.assertIn("Re-open and check the 2 ready applications.", reopen)
         self.assertIn("Follow up with Acme.", home.focus_bar(0, None, {"company": "Acme"}, None, today))
+
+    def test_closing_wording_today_tomorrow_weekday_and_date(self):
+        mon = date(2026, 12, 28)  # a Monday: "before Monday" would be wrong
+        c = lambda d: home.focus_bar(0, {"company": "TD", "date": d}, None, None, mon)  # noqa: E731
+        self.assertIn("Apply to TD today.", c(date(2026, 12, 28)))
+        self.assertNotIn("Monday", c(date(2026, 12, 28)))
+        self.assertIn("Apply to TD by tomorrow.", c(date(2026, 12, 29)))
+        self.assertIn("Apply to TD by Wednesday.", c(date(2026, 12, 30)))
+        self.assertIn("Apply to TD by Jan 5.", c(date(2027, 1, 5)))
 
     def test_applied_ring_is_dark_on_the_tile(self):
         html = home.applied_tile([{"submitted_at": "2026-12-23"}], date(2026, 12, 23), 5, 0)
