@@ -237,7 +237,7 @@ def _banner(ch: dict | None) -> str:
         if not ch.get("nocheck"):
             return ""
         return ('<div class="ban info" id="checkbanner"><span class="ico" aria-hidden="true">i</span><div class="tx"><b>No check has run today.</b>'
-                '<span>Your Mac may have been asleep at 08:30.</span></div><div class="bt">'
+                '</div><div class="bt">'
                 '<button type="button" class="pill" data-start="daily">Run now</button></div></div>')
     if ch["state"] == "red":
         when = "Today's" if ch["today"] else f"The {ch['day']}"

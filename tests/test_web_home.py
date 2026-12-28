@@ -71,7 +71,8 @@ class HomeTests(unittest.TestCase):
     def test_tile_empty_states_have_no_percent(self):
         today = date(2026, 12, 26)
         pipe = home.pipeline_tile([], None, today)
-        self.assertIn("Nothing sent yet", pipe)
+        self.assertIn("Fills after your first send", pipe)
+        self.assertNotIn("Nothing sent yet", pipe)
         self.assertIn("/applications?tab=sent#add", pipe)
         inbox = home.inbox_tile(None)
         self.assertIn("Email not connected", inbox)
@@ -117,7 +118,7 @@ class HomeTests(unittest.TestCase):
         self.assertIn("2 more to hit your target", html)
         self.assertIn("Next: send 2 ready roles", html)
         empty = home.applied_tile([], today, 5, 0)
-        self.assertIn("Nothing sent yet", empty)
+        self.assertIn("0 of 5 this week", empty)
         self.assertNotIn("%", empty + html)
 
     def test_week_heat_grid_links_days_to_discover(self):

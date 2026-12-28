@@ -137,9 +137,13 @@ def greeting_html(ctx: PageCtx, now: datetime, name: str, n_needs: int, new_sinc
         line += " Nothing sent yet."
     who = f", {escape(name)}" if name else ""
     ch = ctx.counts.get("checks")
-    check = '<button type="button" class="hm-checknow" data-open-checks>Check now</button>' if ch is not None else ""
-    return (f'<section class="hm-greet" aria-label="Greeting"><div class="hm-gh"><h1>{views._greeting(now)}{who}</h1>{check}</div>'
-            f'<p class="hm-sum">{line}</p>{views._banner(ch)}{views._check_card(ch)}</section>')
+    banner = views._banner(ch)
+    # one way to start a check in the main area: the banner's Run now, else the phone Check now
+    check = ('<button type="button" class="hm-checknow" data-open-checks>Check now</button>' if ch is not None and not banner else "")
+    greet = (f'<section class="hm-greet" aria-label="Greeting"><div class="hm-gh"><h1>{views._greeting(now)}{who}</h1>{check}</div>'
+             f'<p class="hm-sum">{line}</p></section>')
+    checks = f'{banner}{views._check_card(ch)}'
+    return greet + (f'<section class="hm-checks" aria-label="Check status">{checks}</section>' if checks else "")
 
 
 def needs_tile(needs: list[dict], n_cos: int, now: datetime) -> str:
@@ -218,8 +222,7 @@ def applied_tile(apps: list[dict], today: date, target: int, n_ready: int) -> st
     big = f'{p["week"]} of {tgt}' if tgt else str(p["week"])
     b3 = f'<span class="hm-b3"><b>{big}</b><span>sent this week</span></span>'
     if not dates:
-        dt = (f'<p class="hm-big0">Nothing sent yet</p><p class="hm-sub">Your count and streak start with the first application.'
-              f'{f" Weekly target: {tgt}." if tgt else ""}</p>')
+        dt = (f'<p class="hm-big0">{big} this week</p><p class="hm-sub">Your count and streak start with the first application.</p>')
         return f'<section class="hm-tile p hm-t3 hm-app" aria-label="Applied">{head}<div class="hm-dt">{dt}</div>{b3}</section>'
     per: dict[date, int] = {}
     for d in dates:
@@ -245,7 +248,7 @@ def pipeline_tile(apps: list[dict], followup: dict | None, today: date) -> str:
     n_sent = len(apps)
     head = '<h3>Pipeline <a class="hm-lnk" href="/applications">Applications</a></h3>'
     if not n_sent:
-        dt = ('<p class="hm-big0">Nothing sent yet</p><p class="hm-sub">Applications you send move across here, from Sent to Offer.</p>'
+        dt = ('<p class="hm-sub hm-fills">Fills after your first send</p>'
               '<a class="hm-add" href="/applications?tab=sent#add">+ Add an application</a>')
         return (f'<section class="hm-tile g hm-t3" aria-label="Pipeline">{head}<div class="hm-dt">{dt}</div>'
                 '<span class="hm-b3"><b>0</b><span>sent</span></span></section>')
