@@ -441,30 +441,38 @@ def _unchecked(ch: dict) -> str:
     red = ch["state"] == "red"
     when = _day_words(ch)
     out = ['<section class="sec am2" id="unchecked">']
+    n_badge = int(ch.get("run_link_n", 0) or 0)  # the companies the nav badge counts; the rest are quieter and live in Settings
+    shown, quiet = (nl[:n_badge], nl[n_badge:]) if n_badge else (nl, [])  # only quiet zeros: they are the whole list
+    total = n_badge or ch["unread"] or ch["link_n"]
+    out.append(f'<div class="sh"><h2>Companies · {total}</h2></div>')
     if nc:
-        out.append(f'<div class="sh"><h2>Not checked · {len(nc)}{" (check stopped early)" if red else ""}</h2>'
-                   f'<button type="button" class="pill" data-start="resume"{off}>Run again</button></div>'
-                   '<p class="sub2">Run again covers every company below, and only those.</p>'
+        out.append(f'<p class="sub2">{len(nc)} {"company was" if len(nc) == 1 else "companies were"} not checked'
+                   f'{" because the check stopped early" if red else ""}. Run again covers those, and only those.'
+                   f' <button type="button" class="pill" data-start="resume"{off}>Run again</button></p>'
+                   f'<details class="more1"><summary>Not checked{" (check stopped early)" if red else ""} · {len(nc)}</summary>'
                    f'<label class="search cfilter">{ICONS["search"]}<input type="search" id="cfilter" placeholder="Find a company" '
                    'aria-label="Find a company"></label>'
-                   f'<div class="cg clip" id="ncgrid">{"".join(_name_cell(r, i, r["reason"] != "Check stopped early", off) for i, r in enumerate(nc))}</div>'
-                   f'<p class="mobonly"><button type="button" class="tbtn" id="showall" hidden>Show all {len(nc)}</button></p>')
+                   f'<div class="cg clip" id="ncgrid">{"".join(_name_cell(r, i, r["reason"] != "Check stopped early", off) for i, r in enumerate(nc))}</div></details>')
     elif ch["unread"]:
-        out.append(f'<div class="sh"><h2>Companies not checked · {ch["unread"]}</h2></div>'
-                   f'<p class="sub2">These weren\'t read in {escape(when)}. {ch["read"]} of {ch["of"]} were.</p>')
-    else:
-        out.append(f'<div class="sh"><h2>Companies to look at · {ch["link_n"]}</h2></div>'
-                   '<p class="sub2">These were read, but have not shown any jobs.</p>')
-    if nl:
-        out.append(f'<div class="grp"><h3>Need a new link · {len(nl)}</h3>'
+        out.append(f'<p class="sub2">These weren\'t read in {escape(when)}. {ch["read"]} of {ch["of"]} were.</p>')
+    if shown:
+        out.append(f'<div class="grp"><h3>Need a new link · {len(shown)}</h3>'
                    '<p class="sub2">Paste the careers page address, check it and save. That company is checked again right away. '
                    'Or stop tracking it, or move it to your manual-only list.</p>'
-                   + "".join(_fix_row(i, r) for i, r in enumerate(nl)) + "</div>")
+                   + "".join(_fix_row(i, r) for i, r in enumerate(shown)) + "</div>")
+    if quiet:
+        out.append(f'<details class="more1"><summary>Read fine, but showing no jobs for a while · {len(quiet)}</summary>'
+                   + "".join(_fix_row(i, r) for i, r in enumerate(quiet)) + "</details>")
+    if nl:
+        out.append(f'<p class="sub2"><a class="textlink" href="/settings#companies">Fix links in Settings \u2192 Companies</a>'
+                   f' ({len(nl)} in all)</p>')
     if rt:
         ready = len(ch["retry"])
-        out.append(f'<div class="grp"><div class="sh"><h3>Didn\'t load this time · {len(rt)}</h3>'
-                   + (f'<button type="button" class="pill" data-retry-all{off}>Retry all {ready}</button>' if ready else "")
-                   + f'</div><div class="cg">{"".join(_name_cell(r, 0, True, off) for r in rt)}</div></div>')
+        out.append(f'<p class="sub2">{len(rt)} {"company didn\'t" if len(rt) == 1 else "companies didn\'t"} load this time. '
+                   + (f'<button type="button" class="pill" data-retry-all{off}>Retry all {ready}</button>' if ready else
+                      "They can be retried later.") + "</p>"
+                   f'<details class="more1"><summary>Didn\'t load this time · {len(rt)}</summary>'
+                   f'<div class="cg">{"".join(_name_cell(r, 0, True, off) for r in rt)}</div></details>')
     out.append('</section>')
     return "".join(out)
 
