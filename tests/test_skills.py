@@ -51,6 +51,13 @@ class MatchTests(unittest.TestCase):
         self.assertNotIn("security", TAX.match("Job security and benefits"))  # the bare word is not a skill
         self.assertIn("security", TAX.match("Application security and threat modeling"))
 
+    def test_go_needs_tech_context_and_ignores_phrases(self):
+        for s in ("A go-to person for the team", "Go above and beyond", "Always on the go", "Go to market with Python", "Go live in May",
+                  "We want a go-getter who can go far", "Go Team! Great benefits"):
+            self.assertNotIn("go", TAX.match(s), s)
+        for s in ("Experience with Python, C#, Go, Scala", "Services written in Go and Kubernetes", "Backend in Golang", "Java, Go or Rust"):
+            self.assertIn("go", TAX.match(s), s)
+
     def test_trusted_items_skip_context(self):
         self.assertEqual(TAX.match("Go"), set())
         self.assertEqual(TAX.match("Go", trusted=True), {"go"})

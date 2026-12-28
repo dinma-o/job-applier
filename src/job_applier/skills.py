@@ -342,7 +342,9 @@ def fingerprint(db: Database, settings=None) -> str:
     r = db.conn.execute(f"SELECT COUNT(*) AS n, COALESCE(MAX(first_seen), '') AS m, "
                         f"SUM(CASE WHEN score_json != '' THEN 1 ELSE 0 END) AS s, SUM(LENGTH(description_text)) AS d FROM jobs WHERE is_open = 1 AND stage IN ({qs})",
                         JOB_STAGES).fetchone()
-    tax = settings.path("config/skills.toml") if settings is not None else Path(__file__).resolve().parents[2] / "config" / "skills.toml"
+    tax = settings.path("config/skills.toml") if settings is not None else None
+    if tax is None or not tax.exists():  # the loader falls back to the bundled file
+        tax = Path(__file__).resolve().parents[2] / "config" / "skills.toml"
     prof = resume = None
     if settings is not None:
         prof, resume = settings.path(settings.paths.profile), latest_resume(settings)

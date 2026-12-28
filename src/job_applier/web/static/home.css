@@ -117,7 +117,7 @@
  .hm-match .hm-li{flex-wrap:nowrap;gap:8px}.hm-match .hm-tx{flex:1 1 0}.hm-match .ghost{padding:.5rem .9rem}
  .hm-ready .btn{flex:1 1 100%}
  .hm-l,.hm-r{display:contents}
- .hm-greet{order:1}.hm-needs,.hm-calm{order:2}.hm-tlc{order:3}.hm-tiles{order:4}.hm-ready{order:5}.hm-match{order:6}.hm-cal{order:7}
+ .hm-greet{order:1}.hm-needs,.hm-calm{order:2}.hm-checks{order:3}.hm-tlc{order:4}.hm-tiles{order:5}.hm-ready{order:6}.hm-match{order:7}.hm-cal{order:8}
  .hm-r>*{flex:none}
  .hm-greet h1{font-size:2.1rem}
  .hm-checknow{display:inline-flex;min-height:44px;background:var(--pink);border-color:var(--pink);color:#17161A}
@@ -172,4 +172,8 @@
 .hm-week a.cc{text-decoration:none}
 .hm-week .crow{grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.hm-week .crow .wk{display:none}
 .hm-week .cc{min-height:44px}.hm-week .cc .cd{display:block}.hm-week .cc b{margin-top:8px;font-size:13px}
-@media (max-width:899px){.hm-week{order:8}}
+@media (max-width:899px){.hm-week{order:9}}
+.hm-checks{display:block}.hm-checks .ban{margin:0 0 .4rem}
+.hm-fills{margin:auto 0 .4rem}
+@media (max-width:899px){.hm-checks .ban{margin-top:0}}
+.hm-checks .ban + .chkcard{display:none}

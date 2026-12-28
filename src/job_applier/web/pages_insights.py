@@ -121,9 +121,14 @@ def card_filters(d: dict) -> str:
         top = d["rows"][0][1]
         body = (_bars([(FILTER_WORDS.get(c, c.replace("_", " ").capitalize()), n, top, f"{n:,} roles hidden", "neutral") for c, n in d["rows"]])
                 + '<p class="in-note">Open roles removed by each rule, counts only. Title rules are left out; they are mostly noise.</p>')
-        foot = '<p><a class="btn ghost" href="/discover?view=filtered">Open Rescue</a></p>'
-        c0, n0 = d["rows"][0]
-        take = f"Skim the {n0:,} {FILTER_WORDS.get(c0, c0.replace('_', ' ')).lower()} roles in Rescue; they are the likeliest to hide a real fit. Leave the others."
+        small = [(c, n) for c, n in d["rows"] if n <= 50]
+        if small:
+            foot = '<p><a class="btn ghost" href="/discover?view=filtered">Open Rescue</a></p>'
+            c0, n0 = small[0]
+            take = f"Skim the {n0:,} {FILTER_WORDS.get(c0, c0.replace('_', ' ')).lower()} roles in Rescue; that group is small enough to read. Leave the others."
+        else:
+            c0, n0 = d["rows"][0]
+            take = f"Your filters are doing their job. The biggest, {FILTER_WORDS.get(c0, c0.replace('_', ' ')).lower()}, hides {n0:,} roles; leave it."
     return _card("filters", "Filters that cost you roles", "Relax a filter rule, or leave it.", body, foot=foot, take=take,
                  n=f"{d['total']:,} hidden")
 
@@ -164,7 +169,7 @@ def card_open(d: dict) -> str:
 def card_funnel(d: dict) -> str:
     if not d["sent"] and not d["picked"]:
         return _card("funnel", "Where applications drop off", "", _nothing("Outcomes show once you have sent applications."),
-                     take="Pick a role from Apply before they close; the steps fill in as it goes through.", n="0 sent", nxt=True)
+                     take="The steps fill in as applications go through.", n="0 sent", nxt=True)
     rows = [("Picked", d["picked"]), ("Filled", d["filled"]), ("Sent", d["sent"]), ("Replied", d["replied"]),
             ("Online test", d["test"]), ("Interview", d["interview"]), ("Offer", d["offer"]), ("Employer said no", d["no"])]
     top = max(v for _, v in rows) or 1
@@ -174,8 +179,8 @@ def card_funnel(d: dict) -> str:
         f'<b>{v}</b></li>' for k, v in rows) + "</ul>"
         + f'<p class="in-note">{d["picked"]} picked, {d["sent"]} sent: {max(0, d["picked"] - d["sent"])} not sent yet. Counts only.</p>')
     stuck = d["picked"] - d["sent"]
-    take = (f"Clear the {_plural(stuck, 'pick')} that never went out before picking more." if stuck > 0
-            else "Every pick went out. Keep sending; replies come in after a week or two.")
+    take = (f"{_plural(stuck, 'pick')} never went out. If that keeps happening, pick fewer roles and finish each one." if stuck > 0
+            else "Every pick went out. Replies come in after a week or two.")
     return _card("funnel", "Where applications drop off", "", body, take=take, n=f"n = {d['sent']} sent", nxt=True)
 
 
@@ -214,10 +219,10 @@ def card_resume(d: dict) -> str:
 
     def chips(rows, cls):
         return "".join(f'<span class="in-skill {cls}">{escape(k)} <em>asked by {n}</em></span>' for k, n in rows)
-    body = ((f'<p class="in-line">You have these in Profile, but your resume does not mention them.</p><p class="in-chips">{chips(d["add"], "warm")}</p>' if d["add"] else "")
+    body = ((f'<p class="in-line">In your Profile, but missing from your latest tailored resume.</p><p class="in-chips">{chips(d["add"], "warm")}</p>' if d["add"] else "")
             + (f'<p class="in-line">Already on your resume and asked for often.</p><p class="in-chips">{chips(d["have"], "ok")}</p>' if d["have"] else "")
             + f'<p class="in-note">Counts out of {d["pool"]} open roles that passed your filters.</p>')
-    take = (f"Add {d['add'][0][0]} to the resume. It is true, and it is asked by {d['add'][0][1]} roles." if d["add"]
+    take = (f"Your latest tailored resume leaves out {d['add'][0][0]}, which {d['add'][0][1]} roles ask for. Include it in the next one you tailor." if d["add"]
             else "Your resume already covers the skills you list. Nothing to add.")
     return _card("resume", "Resume keyword coverage", "", body, take=take, n=f"n = {d['pool']} roles", nxt=True)
 
@@ -229,10 +234,10 @@ def card_resume(d: dict) -> str:
 
 
 def card_trend(d: dict) -> str:
-    if d["weeks"] < 4 or not d["ready"] or not d["lines"]:
-        need = "Needs 4 weeks of history" + (f" (have {d['weeks']})" if d["weeks"] < 4 else "") + ("" if d["ready"] else "; run ./run skills")
-        return _card("trend", "Skill trend", "", _nothing(need + ". Mentions per week in new roles show here once there is enough."),
-                     take="Nothing to read into yet. Check back in a few weeks.", n=f"{d['weeks']} weeks", nxt=True)
+    if d["weeks"] < d["need"] or not d["ready"] or not d["lines"]:
+        need = f"Needs {d['need']} weeks of data" + (f" (have {d['weeks']})" if d["weeks"] < d["need"] else "") + ("" if d["ready"] else "; run ./run skills")
+        return _card("trend", "Skill trend", "", _nothing(need + ". It shows what share of each week's new roles ask for a skill, so a bigger crawl is not read as more demand."),
+                     take="Nothing to read into yet; this fills in on its own.", n=f"{d['weeks']} weeks", nxt=True)
     peak = max(max(v) for _, v in d["lines"]) or 1
     n = len(d["lines"][0][1])
     tones = ("g", "p", "b")
@@ -243,8 +248,8 @@ def card_trend(d: dict) -> str:
     key = '<p class="in-key">' + " ".join(f'<span><i class="ln-{tones[i]}"></i>{escape(nm)}</span>' for i, (nm, _) in enumerate(d["lines"])) + "</p>"
     first, last = d["lines"][0][1][0], d["lines"][0][1][-1]
     body = (f'<svg class="in-trend" viewBox="0 0 300 120" role="img" aria-label="Mentions per week of the top skills">{paths}</svg>{key}'
-            f'<p class="in-note">Mentions per week in new roles that passed your filters, {n} weeks.</p>')
-    return _card("trend", "Skill trend", "", body, take=f"{d['lines'][0][0]} mentions went from {first} to {last} a week.",
+            f'<p class="in-note">Share of each week\'s new roles that ask for the skill, {n} weeks.</p>')
+    return _card("trend", "Skill trend", "", body, take=f"{d['lines'][0][0]} went from {first} to {last} in every 100 new roles.",
                  n=f"{d['weeks']} weeks", nxt=True)
 
 
@@ -259,7 +264,7 @@ def card_dealbreakers(d: dict) -> str:
         parts += _nothing("Dealbreaker counts need the skills tables. Run ./run skills.")
     parts += (f'<div class="in-cvgrid"><div class="in-cvc"><b>{d["pending"]}</b><span>waiting for a closer look</span></div>'
               f'<div class="in-cvc"><b>{d["unscored"]}</b><span>passed filters, not scored yet</span></div></div>')
-    take = (f"{d['unscored']} roles still wait for a score; run a check to clear the queue." if d["unscored"]
+    take = (f"{d['unscored']} roles are still unscored, so the totals above can grow." if d["unscored"]
             else "Nothing waiting. Dealbreakers are already out of your way.")
     return _card("deal", "Dealbreakers and waiting queue", "", parts, take=take, n=f"n = {d['unscored']} unscored", nxt=True)
 
@@ -305,22 +310,23 @@ def card_hero(d: dict, period: str) -> str:
         f'<a class="in-chipl{" on" if cat == k else ""}" href="{_url(period, k, strong)}">{escape(v)}</a>' for k, v in SKILL_GROUPS)
     n = d["n"]
     what = "Strong matches" if strong else "open roles"
-    sub = (f"Across the {n} {what} that passed your filters, ranked by how many ask for each skill. Marked against your resume."
+    sub = (f"Across the {n} {what} on your Discover board, ranked by how many ask for each skill. Marked against your Profile and what the scorer found."
            if n else "Ranked by how many open roles that passed your filters ask for each skill.")
     head = (f'<div class="in-hh"><div><p class="in-tagline">Market demand</p><h2 id="in-h-hero">Skills employers ask for</h2><p class="in-sub">{escape(sub)}</p></div>'
-            f'<div class="in-ctl">{seg}<span class="in-mut in-xs">Arrows compare with the previous {PERIOD_WORDS[period]}</span></div></div>'
+            f'<div class="in-ctl">{seg}<span class="in-mut in-xs">{"Arrows compare with the previous " + PERIOD_WORDS[period] if any(r["trend"] for r in d["rows"]) else "No arrows yet: the previous period has too few roles to compare."}</span></div></div>'
             if period != "all" else
             f'<div class="in-hh"><div><p class="in-tagline">Market demand</p><h2 id="in-h-hero">Skills employers ask for</h2><p class="in-sub">{escape(sub)}</p></div>'
             f'<div class="in-ctl">{seg}</div></div>')
+    shown = {r["trend"] for r in d["rows"] if r["trend"]}
     legend = ('<p class="in-legend"><span><i class="st h">&#10003;</i>Have it</span><span><i class="st p">~</i>Partial</span>'
-              '<span><i class="st g">&#10007;</i>Gap</span><span><b class="ar u">&#8593;</b>Rising</span>'
-              '<span><b class="ar f">&#8594;</b>Steady</span><span><b class="ar d">&#8595;</b>Falling</span></p>')
+              '<span><i class="st g">&#10007;</i>Gap</span>'
+              + "".join(f'<span><b class="ar {ac}">{ch}</b>{lab.capitalize()}</span>' for k, (ac, ch, lab) in ARROW.items() if k in shown) + '</p>')
     if not d["ready"]:
         body = _nothing("The skills tables are not built yet. Run ./run skills in a terminal.")
         take = "Run ./run skills once; after that the page keeps them current."
     elif not d["rows"]:
         body = _nothing("No open role with a description matches this view yet." if n else "No open roles with a description yet.")
-        take = "Run a check from the sidebar so roles with descriptions come in."
+        take = "Skills fill in as checks bring in roles with descriptions."
     else:
         top = d["rows"][0]["n"]
         names = dict(SKILL_GROUPS)
@@ -361,7 +367,7 @@ def card_hero(d: dict, period: str) -> str:
 def card_unlock_near(u: dict, near: dict) -> str:
     if not u["ready"]:
         left = _nothing(f"Not enough scored roles to compare yet (need {MIN_SCORED}; have {u['n_scored']}).")
-        take = "Run a check so more roles get scored; this panel wakes up at 20."
+        take = "This panel wakes up once 20 roles are scored."
     elif not u["rows"]:
         left = _nothing("No single skill stands out among the roles that are one or two gaps away.")
         take = "Nothing to learn for now. Keep applying to Strong roles."
@@ -388,7 +394,7 @@ def card_weekly(s: dict, target: int, period: str) -> str:
     wk = s["weeks"]
     if not s["total"]:
         body = _nothing("Nothing sent yet. This chart fills in one bar a week.")
-        return _card("weekly", "Applications per week", "", body, take="Send your first application; the bars start from there.",
+        return _card("weekly", "Applications per week", "", body, take="The bars start with your first sent application.",
                      n=f"last {len(wk)} weeks")
     top = max(max(n for _, n in wk), target, 1)
     w, h, base, bw = 600, 150, 120, 600 / len(wk)
@@ -416,7 +422,7 @@ def card_weekly(s: dict, target: int, period: str) -> str:
 def card_segments(sets: dict, sent: int) -> str:
     if not sent:
         return _card("response", "Response by segment", "", _nothing("Needs sent applications. Rates show from 30 sent."),
-                     take="Keep sending: at 30 sent this shows which role families, sources and score bands reply.", n="0 sent", nxt=True)
+                     take="At 30 sent this shows which role families, sources and score bands reply.", n="0 sent", nxt=True)
     cols = ""
     for title, d in sets.items():
         rows = d["rows"][:4]
@@ -433,7 +439,7 @@ def card_segments(sets: dict, sent: int) -> str:
         take = f"{best[0]} replies the most ({best[1][1]} of {best[1][0]}). Send more of those."
     else:
         note = f"Fewer than 30 sent, so counts only, no rates ({sent} so far)."
-        take = f"Keep sending: {MIN_RATE_SENT - sent} more and this shows which segments reply."
+        take = f"At {MIN_RATE_SENT} sent this shows which segments reply ({MIN_RATE_SENT - sent} to go)."
     return _card("response", "Response by segment", "", f'<div class="in-segs">{cols}</div><p class="in-note">{note}</p>',
                  take=take, n=f"n = {sent} sent", nxt=True)
 
@@ -469,7 +475,7 @@ def card_speed(op: dict, sp: dict) -> str:
 
 # ------------------------------------------------------------------ 6 The market
 
-def card_strong_weeks(s: dict) -> str:
+def card_strong_weeks(s: dict, target: int = 5) -> str:
     wk = s["weeks"]
     if not s["total"]:
         return _card("strongweeks", "New Strong roles per week", "", _nothing("No new Strong roles in this period."),
@@ -489,7 +495,9 @@ def card_strong_weeks(s: dict) -> str:
     note = (f'<p class="in-note">New roles first seen each week that score Strong (50 and up) and are still open. The last bar is this week so far. '
             f'Crawl backfills are excluded. {"Only " + str(s["history_weeks"]) + " weeks of history so far." if s["history_weeks"] < len(wk) else ""}</p>')
     return _card("strongweeks", "New Strong roles per week", "", svg + note,
-                 take=f"About {avg:.0f} new Strong roles a week is enough for your target of applications. Your limit is time, not supply.",
+                 take=(f"About {avg:.0f} new Strong roles a week vs your target of {target} applications: " + (
+                     "there is enough supply, so time is the limit." if avg >= target else
+                     "supply is below your target, so also look at OK roles or relax a filter.")),
                  n=f"{s['total']} in {len(wk)} weeks", nxt=True)
 
 
@@ -536,7 +544,12 @@ def render(ctx: PageCtx):
         pass
     target = getattr(ctx.settings.web, "weekly_target", 5) or 5
     scored = scored_roles(db)
-    hero = skills_demand(db, today, period=period, group=cat, limit=18, strong=strong)
+    try:  # the same counted roles Discover lists, so the totals agree across pages
+        rows_, _d = board.board_rows(db, ctx.app.criteria(), scorer=board.profile_scorer(ctx.settings))
+        ids = {r["job_id"] for r in rows_}
+    except Exception:  # noqa: BLE001
+        ids = None
+    hero = skills_demand(db, today, period=period, group=cat, limit=18, strong=strong, ids=ids)
     unlock, near = data_unlock(db, scored, tax), data_near(scored)
     fam = response_by_segment(db, tax, "family")
     sets = {"By role family": fam, "By source": response_by_segment(db, tax, "source"), "By score band": response_by_segment(db, tax, "band")}
@@ -546,15 +559,15 @@ def render(ctx: PageCtx):
     body = ('<div class="in-pagehead"><div><h1 class="ph">Insights</h1><p class="mut in-lede">Is your job search working, and what should you '
             'change over the coming weeks? Long-term patterns only; today\'s actions live on Home.</p></div>' + seg + '</div>'
             f'<div class="in-page">{card_hero(hero, period)}'
-            f'<div class="in-row2 wide">{card_unlock_near(unlock, near)}{card_resume(data_resume(db))}</div>'
+            f'<div class="in-row2 wide">{card_unlock_near(unlock, near)}{card_resume(data_resume(db, ids))}</div>'
             + _section("Is it working?", f"Volume, conversion and replies over the last {PERIOD_WORDS[period]}.")
             + f'<div class="in-row2">{card_weekly(sends_per_week(db, today, weeks), target, period)}{card_funnel(data_funnel(db))}</div>'
             + card_segments(sets, fam["sent"])
             + _section("What to change", "Filters and speed. Skills and resume are at the top.")
             + f'<div class="in-row2">{card_filters(data_filters(db))}{card_speed(data_open(db, now, tax), speed_vs_reply(db))}</div>'
             + _section("The market", "What is being posted and where it comes from.")
-            + f'<div class="in-row2">{card_strong_weeks(strong_per_week(db, today, weeks))}{card_trend(data_trend(db))}</div>'
-            + f'<div class="in-row2">{card_sources_cov(data_sources(db), coverage_trend(db))}{card_dealbreakers(data_dealbreakers(db))}</div>'
+            + f'<div class="in-row2">{card_strong_weeks(strong_per_week(db, today, weeks), target)}{card_trend(data_trend(db, ids))}</div>'
+            + f'<div class="in-row2">{card_sources_cov(data_sources(db, ids), coverage_trend(db))}{card_dealbreakers(data_dealbreakers(db))}</div>'
             + f'</div>{more_ideas()}')
     return views.layout("Insights", body, csrf=ctx.csrf, active="/insights", counts=ctx.counts, page="insights",
                         scripts=("ui.js",), styles=("insights.css",))
