@@ -13,7 +13,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .. import bulk_add, checks, config, manual_only
+from .. import bulk_add, checks, config, link_add, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
@@ -28,6 +28,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".webmanifest": "application/manifest+json", ".png": "image/png"}
 MAX_BODY = 64 * 1024
+MAX_LINK_BODY = 1_300_000  # "Add jobs by link": a pasted list or a CSV of up to 1 MB, sent as JSON text
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
        "frame-ancestors 'none'")
 HEADERS = {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
@@ -78,6 +79,9 @@ class App:
     previewer: object = None  # tests a new company's link (checks.preview_company by default); tests swap in a fake
     probes: dict = field(default_factory=dict)  # test id -> {"state", "ok", "found", "at"}; pruned after an hour
     probe_slots: object = field(default_factory=lambda: threading.BoundedSemaphore(2))  # at most 2 link tests at once
+
+    links: object = field(default_factory=link_add.LinkRunner)  # "Add jobs by link" batches
+    link_reader: object = None  # (http) -> reader; tests swap in a fake so nothing touches the network
 
     bulk: object = field(default_factory=bulk_add.BulkRunner)  # the Suggestions bulk-add jobs; tests swap in a faster one
 
@@ -214,16 +218,16 @@ class Handler(BaseHTTPRequestHandler):
                 return v
         return ""
 
-    def _body(self) -> bytes:
+    def _body(self, limit: int = MAX_BODY) -> bytes:
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = 0
-        return self.rfile.read(min(max(n, 0), MAX_BODY))
+        return self.rfile.read(min(max(n, 0), limit))
 
-    def _json_body(self) -> dict:
+    def _json_body(self, limit: int = MAX_BODY) -> dict:
         try:
-            v = json.loads(self._body().decode() or "{}")
+            v = json.loads(self._body(limit).decode() or "{}")
             return v if isinstance(v, dict) else {}
         except ValueError:
             return {}
@@ -362,6 +366,10 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             res = app.probes.get((q.get("id") or [""])[0])
             return self._json(200 if res else 404, res or {"message": "That test is gone. Check the link again."}, self.cookie)
+        if path == "/api/links/status":
+            q = parse_qs(urlsplit(self.path).query)
+            res = app.links.status((q.get("id") or [""])[0])  # type: ignore[attr-defined]
+            return self._json(200, res or {"state": "none"}, self.cookie)
         if path == "/api/suggestions/bulk-status":
             q = parse_qs(urlsplit(self.path).query)
             res = app.bulk.status((q.get("id") or [""])[0])  # type: ignore[attr-defined]
@@ -623,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path: str) -> None:
         app, dev = self.app, self.dev
-        body = self._json_body()
+        body = self._json_body(MAX_LINK_BODY if path == "/api/links/add" else MAX_BODY)
         refs = [r for r in body.get("refs", []) if isinstance(r, str)][:500] if isinstance(body.get("refs"), list) else []
         db = app.db()
         try:
@@ -640,6 +648,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         out["note"] = "viewing only: the worker is off, so nothing will run"
                 return self._json(200, out, self.cookie)
+            if path == "/api/links/add":
+                return self._links_post(path, body)
             if path.startswith("/api/checks/"):
                 return self._checks_post(db, path, body)
             if path in ("/api/hide", "/api/unhide"):  # a lasting Hide, keyed by job id (never touches picks)
@@ -867,6 +877,29 @@ class Handler(BaseHTTPRequestHandler):
                 note = checks.SHEET_NOTE + (" Checking it now." if started else " It will be checked in the next check.")
             return self._json(200, {"ok": True, "message": note, "started": started, "sheet": sheet}, self.cookie)
         return self._json(404, {"ok": False, "error": "no such endpoint", "message": "The app does not know that action. Reload the page."}, self.cookie)
+
+    def _links_post(self, path: str, body: dict) -> None:
+        """Add jobs by link: parse the pasted lines or the CSV text, then add them in the background (the worker is never started)."""
+        app, dev = self.app, self.dev
+        text, csv_text = body.get("text"), body.get("csv")
+        try:
+            if isinstance(csv_text, str) and csv_text.strip():
+                rows = link_add.parse_csv(csv_text)
+            elif isinstance(text, str) and text.strip():
+                rows = link_add.parse_lines(text)
+            else:
+                raise link_add.InputError("Paste at least one link, or choose a CSV file.")
+        except link_add.InputError as e:
+            return self._json(400, {"ok": False, "message": str(e)}, self.cookie)
+        if not rows:
+            return self._json(400, {"ok": False, "message": "That file has no rows under its header."}, self.cookie)
+        make = app.link_reader or link_add.default_reader_factory(app.settings)  # type: ignore[attr-defined]
+        try:
+            jid = app.links.start(app.settings, app.db, app.criteria(), make, rows)  # type: ignore[attr-defined]
+        except link_add.Busy:
+            return self._json(409, {"ok": False, "message": "Links are already being added. Wait for that to finish."}, self.cookie)
+        app.audit.write(dev.id, "links_add", str(len(rows)))
+        return self._json(200, {"ok": True, "id": jid, "total": len(rows)}, self.cookie)
 
     def _bulk_post(self, db: Database, path: str, body: dict) -> None:
         """Bulk add from Suggestions: start a background batch (returns its id at once), or undo the last one."""

@@ -161,15 +161,18 @@ def selection_refusal(db: Database, state: JobState | None, criteria: Criteria |
         return f"it no longer passes the filter (stage {state.stage.value})"
     job = state.job
     if not job.description_text.strip():
+        if job.source == "manual_link":
+            return "Couldn't read the posting, so there is nothing to tailor from"
         return "no job description yet, so the rules cannot be checked"
-    if criteria is not None:
+    manual = job.source == "manual_link"  # the owner added this link by hand: the rules only advise, they never block it
+    if criteria is not None and not manual:
         # A rescued job skips the title gate and the technical rule only; years, student-only and the rest still apply.
         rescued = is_rescued(db, job.job_id)
         if not rescued and criteria.title_include and _first_match(job.title, criteria.title_include) is None:
             return "the title has none of the include terms"
         if block := rule_block(job, criteria, rescued=rescued):
             return f"blocked by the rules: {block}"
-    if exceeds(*required_years_info(job.description_text)[:2], max_years):
+    if not manual and exceeds(*required_years_info(job.description_text)[:2], max_years):
         return "it wants more years of experience than your limit"
     q = db.get_queue(job.job_id)
     if db.get_application(job.job_id) is not None:

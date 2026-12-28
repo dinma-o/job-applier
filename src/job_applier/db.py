@@ -277,6 +277,17 @@ CREATE TABLE IF NOT EXISTS profile_skills (
     bucket    TEXT,
     on_resume INTEGER
 );
+CREATE TABLE IF NOT EXISTS link_adds (            -- jobs the owner added by link (source 'manual_link'): advisory notes only
+    job_id        TEXT PRIMARY KEY,
+    added_at      TEXT NOT NULL,
+    url           TEXT NOT NULL DEFAULT '',
+    norm_url      TEXT NOT NULL DEFAULT '',
+    ats_key       TEXT NOT NULL DEFAULT '',        -- ats:token:id, for duplicate detection
+    readable      INTEGER NOT NULL DEFAULT 1,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    notes         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS link_adds_norm ON link_adds(norm_url);
 """
 
 # Columns added to existing tables after they shipped: (table, column, DDL). Applied only if the table exists.
@@ -466,7 +477,7 @@ class Database:
         closed: list[str] = []
         with self.transaction() as tx:
             rows = tx.execute(
-                "SELECT job_id, missed_runs FROM jobs WHERE company_id = ? AND is_open = 1",
+                "SELECT job_id, missed_runs FROM jobs WHERE company_id = ? AND is_open = 1 AND source != 'manual_link'",
                 (company_id,),
             ).fetchall()
             for r in rows:
@@ -934,6 +945,31 @@ class Database:
         marks = ",".join("?" * len(statuses))
         return self.conn.execute(f"SELECT * FROM selections WHERE status IN ({marks}) ORDER BY selected_at, rowid",
                                  list(statuses)).fetchall()
+
+    # ---- jobs added by link (web app "Add jobs by link"): the advisory warnings and the owner's note, per job
+
+    def save_link_add(self, job_id: str, *, url: str, norm_url: str, ats_key: str, readable: bool,
+                      warnings: list[str], notes: str = "") -> None:
+        with self.transaction() as tx:
+            tx.execute(
+                """INSERT INTO link_adds (job_id, added_at, url, norm_url, ats_key, readable, warnings_json, notes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(job_id) DO UPDATE SET url = excluded.url, norm_url = excluded.norm_url, ats_key = excluded.ats_key,
+                       readable = excluded.readable, warnings_json = excluded.warnings_json, notes = excluded.notes""",
+                (job_id, now_iso(), url[:500], norm_url[:500], ats_key[:300], int(readable),
+                 json.dumps([str(w)[:80] for w in warnings][:8]), notes[:300]))
+
+    def link_adds(self) -> dict[str, dict]:
+        """job_id -> {url, norm_url, ats_key, readable, warnings, notes, added_at}."""
+        out: dict[str, dict] = {}
+        for r in self.conn.execute("SELECT * FROM link_adds"):
+            try:
+                warns = json.loads(r["warnings_json"] or "[]")
+            except ValueError:
+                warns = []
+            out[r["job_id"]] = {"url": r["url"], "norm_url": r["norm_url"], "ats_key": r["ats_key"], "readable": bool(r["readable"]),
+                                "warnings": [w for w in warns if isinstance(w, str)], "notes": r["notes"], "added_at": r["added_at"]}
+        return out
 
     # ---- enrich backoff: a provisional role whose last description read did not resolve it waits before the next try
 
