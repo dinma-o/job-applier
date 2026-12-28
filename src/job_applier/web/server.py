@@ -545,6 +545,9 @@ class Handler(BaseHTTPRequestHandler):
             extra.setdefault("progress", answers_mod.progress(handoff.load_steps(job_id, self.app.data_dir)))
             seen[job_id] = {"ref": board.job_ref(job_id), "company": plain.clean_company(self._company_name(db, st)),
                             "title": st.job.title, "text": text, **extra}
+            if st.job.source == "manual_link":  # the card says so and shows the advisory notes
+                la = db.link_adds().get(job_id) or {}
+                seen[job_id].update(by_link=True, link_warns=la.get("warnings", []))
 
         for w in self._live_waiting(db):
             hst = db.get_job(w["id"])

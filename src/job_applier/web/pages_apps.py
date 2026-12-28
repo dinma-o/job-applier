@@ -31,6 +31,14 @@ def _clean_msg(msg: str, status: str) -> str:
     return m or _WORKING.get(status, "")
 
 
+def _link_tag(r: dict) -> str:
+    """\"Added by link\" plus the advisory notes, for a job the owner added by link."""
+    if not r.get("by_link"):
+        return ""
+    notes = "".join(f'<span class="lkwarn">{escape(w)}</span>' for w in r.get("link_warns") or [])
+    return f'<span class="lktags"><span class="lktag">Added by link</span>{notes}</span>'
+
+
 def _card(r: dict, step: str = "") -> str:
     st = r["status"]
     ref = escape(r["ref"])
@@ -54,7 +62,7 @@ def _card(r: dict, step: str = "") -> str:
             f'{avatar(r["company"])}<div class="ab"><div class="l1"><span class="aco">{escape(r["company"])}</span>'
             f'{pill(st)}{live}<span class="mut small">{age}</span>'
             '<span class="chgtag small" hidden><i></i>Changed since <span class="chgat"></span></span></div>'
-            f'<span class="arole">{escape(r["title"])}</span>{step_bar(st)}<p class="aline">{escape(line)}</p></div>'
+            f'<span class="arole">{escape(r["title"])}</span>{_link_tag(r)}{step_bar(st)}<p class="aline">{escape(line)}</p></div>'
             f'<div class="aact">{action}</div><span class="mut small" data-again-msg role="status"></span></li>')
 
 
@@ -161,7 +169,7 @@ KCOLS = (("selected", "picked"), ("filling", "filling"), ("needs_you", "needs"),
 def _bavatar_card(r: dict, cls: str, inner: str, extra: str = "") -> str:
     ref = escape(r["ref"])
     return (f'<li class="bcard {cls}" id="k-{ref}" data-bref="{ref}"{extra}>{avatar(r["company"])}<div class="bb">'
-            f'<b class="bco">{escape(r["company"])}</b><span class="brole">{escape(r["title"])}</span>{inner}</div></li>')
+            f'<b class="bco">{escape(r["company"])}</b><span class="brole">{escape(r["title"])}</span>{_link_tag(r)}{inner}</div></li>')
 
 
 def _k_picked(r: dict) -> str:
@@ -184,7 +192,7 @@ def _k_needs(r: dict) -> str:
     ref = escape(r["ref"])
     prog = f'<span class="small mut">{escape(r["progress"]["line"])}</span>' if r.get("progress") else ""
     return (f'<li class="bcard bc-needs nrow k-{k["kind"]}" id="k-{ref}" data-bref="{ref}">{avatar(r["company"])}<div class="bb">'
-            f'<b class="bco">{escape(r["company"])}</b><span class="brole">{escape(r["title"])}</span>'
+            f'<b class="bco">{escape(r["company"])}</b><span class="brole">{escape(r["title"])}</span>{_link_tag(r)}'
             f'<span class="kchip">{escape(k["chip"])}</span><span class="nline">{escape(r["text"])}</span>{prog}'
             f'<span class="bmeta small mut">{escape(_waited(r))}</span></div>'
             f'<div class="nact">{action_html(r, "needs")}</div><span class="mut small" data-again-msg role="status"></span></li>')
@@ -282,7 +290,8 @@ def queue_page(rows: list[dict], needs: list[dict], apps: list[dict], *, csrf: s
              f'<div id="appsbody" aria-live="polite">{body(rows, needs, apps, steps)}</div><div class="lview">{sent_html}</div>')
     return views.layout("Applications", f'<div id="appsroot" data-view="{view}"{" data-force=\"1\"" if force else ""}>{inner}</div>',
                         csrf=csrf, active="/applications", counts=counts,
-                        scripts=("ui.js", "again.js", "signin.js", "formlink.js", "apps.js", "applied.js"), page="apps", styles=("apps.css",))
+                        scripts=("ui.js", "again.js", "signin.js", "formlink.js", "apps.js", "applied.js", "addlink.js"), page="apps",
+                        styles=("apps.css", "addlink.css"))
 
 
 def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:

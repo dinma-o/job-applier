@@ -281,3 +281,43 @@ class ReaderTests(__import__("unittest").TestCase):
                 raise HttpError("HTTP 403")
         p = link_add.PostingReader(H())("https://careers.example.com/j/1", parse_link("https://careers.example.com/j/1"), {"title": "Dev"})
         self.assertFalse(p.readable)
+
+
+class PageTests(RunnerBase):
+    def setUp(self):
+        super().setUp()
+        self.tok, self.csrf = self.pair()
+        self.u = "https://careers.example.com/acme/p1"
+        self.run_rows([self.row(self.u, company="Acme")], {self.u: Posting(
+            title="Developer", location="Toronto, ON", description="Requires 6+ years of experience. Toronto, ON.")})
+        self.add_job("Engineer II")
+
+    def get(self, path):
+        st, _h, body = self.request("GET", path, cookie=self.tok)
+        self.assertEqual(st, 200)
+        return body.decode() if isinstance(body, bytes) else body
+
+    def test_discover_tag_source_filter_panel_and_notes(self):
+        h = self.get("/discover")
+        self.assertIn("Added by link", h)
+        self.assertIn('data-src="link"', h)
+        self.assertIn('id="f-src"', h)  # two sources on the board: the filter shows
+        self.assertIn("Asks 6+ years", h)
+        self.assertIn('id="alsheet"', h)
+        self.assertIn("addlink.js", h)
+
+    def test_applications_card_has_tag_notes_and_button(self):
+        h = self.get("/applications")
+        self.assertIn('class="lktag">Added by link', h)
+        self.assertIn("Asks 6+ years", h)
+        self.assertIn("js-addlink", h)
+
+    def test_insights_counts_manual_link(self):
+        from job_applier.web import insights_data
+        rows = dict(insights_data.data_sources(self.db)["rows"])
+        self.assertEqual(rows.get("Added by link"), 1)
+
+    def test_board_card_has_tag(self):
+        h = self.get("/applications")
+        self.assertIn('class="bcard bc-picked"', h)
+        self.assertGreaterEqual(h.count('class="lktag"'), 2)  # the Board and the List both draw it

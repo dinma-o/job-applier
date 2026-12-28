@@ -48,6 +48,16 @@ class InputError(ValueError):
     """The pasted text or file cannot be used; the message is shown to the owner."""
 
 
+def source_group(source: str) -> tuple[str, str]:
+    """(key, label) of where a job came from. Generic over sources, so the Discover filter needs no change for a new one."""
+    s = (source or "").lower()
+    if s == SOURCE:
+        return "link", "Added by link"
+    if "mail" in s or "alert" in s:
+        return "email", "Email alert"
+    return "sites", "Company career pages"
+
+
 # ------------------------------------------------------------------------------------------------ input
 
 def normalize_url(raw: str) -> str | None:

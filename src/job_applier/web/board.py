@@ -301,6 +301,7 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
     """Every pick with its job, newest activity last in the worker's order (oldest pick first)."""
     out = []
     names: dict[str, str] = {}
+    adds = db.link_adds()  # jobs added by link: the card says so and shows the advisory notes
     for r in db.list_selections():
         if r["status"] == "cancelled":
             continue
@@ -315,7 +316,8 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
                     "updated": r["updated_at"], "minutes": minutes_since(r["updated_at"]),
                     "needs_reopen": needs_reopen(r["status"], worker, r["job_id"]),
                     "kind": lost_kind(db, r["job_id"], r["status"]) if r["status"] in HANDOFF_STATES else "",
-                    "url": (st.job.url if st else "") or ""})
+                    "url": (st.job.url if st else "") or "",
+                    "by_link": bool(st and st.job.source == "manual_link"), "link_warns": (adds.get(r["job_id"]) or {}).get("warnings", [])})
     # A ready-to-check form can live only in the apply queue (no pick row): the same sources review_rows and the
     # counts use, so Home, Needs you and the Applications board agree on "Ready to check".
     by_job = {r["job_id"]: r for r in out}
@@ -334,7 +336,8 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
         name = c.name if c else st.job.company_id
         out.append({"ref": job_ref(jid), "job_id": jid, "company": name, "title": st.job.title, "status": "ready_to_review",
                     "message": "", "updated": q["updated_at"], "minutes": minutes_since(q["updated_at"]),
-                    "needs_reopen": needs_reopen("ready_to_review", worker, jid), "kind": "", "url": st.job.url or ""})
+                    "needs_reopen": needs_reopen("ready_to_review", worker, jid), "kind": "", "url": st.job.url or "",
+                    "by_link": st.job.source == "manual_link", "link_warns": (adds.get(jid) or {}).get("warnings", [])})
     return out
 
 

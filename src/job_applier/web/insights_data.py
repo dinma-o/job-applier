@@ -328,12 +328,13 @@ def data_postsent(db: Database) -> dict:
 
 
 def data_sources(db: Database, ids: set | None = None) -> dict:
-    out = {"Company career pages": 0, "Email job alerts": 0, "Added by hand": 0}
+    out = {"Company career pages": 0, "Email job alerts": 0, "Added by link": 0, "Added by hand": 0}
     for r in db.conn.execute(f"SELECT j.job_id, j.source, 1 AS n FROM jobs j WHERE {POOL}"):
         if ids is not None and r["job_id"] not in ids:
             continue
         s = (r["source"] or "").lower()
-        k = "Email job alerts" if ("mail" in s or "alert" in s) else "Added by hand" if "manual" in s else "Company career pages"
+        k = ("Added by link" if s == "manual_link" else "Email job alerts" if ("mail" in s or "alert" in s)
+             else "Added by hand" if "manual" in s else "Company career pages")
         out[k] += r["n"]
     return {"rows": [(k, v) for k, v in out.items() if v], "total": sum(out.values())}
 

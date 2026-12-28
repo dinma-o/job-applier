@@ -9,8 +9,8 @@ import re
 from datetime import date, datetime
 from html import escape
 
-from .. import dashboard
-from . import board, outcomes, plain, staticfiles, views
+from .. import dashboard, link_add
+from . import board, outcomes, pages_addlink, plain, staticfiles, views
 from .views import ICONS, _APPLY, _banner, _card, _check_card, _gave_reason, _plural, _why, avatar, need_phrase, short_date
 
 AVAILABLE = ("new", "failed", "cancelled", "skipped")  # a role in any other state is already in Applications
@@ -382,6 +382,7 @@ def _row(r: dict, max_years: int, *, hidden: bool = False, need: dict | None = N
     band, score = r.get("band", ""), int(r.get("rank", -1))
     whyrank = r.get("whyrank", "")
     text = " ".join((r["company"], r["title"], r["location"])).lower()
+    src_key = link_add.source_group(r.get("source", ""))[0]
     when = (f'<span>Posted <b>{escape(ago)}</b></span>' if ago else "") + (f'<span>Closes <b>{escape(short_date(closes))}</b></span>' if closes else "")
     dot = band.lower() if band else "none"
     sc = (f'<span class="dsc"><i class="dd {dot}" aria-hidden="true"></i><span class="dscore" title="{escape(band or "Score")} match"><span class="sr">{escape(band)} score </span>{score}</span></span>'
@@ -400,8 +401,10 @@ def _row(r: dict, max_years: int, *, hidden: bool = False, need: dict | None = N
              f'data-maybewhy="{escape(r.get("maybe") or "")}" data-status="{escape(r["status"])}" data-pickable="{1 if r["pickable"] else 0}" '
              f'data-url="{escape(url)}" data-place="{escape(place)}" data-years="{escape(str(r["years"]) if r["years"] else "")}" '
              f'data-why="{escape(_why(r, max_years))}" data-apply="{escape((plain.ats_name(r.get("source", "")) + " · " + _APPLY.get(r.get("link", ""), "")).strip(" ·"))}" '
-             f'data-flaglist="{escape(" · ".join(flag_list))}" data-statuslabel="{escape(state)}"')
-    return (f'<li class="job" {attrs}>{avatar(r["company"])}<div class="dmain"><button type="button" class="dtitle js-details">{escape(r["title"])}</button>{new}'
+             f'data-flaglist="{escape(" · ".join(flag_list))}" data-statuslabel="{escape(state)}" '
+             f'data-src="{escape(src_key)}" data-linkwarn="{escape(" · ".join(r.get("linkwarns") or []))}"')
+    lk = '<span class="dlk">Added by link</span>' if src_key == "link" else ""
+    return (f'<li class="job" {attrs}>{avatar(r["company"])}<div class="dmain"><button type="button" class="dtitle js-details">{escape(r["title"])}</button>{new}{lk}'
             f'<span class="dsub">{escape(r["company"])} · {escape(short)}</span></div>'
             f'<div class="dwhen">{when}</div>{sc}<div class="dact"><button type="button" class="dpick" aria-pressed="false" aria-label="Pick {escape(r["title"])}">Pick</button>'
             f'<span class="stcell"><span class="st st-{escape(r["status"])}">{escape(state)}</span></span><button type="button" class="unhide ghost" aria-label="Unhide {escape(r["title"])}">Unhide</button></div></li>')
@@ -443,9 +446,15 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
         if c:
             by_city[c] = by_city.get(c, 0) + 1
     cities = [c for c, _n in sorted(by_city.items(), key=lambda x: (-x[1], x[0].lower()))[:25]]  # the busiest 25
+    groups: dict[str, str] = {}
+    for r in rows + maybe_rows:
+        k, t = link_add.source_group(r.get("source", ""))
+        groups[k] = t
+    src_menu = menu("src", "Source", sorted(groups.items(), key=lambda x: x[1])) if len(groups) > 1 else ""
     chips = (toggle("strong", "Best matches") + toggle("ok", "Worth a look") + toggle("closing", "Closing soon") + toggle("remote", "Remote")
              + menu("city", "City", [(c.lower(), c) for c in cities]) + toggle("week", "Posted this week")
-             + menu("company", "Company", [(c.lower(), c) for c in companies])
+             + menu("company", "Company", [(c.lower(), c) for c in companies]) + src_menu
+             + pages_addlink.BUTTON.replace('class="ghost', 'class="dchip')
              + '<button type="button" class="dchip" id="openmore" aria-haspopup="dialog">More filters</button>')
     sort_sel = ('<label class="dsort"><span>Sort:</span><select id="f-sort" aria-label="Sort roles">'
                 + "".join(f'<option value="{k}">{t}</option>' for k, t in SORTS) + '</select></label>')
@@ -489,7 +498,7 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
         '<button type="button" class="dghost" id="d-hide">Hide</button>'
         '<a id="d-open" class="dghost" target="_blank" rel="noopener noreferrer">Open posting &#8599;</a>'
         '<button type="button" class="dquiet" id="d-applied">Mark as applied</button></div></aside></div></div></div>'
-        f'<div class="dspace" aria-hidden="true"></div>{_reqs_block(rows + maybe_rows)}'
+        f'<div class="dspace" aria-hidden="true"></div>{_reqs_block(rows + maybe_rows)}{pages_addlink.PANEL}'
         '<div class="sheet" id="moresheet" hidden role="dialog" aria-label="More filters"><div class="panel">'
         f'<h2>More filters</h2><div class="dchips wrap" role="group" aria-label="More views">{view_chips}</div>'
         '<label>Location contains<input type="search" id="f-loc" placeholder="e.g. Toronto"></label>'
@@ -504,4 +513,4 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
         '<p class="btnrow"><button type="button" class="ghost js-close">Cancel</button> <button type="button" id="c-start" class="primary" data-busy="Starting...">Start</button></p>'
         '<p id="msg" role="status" class="mut"></p></div></div>')
     return views.layout("Discover", body, csrf=csrf, active=active, counts=counts, roles=n, page="discover",
-                        scripts=("ui.js", "again.js", "discover.js"), styles=("discover.css",))
+                        scripts=("ui.js", "again.js", "discover.js", "addlink.js"), styles=("discover.css", "addlink.css"))

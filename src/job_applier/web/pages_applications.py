@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import date
 
 from ..apply import handoff
-from . import answers as answers_mod, board, outcomes, pages_apps, views
+from . import answers as answers_mod, board, outcomes, pages_addlink, pages_apps, views
 from .pagectx import PageCtx
 
 
@@ -37,5 +37,5 @@ def render(ctx: PageCtx):
     sent = outcomes.sent_section(apps_rows, stage=q.get("stage", ""), q=q.get("q", "")[:80])
     force = q.get("tab") == "sent" or bool(q.get("stage") or q.get("q"))
     return pages_apps.queue_page(qrows, ctx.needs, apps_rows, csrf=ctx.csrf, worker=ctx.worker, counts=ctx.counts, steps=steps,
-                                 sent_html=sent, add_html=outcomes.add_toolbar(date.today().isoformat()),
+                                 sent_html=sent, add_html=outcomes.add_toolbar(date.today().isoformat()) + pages_addlink.BUTTON + pages_addlink.PANEL,
                                  view="list" if force else "board", force=force)

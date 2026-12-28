@@ -14,6 +14,10 @@ def board_data(ctx: PageCtx, *, overview: bool = True) -> dict:
     crit = app.criteria()
     gu = app.settings.ingest.enrich_giveup_attempts
     rows, d = board.board_rows(db, crit, scorer=board.profile_scorer(app.settings), giveup_attempts=gu)
+    adds = db.link_adds()  # the advisory notes of the jobs added by link
+    if adds:
+        for r in rows + d.get("maybe_rows", []) + d.get("hidden_rows", []):
+            r["linkwarns"] = (adds.get(r["job_id"]) or {}).get("warnings", [])
     if not overview:  # Discover only lists roles: skip the Home-only numbers
         return {"rows": rows, "d": d, "crit": crit, "giveup": gu}
     try:
