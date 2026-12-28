@@ -144,10 +144,11 @@ def action_html(r: dict, col: str) -> str:
     if col == "needs":
         return action_buttons(r, full=False)
     ca = board.card_action(r, col)
+    mid = f' data-message-id="{escape(str(r["email_message_id"]))}"' if r.get("email_message_id") and ca["act"] == "confirm" else ""
     if ca["href"]:
         prim = f'<a class="btn primary bprimary" href="{escape(ca["href"])}">{escape(ca["label"])}</a>'
     else:
-        prim = f'<button type="button" class="primary bprimary {_ACT_CLASS.get(ca["act"], "")}" data-ref="{ref}">{escape(ca["label"])}</button>'
+        prim = f'<button type="button" class="primary bprimary {_ACT_CLASS.get(ca["act"], "")}" data-ref="{ref}"{mid}>{escape(ca["label"])}</button>'
     sec = "".join(f'<button type="button" class="ghost {_ACT_CLASS.get(x["act"], "")}" data-ref="{ref}">{escape(x["label"])}</button>'
                   for x in ca["secondary"])
     note = f'<span class="small mut">{escape(ca["note"])}</span>' if ca["note"] else ""
@@ -206,7 +207,7 @@ def _k_sent(a: dict, today=None) -> str:
     age = outcomes.age_text(a["submitted_at"], today)
     if a.get("confirmed_by_email"):
         conf = '<span class="mtag em">Confirmed by email</span>'
-    elif a.get("email_configured") and outcomes.age_days(a["submitted_at"], today) >= 2:
+    elif a.get("email_configured") and a.get("no_confirmation", outcomes.age_days(a["submitted_at"], today) >= 2):
         conf = '<span class="mtag">No confirmation yet</span>'
     else:
         conf = ""
@@ -282,7 +283,7 @@ def queue_page(rows: list[dict], needs: list[dict], apps: list[dict], *, csrf: s
              f'<div id="appsbody" aria-live="polite">{body(rows, needs, apps, steps)}</div><div class="lview">{sent_html}</div>')
     return views.layout("Applications", f'<div id="appsroot" data-view="{view}"{" data-force=\"1\"" if force else ""}>{inner}</div>',
                         csrf=csrf, active="/applications", counts=counts,
-                        scripts=("ui.js", "again.js", "signin.js", "formlink.js", "apps.js", "applied.js"), page="apps", styles=("apps.css",))
+                        scripts=("ui.js", "again.js", "signin.js", "formlink.js", "apps.js", "applied.js", "email.js"), page="apps", styles=("apps.css",))
 
 
 def needs_page(rows: list[dict], *, csrf: str, counts: dict | None = None) -> str:

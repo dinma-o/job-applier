@@ -85,15 +85,16 @@ class SettingsTests(WebBase):
         self.assertIsNone(pages_settings.email_status(None))
         with mock.patch.dict("os.environ", {"MAILTRACK_URL": "https://secret.example/exec", "MAILTRACK_TOKEN": "tok-abc-123"}):
             _, html = self.get()
-        self.assertIn("Not connected", html)
-        self.assertIn("jobtrack", html)
-        self.assertIn("MAILTRACK_URL is set", html)
+        self.assertIn("Connected", html)  # P4: MAILTRACK_URL in the environment means connected (card fills from apply.email_status)
+        self.assertIn("Sync now", html)
         self.assertNotIn("secret.example", html)
         self.assertNotIn("tok-abc-123", html)
         with mock.patch.dict("os.environ", {}, clear=False) as env:
             env.pop("MAILTRACK_URL", None)
             env.pop("MAILTRACK_TOKEN", None)
             _, html = self.get()
+        self.assertIn("Not connected", html)
+        self.assertIn("jobtrack", html)
         self.assertIn("MAILTRACK_TOKEN is not set", html)
 
     def test_email_connected_branch_renders_fake_status(self):

@@ -57,8 +57,16 @@ def first_name(ctx: PageCtx) -> str:
 
 
 def inbox_summary(ctx: PageCtx) -> dict | None:
-    """Email is a later phase: None means "not connected". Later: {invites, tests, nos, to_confirm}."""
-    return None
+    """None means "not connected" (MAILTRACK_URL not in the environment); else plain counts {invites, tests, nos, to_confirm}."""
+    try:
+        from ..mailtrack import apply as mail_apply
+
+        r = mail_apply.inbox_summary(ctx.db)
+    except Exception:  # noqa: BLE001 - the tracker must never break Home
+        return None
+    if r is None:
+        return None
+    return {"invites": r["invites"], "tests": r["tests"], "nos": r["rejections"], "to_confirm": r["to_confirm"]}
 
 
 def _date_of(iso: str) -> date | None:

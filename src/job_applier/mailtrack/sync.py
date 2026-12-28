@@ -102,7 +102,8 @@ def validate(data: object, *, now: datetime | None = None, stale_days: int = STA
     return out
 
 
-def fetch_items(url: str, token: str, opener=None, *, now: datetime | None = None) -> list[dict]:
+def fetch_items(url: str, token: str, opener=None, *, now: datetime | None = None,
+                meta: dict | None = None) -> list[dict]:
     if not url or not token:
         raise HttpFetchError("MAILTRACK_URL / MAILTRACK_TOKEN not set")
     opener = opener or urllib.request.build_opener()  # default handlers follow redirects
@@ -130,6 +131,8 @@ def fetch_items(url: str, token: str, opener=None, *, now: datetime | None = Non
             raise NotJsonError("received an HTML page (probably a Google login page): "
                                "the web app deployment is broken or not set to 'Anyone'") from None
         raise NotJsonError("response is not JSON") from None
+    if meta is not None and isinstance(data, dict):  # the caller may want the feed's own heartbeat
+        meta["heartbeat"] = str(data.get("heartbeat", ""))[:40]
     return validate(data, now=now)
 
 
@@ -150,7 +153,7 @@ _STATUS_RANK = {"unclassified": 0, "applied": 1, "assessment": 2, "interview": 3
 
 
 _MAIL_EVENT_COLUMNS = (("application_id", "TEXT"), ("needs_review", "INTEGER DEFAULT 0"), ("applied_at", "TEXT"),
-                       ("subtype", "TEXT DEFAULT ''"))
+                       ("subtype", "TEXT DEFAULT ''"), ("decision", "TEXT DEFAULT ''"), ("undo_info", "TEXT DEFAULT ''"))
 
 
 def ensure_tables(conn: sqlite3.Connection) -> None:

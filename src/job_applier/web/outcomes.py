@@ -65,6 +65,12 @@ def list_applications(db: Database, today: str | None = None) -> list[dict]:
                     "title": a.role, "submitted_at": a.date_applied, "stage": stage_label(a.status), "key": a.status.value,
                     "url": a.url, "next_follow_up": "" if a.status in _CLOSED else a.next_action_date, "due": due,
                     "notes": a.notes})
+    try:  # email flags: confirmed_by_email, email_configured, no_confirmation, email_suggestion (never breaks the list)
+        from ..mailtrack import apply as mail_apply
+
+        mail_apply.annotate(db, out)
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -278,6 +284,14 @@ def handle_stage_post(db: Database, ref: str, body: dict, *, followup_days: int 
 RATE_MIN = 30  # no response rate below this many sent
 OUTCOME_TAG = {"assessment": "Test", "screen": "Interview", "interview": "Interview", "offer": "Offer",
                "rejected": "Closed", "ghosted": "Closed", "withdrawn": "Closed"}  # the latest outcome as a small tag
+
+
+def age_days(iso: str, today: date | None = None) -> int:
+    """Whole days since an ISO date (0 for a bad or future date)."""
+    try:
+        return max(0, ((today or date.today()) - date.fromisoformat(str(iso)[:10])).days)
+    except ValueError:
+        return 0
 
 
 def age_text(iso: str, today: date | None = None) -> str:

@@ -12,6 +12,7 @@ from html import escape
 from urllib.parse import urlsplit
 
 from .. import checks, manual_only
+from ..mailtrack import apply as mail_apply
 from . import views
 from .pagectx import PageCtx
 
@@ -23,11 +24,12 @@ PHONE = ('<svg class="st-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="7"
 
 
 def email_status(ctx: PageCtx) -> dict | None:
-    """The Gmail tracker's state, or None while it is not connected.
-
-    A later chunk (email tracking) fills this with ``{"heartbeat_age_hours": float | None, "last_sync": ISO time,
-    "items": int}`` read from the feed. Until then it is always None and the card shows the setup steps."""
-    return None
+    """The Gmail tracker's state, or None while it is not connected (MAILTRACK_URL absent from the environment)."""
+    try:
+        st = mail_apply.email_status(ctx.settings, ctx.db)
+    except Exception:  # noqa: BLE001 - the tracker must never break Settings
+        return None
+    return st if st.get("configured") else None
 
 
 def _env_set(name: str) -> bool:
@@ -97,11 +99,15 @@ def _email_card(ctx: PageCtx) -> str:
     beat = "no heartbeat yet" if age is None else (f"heartbeat {age:.0f} hours ago" if age >= 1 else "heartbeat under an hour ago")
     last = f'last sync {views._when(st["last_sync"])}' if st.get("last_sync") else "not synced yet"
     items = int(st.get("items") or 0)
+    err = f'<p class="st-sm">Last sync problem: {escape(st["error"])}</p>' if st.get("error") else ""
     chip = '<span class="st-chip y">Heartbeat is stale</span>' if stale else '<span class="st-chip g">Connected</span>'
     warn = ('<p class="st-sm">The daily trigger in Apps Script may have stopped. Open the script and check its triggers.</p>' if stale else "")
     return (f'<div class="st-ic {"y" if stale else "g"}" id="email"><div class="st-ich"><h3>Email tracker</h3>{chip}</div>'
             f'<p>Reads only the Gmail label <b>jobtrack</b>.</p><div class="st-chips"><span class="st-chip w">{escape(beat)}</span>'
-            f'<span class="st-chip w">{last}</span><span class="st-chip w">{items} item{"" if items == 1 else "s"}</span></div>{warn}</div>')
+            f'<span class="st-chip w">{last}</span><span class="st-chip w">{items} item{"" if items == 1 else "s"}</span>'
+            f'<span class="st-chip w">{int(st.get("unmatched") or 0)} unmatched</span></div>{warn}{err}'
+            '<p><button type="button" class="ghost js-mail-sync">Sync now</button> '
+            '<span class="st-sm st-mut" id="mailmsg" role="status"></span></p></div>')
 
 
 def _saved_hosts(data_dir) -> int | None:
@@ -232,4 +238,4 @@ def render(ctx: PageCtx):
             + '<div class="st-cols">' + preferences_section(ctx) + filters_section(ctx) + '</div>'
             + companies_section(ctx) + '</div>')
     return views.layout("Settings", body, csrf=ctx.csrf, active="/settings", counts=ctx.counts,
-                        scripts=("ui.js", "devices.js"), styles=("settings.css",), page="settings")
+                        scripts=("ui.js", "devices.js", "email.js"), styles=("settings.css",), page="settings")

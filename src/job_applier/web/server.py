@@ -17,6 +17,7 @@ from .. import bulk_add, checks, config, manual_only
 from ..apply import handoff
 from ..config import Settings
 from ..db import Database
+from ..mailtrack import apply as mail_apply
 from . import answers as answers_mod, auth, board, formlink, staticfiles, outcomes, pages_add, pages_apps, pages_rejected, plain, review, views
 from . import pages_applications, pages_discover, pages_home, pages_insights, pages_needs, pages_profile, pages_settings
 from .pagectx import PageCtx
@@ -383,6 +384,11 @@ class Handler(BaseHTTPRequestHandler):
             nc = board.needs_counts(needs, ch)
             cn = board.counts(db, nc["total"])  # applications waiting on you + companies needing a new link
             cn["needs_apps"], cn["needs_cos"] = nc["apps"], nc["companies"]
+            try:  # email asks count in the Needs badge so it equals the Needs you hero number
+                cn["needs_email"] = len(mail_apply.email_rows(db))
+                cn["needs"] += cn["needs_email"]
+            except Exception:  # noqa: BLE001
+                cn["needs_email"] = 0
             cn["worker"] = worker
             cn["checks"] = ch
             try:
@@ -658,6 +664,19 @@ class Handler(BaseHTTPRequestHandler):
                 if out.get("ok"):
                     app.audit.write(dev.id, "stage", m.group(1))
                 return self._json(status, out, self.cookie)
+            m = re.fullmatch(r"/api/mail/([A-Za-z0-9_.\-]{1,100})/(confirm|not-this|undo)", path)
+            if m:
+                fn = {"confirm": lambda: mail_apply.confirm(db, m.group(1), followup_days=app.settings.web.followup_days),
+                      "not-this": lambda: mail_apply.dismiss(db, m.group(1)), "undo": lambda: mail_apply.undo(db, m.group(1))}[m.group(2)]
+                out = fn()
+                if out.get("ok"):
+                    app.audit.write(dev.id, {"confirm": "mail_confirm", "not-this": "mail_not", "undo": "mail_undo"}[m.group(2)], m.group(1))
+                return self._json(200 if out.get("ok") else 409, out, self.cookie)
+            if path == "/api/mail/sync":
+                ok, msg = mail_apply.start_sync(app.db)
+                if ok:
+                    app.audit.write(dev.id, "mail_sync", "start")
+                return self._json(200 if ok else 409, {"ok": ok, "message": msg}, self.cookie)
             if path in ("/api/rescue", "/api/rescue/undo"):
                 ref = body.get("ref") if isinstance(body.get("ref"), str) else ""
                 fn = pages_rejected.rescue_post if path == "/api/rescue" else pages_rejected.undo_post
@@ -810,6 +829,8 @@ class Handler(BaseHTTPRequestHandler):
                     msg = f"Nothing to retry yet. Retry after {min(cooling.values())}." if cooling else "Nothing to retry."
                     return self._json(409, {"ok": False, "message": msg}, self.cookie)
             ok, msg = checks.start_check(app.settings, mode, ids)
+            if ok:  # email sync rides along once per check; silent when email is not set up
+                mail_apply.start_sync(app.db)
             app.audit.write(dev.id, "check_start", mode + (f":{len(ids)}" if ids else ""))
             return self._json(200 if ok else 409, {"ok": ok, "message": msg}, self.cookie)
         if path == "/api/checks/exit":
