@@ -1,0 +1,7 @@
+{"version": 1, "generated_at": "2027-03-04T08:00:00Z", "heartbeat": "2027-03-04T07:00:00Z", "items": [
+ {"id": "a1", "received": "2027-03-01T10:00:00Z", "domain": "greenhouse.io", "subject": "Thank you for applying to Zephyr Works", "snippet": "We received your application for Backend Engineer."},
+ {"id": "a2", "received": "2027-03-02T10:00:00Z", "domain": "lever.co", "subject": "Interview for Data Engineer at Quillon Labs", "snippet": "We would like to schedule time with you."},
+ {"id": "a3", "received": "2027-03-02T11:00:00Z", "domain": "hackerrank.com", "subject": "Coding challenge for Web Developer at Brindle Co", "snippet": "Please complete the assessment within 5 days."},
+ {"id": "a4", "received": "2027-03-03T09:00:00Z", "domain": "lever.co", "subject": "Update on your application to Zephyr Works", "snippet": "Unfortunately we are not moving forward."},
+ {"id": "a5", "received": "2027-03-03T09:30:00Z", "domain": "lever.co", "subject": "Update on your application to Nowhere Ltd", "snippet": "Unfortunately we are not moving forward."}
+]}

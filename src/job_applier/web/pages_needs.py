@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from html import escape
 
+from ..mailtrack import apply as mail_apply
 from . import board, views
 from .pages_answers import answers_block
 from .pages_board import action_buttons, needs_row
@@ -154,7 +155,7 @@ def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, 
     cos = (counts or {}).get("needs_cos", 0)
     # the big number is the nav badge's number plus email asks (the P4 email phase adds those to the badge too), so the
     # two agree; Ready to check is not "blocked on you" and is said apart
-    big = nc + len(email_rows)
+    big = nc - (counts or {}).get("needs_email", 0) + len(email_rows)  # the badge already holds the email asks
     waiting = ((f'{big} thing{" is" if big == 1 else "s are"} waiting on you. Do the top one first.' if big else "")
                + (f' {len(ready)} ready to check.' if ready else "")).strip()
     if cos:
@@ -178,6 +179,10 @@ def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, 
 
 def render(ctx: PageCtx):
     ready = board.review_rows(ctx.db, ctx.app.worker)
-    body = render_body(ctx.needs, ready, [], csrf=ctx.csrf, counts=ctx.counts)
+    try:
+        emails = mail_apply.email_rows(ctx.db)
+    except Exception:  # noqa: BLE001 - the tracker must never break Needs you
+        emails = []
+    body = render_body(ctx.needs, ready, emails, csrf=ctx.csrf, counts=ctx.counts)
     return views.layout("Needs you", body, csrf=ctx.csrf, active="/needs", counts=ctx.counts, page="needs", styles=("needs.css",),
-                        scripts=("ui.js", "again.js", "signin.js", "formlink.js", "needs.js", "needs-hide.js"))
+                        scripts=("ui.js", "again.js", "signin.js", "formlink.js", "needs.js", "needs-hide.js", "email.js"))
