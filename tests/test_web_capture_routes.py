@@ -47,3 +47,37 @@ class CaptureRouteTests(WebBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RolesMemoTests(unittest.TestCase):
+    def test_memo_reuses_until_the_jobs_change(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from job_applier import dashboard
+        from job_applier.db import Database
+        from job_applier.models import Company, Criteria, Job, Stage
+        from job_applier.web import board
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        db = Database(Path(d.name) / "jobs.db")
+        self.addCleanup(db.close)
+        db.upsert_company(Company(company_id="acme", name="Acme"))
+        j = Job(Job.make_id("acme", "greenhouse", "1"), "acme", "greenhouse", "1", "Software Engineer", location="Toronto, ON",
+                description_text="x", url="https://example.com/1")
+        db.upsert_seen_jobs([j])
+        db.conn.execute("UPDATE jobs SET stage=? WHERE job_id=?", (Stage.PASSED_FILTER.value, j.job_id))
+        db.conn.commit()
+        board._ROLES_MEMO.clear()
+        crit = Criteria(title_include=["engineer"])
+        real = dashboard.counted_roles
+        with mock.patch.object(dashboard, "counted_roles", side_effect=real) as spy:
+            board.board_rows(db, crit)
+            board.board_rows(db, crit)
+            self.assertEqual(spy.call_count, 1)  # unchanged data: reused
+            db.hide_job(j.job_id, "test")
+            board.board_rows(db, crit)
+            self.assertEqual(spy.call_count, 2)  # a hide changes the fingerprint
+            rows, _ = board.board_rows(db, crit)
+            rows.clear()  # callers may mutate what they get; the memo keeps its own copy
+            self.assertEqual(spy.call_count, 2)

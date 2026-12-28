@@ -4,7 +4,7 @@ Filtered out (?view=filtered, the old /rejected), Location unconfirmed (?view=un
 from __future__ import annotations
 
 from .. import manual_only
-from . import board, outcomes, pages_board, pages_rejected, stats, views
+from . import board, outcomes, pages_board, pages_rejected, views
 from .pagectx import PageCtx
 
 
@@ -45,7 +45,7 @@ def discover_page(ctx: PageCtx) -> str:
     view = {"picked": "selected"}.get(ctx.query.get("view", ""), ctx.query.get("view", ""))
     return pages_board.discover(b["rows"], b["d"], csrf=ctx.csrf, worker=ctx.worker, counts=ctx.counts,
                                 max_years=getattr(b["crit"], "max_required_years", 0), giveup_attempts=b["giveup"],
-                                filtered=stats.filtered_out_today(ctx.db), view=view if view in pages_board.VIEWS else "all")
+                                filtered=pages_rejected.default_count(ctx.db, ctx.app.criteria()), view=view if view in pages_board.VIEWS else "all")
 
 
 def render(ctx: PageCtx):
@@ -54,5 +54,6 @@ def render(ctx: PageCtx):
         return pages_rejected.page(ctx.db, ctx.app.criteria(), ctx.query, csrf=ctx.csrf, counts=ctx.counts)
     if view == "unconfirmed":
         from .. import dashboard
-        return views.unconfirmed_page(dashboard.counted_roles(ctx.db, ctx.app.criteria()), csrf=ctx.csrf, counts=ctx.counts)
+        return views.unconfirmed_page(dashboard.counted_roles(ctx.db, ctx.app.criteria()), csrf=ctx.csrf, counts=ctx.counts,
+                                      filtered=pages_rejected.default_count(ctx.db, ctx.app.criteria()))
     return discover_page(ctx)
