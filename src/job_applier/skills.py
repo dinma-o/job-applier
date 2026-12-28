@@ -336,13 +336,13 @@ def fingerprint(db: Database, settings=None) -> str:
     taxonomy file and the profile and resume files. A different value means the tables are stale."""
     qs = ",".join("?" for _ in JOB_STAGES)
     r = db.conn.execute(f"SELECT COUNT(*) AS n, COALESCE(MAX(first_seen), '') AS m, "
-                        f"SUM(CASE WHEN score_json != '' THEN 1 ELSE 0 END) AS s FROM jobs WHERE is_open = 1 AND stage IN ({qs})",
+                        f"SUM(CASE WHEN score_json != '' THEN 1 ELSE 0 END) AS s, SUM(LENGTH(description_text)) AS d FROM jobs WHERE is_open = 1 AND stage IN ({qs})",
                         JOB_STAGES).fetchone()
     tax = settings.path("config/skills.toml") if settings is not None else Path(__file__).resolve().parents[2] / "config" / "skills.toml"
     prof = resume = None
     if settings is not None:
         prof, resume = settings.path(settings.paths.profile), settings.path("config/resume_template.tex")
-    return "|".join([str(r["n"]), r["m"], str(r["s"] or 0), _file_stamp(tax), _file_stamp(prof), _file_stamp(resume)])
+    return "|".join([str(r["n"]), r["m"], str(r["s"] or 0), str(r["d"] or 0), _file_stamp(tax), _file_stamp(prof), _file_stamp(resume)])
 
 
 def is_stale(db: Database, settings=None) -> bool:

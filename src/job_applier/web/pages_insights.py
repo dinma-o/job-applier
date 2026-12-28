@@ -28,7 +28,7 @@ from .insights_data import (  # noqa: F401 - the data layer lives in insights_da
     data_postsent, data_prep, data_response, data_resume,
     data_sources, data_strong_days, data_trend, data_unlock,
     data_week, period_days, period_key, response_by_segment,
-    scored_roles, sends_per_week, speed_vs_reply, streak,
+    SKILL_GROUPS, coverage_trend, scored_roles, sends_per_week, skills_demand, speed_vs_reply, streak,
     strong_per_week, week_starts, week_take, weekly_focus)
 
 
@@ -84,149 +84,30 @@ def _nothing(text: str) -> str:
 
 
 
-def card_week(d: dict, grid_html: str = "") -> str:
-    sent, target = d["sent"], d["target"]
-    frac = min(1.0, sent / target)
-    circ = 2 * 3.14159 * 42
-    ring = (f'<svg class="in-ring" viewBox="0 0 100 100" role="img" aria-label="{sent} of {target} sent this week">'
-            f'<circle cx="50" cy="50" r="42" class="trk"/>'
-            f'<circle cx="50" cy="50" r="42" class="fil" stroke-dasharray="{circ * frac:.1f} {circ:.1f}" transform="rotate(-90 50 50)"/>'
-            f'<text x="50" y="57" text-anchor="middle">{sent} of {target}</text></svg>')
-    left = target - sent
-    c1 = (f'<div class="in-wkc"><h3>This week vs your target of {target}</h3><div class="in-ringrow">{ring}'
-          f'<p><b class="in-bigtxt">{sent} of {target}</b><br>sent this week.<br><span class="in-mut">'
-          f'{f"{left} more to hit your target." if left > 0 else "Target reached."}</span></p></div></div>')
-    strip = "".join(f'<div><i class="{"on" if x["n"] else ""}{" td" if x["today"] else ""}">{x["n"] if x["n"] else ""}</i>{escape(x["letter"][:3])}</div>'
-                    for x in d["days"])
-    streak = f"{d['streak']}-day streak" if d["streak"] >= 1 else "No streak yet"
-    c2 = (f'<div class="in-wkc"><h3>Today and streak</h3><p><b class="in-bigtxt">{d["today_n"]}</b> sent today. '
-          f'<span class="in-mut">{streak}</span></p><div class="in-days" role="img" aria-label="Applications sent each of the last 7 days">{strip}</div></div>')
-    by = d["by"]
-
-    def row(k, v):
-        return f'<div class="in-qrow"><span>{escape(k)}</span><b>{escape(v)}</b></div>'
-    needs = (_plural(by["needs"], "role") + (f", {d['needs_age']}" if d["needs_age"] else "")) if by["needs"] else "none"
-    c3 = ('<div class="in-wkc"><h3>Waiting to go out</h3>' + row("Needs you", needs)
-          + row("Ready to check", _plural(by["ready"], "role") if by["ready"] else "none")
-          + row("Picked, not filled", _plural(by["picked"], "role") if by["picked"] else "none")
-          + row("Oldest unsent pick", outcomes.short_date(d["oldest"]) if d["oldest"] else "none") + "</div>")
-    return (f'<section class="in-card in-wk" aria-labelledby="in-h-week"><div class="in-head"><h2 id="in-h-week">Your week</h2>'
-            f'<span class="in-tags"><span class="in-n">applications sent, target {target} a week</span></span></div>'
-            f'<div class="in-wkgrid">{c1}{c2}{c3}</div>{_take(week_take(d))}{grid_html}</section>')
 
 
-_DAYBTN = re.compile(r'<button type="button" class="((?:dcol|cc)[^"]*)" data-day="([\d-]+)"([^>]*)>(.*?)</button>', re.S)
 
 
-def week_grid(db: Database, crit) -> str:
-    """The Board's 'This week' charts, moved here. Day cells lead to Discover; stage tiles to the sent list."""
-    try:
-        d = dashboard.counted_roles(db, crit)
-        week = board.week_panel(db, d)
-    except Exception:  # noqa: BLE001 - the rest of the page still shows
-        return ""
-
-    def cell(m):
-        cls, day, rest, inner = m.groups()
-        off = " disabled" in rest
-        rest = rest.replace(" disabled", "")
-        if off:
-            return f'<span class="{cls} off"{rest}>{inner}</span>'
-        return f'<a class="{cls}" href="/discover?day={day}"{rest}>{inner}</a>'
-    html = _DAYBTN.sub(cell, pages_board._bars(week) + pages_board._calendar(week) + pages_board._after(week))
-    html = html.replace("Click or tap a day to list its roles", "Pick a day to open Discover")
-    html = html.replace("Click or tap a day to see them.", "Pick a day to open Discover.")
-    html = html.replace("Click or tap one to see them.", "Pick one to see them.")
-    return ('<h3 class="in-h3">New roles and the days you applied</h3>'
-            f'<div class="in-weeks wgrid"><div class="wcol">{html}</div></div>')
 
 
 # ------------------------------------------------------------------ Weekly focus
 
 
 
-def card_focus(d: dict | None) -> str:
-    if not d:
-        return ""
-    return (f'<section class="in-focus" id="in-focus" aria-labelledby="in-h-focus"><div><p class="in-tagline">This week\'s focus</p>'
-            f'<h2 id="in-h-focus">{escape(d["head"])}</h2>{"<p>" + escape(" ".join(d["facts"])) + "</p>" if d["facts"] else ""}</div>'
-            f'<div class="in-fbtns"><a class="btn primary" href="{escape(d["href"])}">{escape(d["label"])}</a>'
-            '<button type="button" class="ghost js-focus-off">Not now</button></div></section>')
 
 
 # ------------------------------------------------------------------ Decide today
 
 
 
-def card_apply(d: dict, sent: int = 0, target: int = 5) -> str:
-    rows = d["rows"]
-    foot = ""
-    if not rows:
-        body = _nothing("No Strong roles are open right now. Check Needs you, or look at near misses.")
-        take = "Run a check from the sidebar, or open Discover and look at OK roles."
-    else:
-        items = ""
-        for r in rows:
-            if r["closing"]:
-                dl = r["days_left"]
-                when = f'closes {escape(outcomes.short_date(r["closes_at"]))} · {"today" if dl == 0 else _plural(dl, "day")}'
-            else:
-                when = "no deadline given"
-            t = escape(r["title"])
-            items += (f'<li class="in-row{" hot" if r["closing"] else ""}"><div class="in-main"><b>{t}</b>'
-                      f'<span class="in-mut">{escape(r["company"])} · {when}</span></div>'
-                      f'<div class="in-act"><span class="in-chip">Strong</span>'
-                      f'<a class="btn ghost" href="/discover">Open<span class="sr"> {t} in Discover</span></a> '
-                      f'<button type="button" class="primary js-pick" data-ref="{escape(r["ref"])}">Pick<span class="sr"> {t}</span></button></div></li>')
-        body = f'<ul class="in-list">{items}</ul><p class="in-msg in-mut" id="pickmsg" role="status"></p>'
-        if d["total"] > len(rows):
-            foot = f'<p class="in-note">{d["total"]} Strong roles are open in total. <a href="/discover">See all on Discover</a></p>'
-        first = rows[0]
-        if first["closing"]:
-            take = (f"Pick {first['title']} first; it closes {outcomes.short_date(first['closes_at'])}. "
-                    f"Pick all {len(rows)} and you are at {sent + len(rows)} of {target} for the week.")
-        else:
-            take = f"Start with {first['title']}: none has a deadline, so this one has been open longest."
-    return _card("apply", "Apply before they close", "Which roles to apply to today.", body, foot=foot, take=take,
-                 n=f"showing {len(rows)} of {d['total']}")
 
 
 
 
-def card_near(d: dict) -> str:
-    if not d["rows"]:
-        body = _nothing(f"No role is blocked by just one gap yet. {_plural(d['scored'], 'role')} scored so far.")
-        take = "Nothing to do until a scored role has exactly one gap. Run a check to score more."
-    else:
-        items = "".join(f'<li class="in-row"><div class="in-main"><b>{escape(r["title"])}</b>'
-                        f'<span class="in-mut">{escape(r["company"])}</span>'
-                        f'<span class="in-gap">One gap: {escape(r["gap"][:150])}</span></div><span class="in-chip soft">Stretch</span></li>'
-                        for r in d["rows"])
-        body = f'<ul class="in-list">{items}</ul>'
-        take = f"Tailor your application for {d['rows'][0]['company']} first: that gap is the only thing in the way."
-    return _card("near", "Near misses: one gap away", "Which role to tailor hardest for.", body, take=take,
-                 n=f"{d['total']} of {_plural(d['stretch'], 'Stretch role')}")
 
 
 
 
-def card_unlock(d: dict) -> str:
-    if not d["ready"]:
-        body = _nothing(f"Not enough scored roles to compare yet (need {MIN_SCORED}; have {d['n_scored']}).")
-        take = "Run a check so more roles get scored; this panel wakes up at 20."
-    elif not d["rows"]:
-        body = _nothing("No single skill stands out among the roles that are one or two gaps away.")
-        take = "Nothing to learn for now. Keep applying to Strong roles."
-    else:
-        top = max(r["n"] for r in d["rows"])
-        body = (_bars([(r["verb"], r["n"], top, "unlocks " + _plural(r["n"], "role"), "warm" if r["have"] else "gap")
-                       for r in d["rows"]])
-                + '<p class="in-note">Roles that move up if only this one thing were closed. Degrees, years and citizenship are left out.</p>')
-        r0 = d["rows"][0]
-        take = (f"{r0['verb']} first: it unlocks {_plural(r0['n'], 'role')}."
-                + (" It is already in your profile; make sure it is on the resume." if r0["have"] else ""))
-    return _card("unlock", "Skills that unlock the most roles", "What to learn or add to your resume this month.", body, take=take,
-                 n=f"of {_plural(d['n_scored'], 'scored role')}")
 
 
 
@@ -249,33 +130,6 @@ def card_filters(d: dict) -> str:
 
 
 
-def card_coverage(d: dict) -> str:
-    if not d["run"]:
-        return _card("coverage", "Coverage: what the board may miss", "Fix links, or trust the board today.",
-                     _nothing("No fetch has run yet."), take="Run a check from the sidebar; this panel fills in after the first one.",
-                     n="no run yet")
-    r = d["run"]
-    tiles = (f'<div class="in-cvgrid"><div class="in-cvc"><b>{r["read"]} of {r["total"]}</b><span>companies read on the last check</span></div>'
-             + (f'<div class="in-cvc"><b>{d["unknown_remote"]:,} of {d["pool"]:,}</b><span>board roles with no remote info</span></div>' if d["pool"] else "")
-             + "</div>")
-    total = max(1, r["total"])
-    segs = [("ok", r["ok"], "Read"), ("empty", r["empty"], "Empty"), ("failed", r["failed"], "Failed"), ("nolink", r["nolink"], "No link")]
-    bar = '<div class="in-seg" role="img" aria-label="Companies by result on the last check">' + "".join(
-        f'<i class="s-{k}" style="width:{100 * v / total:.2f}%"></i>' for k, v, _ in segs if v) + "</div>"
-    key = '<p class="in-key">' + " ".join(f'<span><i class="s-{k}"></i>{v} {lbl.lower()}</span>' for k, v, lbl in segs if v) + "</p>"
-    need = ""
-    if d["need"]:
-        need = ('<h3 class="in-h3">Need a link first</h3><ul class="in-list">' + "".join(
-            f'<li class="in-row"><div class="in-main"><b>{escape(nm)}</b><span class="in-mut">{escape(msg[:90])}</span></div>'
-            '<a class="btn ghost" href="/needs">Add link</a></li>' for nm, msg in d["need"]) + "</ul>")
-    if r["nolink"]:
-        take = f"Add links for the {r['nolink']} companies that need one. Until then the board is missing about {r['nolink']} of {r['total']} companies."
-    elif r["failed"]:
-        take = f"{_plural(r['failed'], 'company', 'companies')} failed on the last check. Run another check; if it repeats, look in Needs you."
-    else:
-        take = "Nothing to fix. The board covers the companies it can read."
-    return _card("coverage", "Coverage: what the board may miss", "Fix links, or trust the board today.",
-                 tiles + '<h3 class="in-h3">Last check, by company</h3>' + bar + key + need, take=take, n=f"last check {r['when']}")
 
 
 
@@ -327,87 +181,22 @@ def card_funnel(d: dict) -> str:
 
 
 
-def card_response(d: dict) -> str:
-    if d["sent"] < MIN_RATE_SENT:
-        left = MIN_RATE_SENT - d["sent"]
-        fam = ""
-        if d["fam"]:
-            top = max(v[0] for _, v in d["fam"]) or 1
-            fam = (_bars([(k, v[0], top, f"{v[0]} sent", "neutral") for k, v in d["fam"]])
-                   + '<p class="in-note">Sent by role family, from the job title. Counts only.</p>')
-        body = _nothing(f"Rates show from {MIN_RATE_SENT} sent ({d['sent']} so far). Needs {left} more sent.") + fam
-        return _card("response", "Response rate", "", body, take=f"Keep sending: {left} more and this panel shows which role families reply.",
-                     n=f"n = {d['sent']} sent", nxt=True)
-    top = max(v[0] for _, v in d["fam"]) or 1
-    body = _bars([(k, v[1], top, f"{v[1]} of {v[0]} replied", "have") for k, v in d["fam"]]) + (
-        f'<p class="in-note">Overall {d["heard"]} of {d["sent"]} replied ({round(100 * d["heard"] / d["sent"])}%). Role family comes from the job title.</p>')
-    best = max(d["fam"], key=lambda kv: kv[1][1] / kv[1][0])
-    return _card("response", "Response rate", "", body, take=f"{best[0]} replies the most ({best[1][1]} of {best[1][0]}). Send more of those.",
-                 n=f"n = {d['sent']} sent", nxt=True)
 
 
 
 
-def card_followups(rows: list[dict]) -> str:
-    if not rows:
-        return _card("follow", "Follow up with these", "", _nothing("Nothing is waiting a week yet."),
-                     take="Nothing to chase. Applications that sit 7 days without a reply show up here.", n="0 waiting", nxt=True)
-    items = "".join(f'<li class="in-row{" hot" if i == 0 else ""}"><div class="in-main"><b>{escape(r["company"])} · {escape(r["role"])}</b>'
-                    f'<span class="in-mut">Sent {r["days"]} days ago, no reply</span></div>'
-                    f'<a class="btn ghost" href="/applications?tab=sent&q={escape(r["company"])}">Follow up<span class="sr"> with {escape(r["company"])}</span></a></li>'
-                    for i, r in enumerate(rows[:3]))
-    return _card("follow", "Follow up with these", "", f'<ul class="in-list">{items}</ul>',
-                 take=f"Send the {rows[0]['company']} follow-up today; it is the oldest at {rows[0]['days']} days.",
-                 n=f"{len(rows)} waiting", nxt=True)
 
 
 
 
-def card_postsent(d: dict) -> str:
-    if d["n"] < MIN_POST_SENT:
-        return _card("postsent", "Time from posting to sent", "", _nothing(f"Needs {MIN_POST_SENT} sent roles (have {d['n']})."),
-                     take="Keep sending. This shows how soon after posting you apply.", n=f"n = {d['n']}", nxt=True)
-    top = max(v for _, v in d["buckets"]) or 1
-    cols = "".join(f'<div class="in-col"><b>{v}</b><i style="height:{max(4, round(100 * v / top))}%"></i><span>{k}</span></div>'
-                   for k, v in d["buckets"])
-    fast = sum(v for _, v in d["buckets"][:3])
-    body = (f'<p class="in-big"><b>{d["median"]:.0f} days</b> <span class="in-mut">median from first seen to sent</span></p>'
-            f'<div class="in-cols" role="img" aria-label="Sent roles by days from first seen to sent">{cols}</div>')
-    return _card("postsent", "Time from posting to sent", "", body,
-                 take=f"You send within 7 days on {fast} of {d['n']} roles. The ones that waited longer are the likeliest to have closed.",
-                 n=f"n = {d['n']}", nxt=True)
 
 
 
 
-def card_sources(d: dict) -> str:
-    if not d["total"]:
-        return _card("sources", "Where your roles come from", "", _nothing("No roles on the board yet."),
-                     take="Run a check from the sidebar.", n="0 roles", nxt=True)
-    top = max(v for _, v in d["rows"])
-    body = (_bars([(k, v, top, f"{v:,} board roles", "neutral") for k, v in d["rows"]])
-            + f'<p class="in-note">Of {d["total"]:,} roles on the board right now.</p>')
-    em = dict(d["rows"]).get("Email job alerts", 0)
-    take = (f"Email alerts add {em:,} roles. Subscribe to a couple more alert lists if you want more variety." if em
-            else "No role came from email alerts yet. Subscribe to a few job-alert lists to add variety.")
-    return _card("sources", "Where your roles come from", "", body, take=take, n=f"n = {d['total']:,} roles", nxt=True)
 
 
 
 
-def card_strong_days(d: dict) -> str:
-    if not d["total"]:
-        return _card("strongdays", "New Strong roles per day", "", _nothing("No new Strong roles in the last 14 days."),
-                     take="Nothing new. Check again after the next run.", n="14 days", nxt=True)
-    top = max(n for _, n in d["days"]) or 1
-    cols = "".join(f'<div class="in-col{" td" if i == 13 else ""}"><b>{n or ""}</b><i style="height:{max(3, round(100 * n / top)) if n else 2}%"></i>'
-                   f'<span>{day.day if i in (0, 7, 13) else ""}</span></div>' for i, (day, n) in enumerate(d["days"]))
-    best = max(d["days"], key=lambda x: x[1])
-    body = (f'<div class="in-cols thin" role="img" aria-label="New Strong roles per day, last 14 days">{cols}</div>'
-            f'<p class="in-note">New Strong roles per day over 14 days: {d["total"]} in total. Raw crawl counts are left out because first-run backfills look like hiring spikes.</p>')
-    return _card("strongdays", "New Strong roles per day", "", body,
-                 take=f"The most new Strong roles came on {best[0]:%a %b} {best[0].day} ({best[1]}). Check Discover on busy days.",
-                 n=f"{d['total']} in 14 days", nxt=True)
 
 
 
@@ -432,18 +221,6 @@ def card_resume(d: dict) -> str:
 
 
 
-def card_prep(rows: list[dict], today: date) -> str:
-    if not rows:
-        return _card("prep", "Prep for", "", _nothing("No interview or online test in the next 7 days."),
-                     take="Nothing to prepare. Interviews and tests from mail or the calendar show here.", n="0 this week", nxt=True)
-
-    def when(r):
-        return "today" if r["day"] == today else f"{r['day']:%a} {r['day'].day}"
-    items = "".join(f'<li class="in-row{" hot" if i == 0 else ""}"><div class="in-main"><b>{escape(r["title"])}</b>'
-                    f'<span class="in-mut">{r["kind"].capitalize()}</span></div><span class="in-chip soft">{when(r)}</span></li>'
-                    for i, r in enumerate(rows[:4]))
-    return _card("prep", "Prep for", "", f'<ul class="in-list">{items}</ul>', take=f"Prepare for {rows[0]['title']} first.",
-                 n=f"{len(rows)} this week", nxt=True)
 
 
 
@@ -486,12 +263,252 @@ def card_dealbreakers(d: dict) -> str:
 
 
 
+
+
+# ------------------------------------------------------------------ page
+
+
+
+
+
+MORE_IDEAS_ROWS = MORE_IDEAS
+DEFAULT_PERIOD = "3m"
+PERIOD_LABELS = (("4w", "4 weeks"), ("8w", "8 weeks"), ("3m", "3 months"), ("all", "All"))
+PERIOD_WEEKS = {"4w": 4, "8w": 8, "3m": 13, "all": 26}
+PERIOD_WORDS = {"4w": "4 weeks", "8w": "8 weeks", "3m": "3 months", "all": "all time"}
+STATUS_MARK = {"have": ("h", "&#10003;", "have it"), "partial": ("p", "~", "partial"), "gap": ("g", "&#10007;", "gap"),
+               "unknown": ("u", "?", "not compared yet")}
+ARROW = {"up": ("u", "&#8593;", "rising"), "flat": ("f", "&#8594;", "steady"), "down": ("d", "&#8595;", "falling")}
+
+
+def _url(period: str, cat: str = "", strong: bool = False) -> str:
+    q = []
+    if period != DEFAULT_PERIOD:
+        q.append(f"period={period}")
+    if cat:
+        q.append(f"cat={cat}")
+    if strong:
+        q.append("strong=1")
+    return "/insights" + ("?" + "&amp;".join(q) if q else "")
+
+
+# ------------------------------------------------------------------ 1 hero
+
+def card_hero(d: dict, period: str) -> str:
+    cat, strong = d["group"], d["strong"]
+    seg = (f'<div class="in-seg2" role="group" aria-label="Which roles"><a class="{"" if strong else "on"}" href="{_url(period, cat)}">All roles</a>'
+           f'<a class="{"on" if strong else ""}" href="{_url(period, cat, True)}">Strong matches only</a></div>')
+    chips = f'<a class="in-chipl{"" if cat else " on"}" href="{_url(period, "", strong)}">All</a>' + "".join(
+        f'<a class="in-chipl{" on" if cat == k else ""}" href="{_url(period, k, strong)}">{escape(v)}</a>' for k, v in SKILL_GROUPS)
+    n = d["n"]
+    what = "Strong matches" if strong else "open roles"
+    sub = (f"Across the {n} {what} that passed your filters, ranked by how many ask for each skill. Marked against your resume."
+           if n else "Ranked by how many open roles that passed your filters ask for each skill.")
+    head = (f'<div class="in-hh"><div><p class="in-tagline">Market demand</p><h2 id="in-h-hero">Skills employers ask for</h2><p class="in-sub">{escape(sub)}</p></div>'
+            f'<div class="in-ctl">{seg}<span class="in-mut in-xs">Arrows compare with the previous {PERIOD_WORDS[period]}</span></div></div>'
+            if period != "all" else
+            f'<div class="in-hh"><div><p class="in-tagline">Market demand</p><h2 id="in-h-hero">Skills employers ask for</h2><p class="in-sub">{escape(sub)}</p></div>'
+            f'<div class="in-ctl">{seg}</div></div>')
+    legend = ('<p class="in-legend"><span><i class="st h">&#10003;</i>Have it</span><span><i class="st p">~</i>Partial</span>'
+              '<span><i class="st g">&#10007;</i>Gap</span><span><b class="ar u">&#8593;</b>Rising</span>'
+              '<span><b class="ar f">&#8594;</b>Steady</span><span><b class="ar d">&#8595;</b>Falling</span></p>')
+    if not d["ready"]:
+        body = _nothing("The skills tables are not built yet. Run ./run skills in a terminal.")
+        take = "Run ./run skills once; after that the page keeps them current."
+    elif not d["rows"]:
+        body = _nothing("No open role with a description matches this view yet." if n else "No open roles with a description yet.")
+        take = "Run a check from the sidebar so roles with descriptions come in."
+    else:
+        top = d["rows"][0]["n"]
+        names = dict(SKILL_GROUPS)
+        rows = ""
+        for i, r in enumerate(d["rows"], 1):
+            cls, ch, lab = STATUS_MARK[r["status"]]
+            tone = {"have": "have", "partial": "warm", "gap": "gap", "unknown": "neutral"}[r["status"]]
+            ar = ""
+            if r["trend"]:
+                ac, ach, alab = ARROW[r["trend"]]
+                ar = f'<span class="ar {ac}" title="vs the previous {PERIOD_WORDS[period]}" aria-label="{alab}">{ach}</span>'
+            rows += (f'<li class="in-sk{" xtra" if i > 12 else ""}"><span class="rk">{i}</span>'
+                     f'<div class="nm"><b>{escape(r["name"])}</b><small>{escape(names.get(r["group"], ""))}</small></div>'
+                     f'<svg class="tr" width="100%" height="14" role="img" aria-label="{escape(r["name"])}: {r["n"]} of {n} roles">'
+                     f'<rect width="100%" height="14" rx="7" class="trk"/><rect width="{max(2, round(100 * r["n"] / top))}%" height="14" rx="7" class="t-{tone}"/></svg>'
+                     f'<div class="ct"><b>{r["n"]} of {n}</b> · {round(100 * r["share"])}%</div>{ar or "<span class=ar></span>"}'
+                     f'<span class="st {cls}" aria-label="{lab}">{ch}</span></li>')
+        body = f'<ol class="in-sklist">{rows}</ol>'
+        if len(d["rows"]) > 12:
+            body += f'<p class="in-note in-phonenote">Showing the top 12 of {len(d["rows"])} on this screen.</p>'
+        rr = d["rows"][:10]
+        have = sum(1 for r in rr if r["status"] == "have")
+        known = any(r["status"] != "unknown" for r in rr)
+        gap = next((r for r in d["rows"] if r["status"] in ("gap", "partial")), None)
+        if not known:
+            take = "Fill in your skills in Profile so this list can mark what you have."
+        else:
+            rise = " and it is rising" if gap and gap["trend"] == "up" else ""
+            take = (f"You have {have} of the top {len(rr)}. " + (
+                f"{gap['name']} (#{d['rows'].index(gap) + 1}, {round(100 * gap['share'])}%) is the biggest gap{rise}. Make it next month's learning goal."
+                if gap else "No gap in the top skills. Keep applying to Strong roles."))
+    return (f'<section class="in-card in-hero" aria-labelledby="in-h-hero">{head}<div class="in-catrow">{chips}</div>{legend}{body}'
+            f'{_take(take)}</section>')
+
+
+# ------------------------------------------------------------------ 2 unlock + near misses
+
+def card_unlock_near(u: dict, near: dict) -> str:
+    if not u["ready"]:
+        left = _nothing(f"Not enough scored roles to compare yet (need {MIN_SCORED}; have {u['n_scored']}).")
+        take = "Run a check so more roles get scored; this panel wakes up at 20."
+    elif not u["rows"]:
+        left = _nothing("No single skill stands out among the roles that are one or two gaps away.")
+        take = "Nothing to learn for now. Keep applying to Strong roles."
+    else:
+        top = max(r["n"] for r in u["rows"])
+        left = _bars([(r["verb"], r["n"], top, "unlocks " + _plural(r["n"], "role"), "warm" if r["have"] else "gap") for r in u["rows"]])
+        r0 = u["rows"][0]
+        take = (f"{r0['verb']} first, then add it to the resume. It unlocks {_plural(r0['n'], 'role')}, more than any other single gap."
+                if not r0["have"] else f"{r0['verb']} first: it unlocks {_plural(r0['n'], 'role')}.")
+    ex = ""
+    if near["rows"]:
+        ex = ('<h3 class="in-h3">One gap away, examples</h3><ul class="in-list">' + "".join(
+            f'<li class="in-row"><div class="in-main"><b>{escape(r["title"])} · {escape(r["company"])}</b>'
+            f'<span class="in-mut">Needs {escape(r["gap"][:90])}</span></div><span class="in-chip soft">OK</span></li>'
+            for r in near["rows"][:3]) + "</ul>")
+    sub = f"Of the gaps above, which ones would move roles up if you closed just that one. Based on {_plural(u['n_scored'], 'scored role')}."
+    return _card("unlock", "Skills that unlock the most roles", sub, left + ex + '<p class="in-note">OK is 34 to 49, Strong is 50 and up.</p>',
+                 take=take, n=f"{near['total']} one-gap roles")
+
+
+# ------------------------------------------------------------------ 4 Is it working?
+
+def card_weekly(s: dict, target: int, period: str) -> str:
+    wk = s["weeks"]
+    if not s["total"]:
+        body = _nothing("Nothing sent yet. This chart fills in one bar a week.")
+        return _card("weekly", "Applications per week", "", body, take="Send your first application; the bars start from there.",
+                     n=f"last {len(wk)} weeks")
+    top = max(max(n for _, n in wk), target, 1)
+    w, h, base, bw = 600, 150, 120, 600 / len(wk)
+    ty = base - (base - 26) * target / top
+    bars = ""
+    for i, (day, n) in enumerate(wk):
+        bh = (base - 26) * n / top
+        x = i * bw + bw * 0.18
+        last = i == len(wk) - 1
+        bars += (f'<rect x="{x:.1f}" y="{base - bh:.1f}" width="{bw * 0.64:.1f}" height="{max(bh, 1.5):.1f}" rx="5" class="{"t-dark" if last else "t-warm"}"/>'
+                 f'<text x="{x + bw * 0.32:.1f}" y="{base - bh - 5:.1f}" text-anchor="middle" class="v">{n}</text>')
+    svg = (f'<svg class="in-weekly" viewBox="0 0 {w} {h}" role="img" aria-label="Applications sent per week, last {len(wk)} weeks, target {target}">'
+           f'<line x1="0" x2="{w}" y1="{ty:.1f}" y2="{ty:.1f}" class="tg"/><text x="{w}" y="{ty - 5:.1f}" text-anchor="end" class="v">Target {target}</text>'
+           f'{bars}<text x="2" y="{h - 8}" class="a">wk of {wk[0][0]:%b} {wk[0][0].day}</text>'
+           f'<text x="{w}" y="{h - 8}" text-anchor="end" class="a">This week</text></svg>')
+    best = max(n for _, n in wk[:-1]) if len(wk) > 1 else 0
+    hit = sum(1 for _, n in wk[:-1] if n >= target)
+    avg = s["total"] / len(wk)
+    take = (f"You send about {avg:.0f} a week against a target of {target}. " + (
+        "Keep that pace." if avg >= target else f"Either set the target to {max(1, round(avg))}, or block one evening a week to reach {target}."))
+    note = f'<p class="in-note"><b>{s["total"]} sent</b> in {len(wk)} weeks, about {avg:.1f} a week. Best week: {best}. Target hit: {hit} of {len(wk) - 1} weeks. The last bar is this week so far.</p>'
+    return _card("weekly", "Applications per week", "", svg + note, take=take, n=f"last {len(wk)} weeks")
+
+
+def card_segments(sets: dict, sent: int) -> str:
+    if not sent:
+        return _card("response", "Response by segment", "", _nothing("Needs sent applications. Rates show from 30 sent."),
+                     take="Keep sending: at 30 sent this shows which role families, sources and score bands reply.", n="0 sent", nxt=True)
+    cols = ""
+    for title, d in sets.items():
+        rows = d["rows"][:4]
+        top = max((v[0] for _, v in rows), default=1) or 1
+        if sent >= MIN_RATE_SENT:
+            items = [(k, v[1], top, f"{v[1]} of {v[0]} replied", "have") for k, v in rows]
+        else:
+            items = [(k, v[0], top, f"{v[0]} sent", "neutral") for k, v in rows]
+        cols += f'<div class="in-segcol"><h3 class="in-h3">{escape(title)}</h3>{_bars(items)}</div>'
+    if sent >= MIN_RATE_SENT:
+        fam = sets["By role family"]
+        best = max(fam["rows"], key=lambda kv: kv[1][1] / kv[1][0])
+        note = f'Overall {fam["heard"]} of {sent} replied ({round(100 * fam["heard"] / sent)}%).'
+        take = f"{best[0]} replies the most ({best[1][1]} of {best[1][0]}). Send more of those."
+    else:
+        note = f"Fewer than 30 sent, so counts only, no rates ({sent} so far)."
+        take = f"Keep sending: {MIN_RATE_SENT - sent} more and this shows which segments reply."
+    return _card("response", "Response by segment", "", f'<div class="in-segs">{cols}</div><p class="in-note">{note}</p>',
+                 take=take, n=f"n = {sent} sent", nxt=True)
+
+
+def card_speed(op: dict, sp: dict) -> str:
+    left = card_open_body(op)
+    if sp["n"]:
+        f, s = sp["fast"], sp["slow"]
+        right = (f'<h3 class="in-h3">Does applying fast pay off?</h3><div class="in-cvgrid"><div class="in-cvc"><b>{f[1]} of {f[0]}</b>'
+                 f'<span>replied when sent within 3 days</span></div><div class="in-cvc"><b>{s[1]} of {s[0]}</b><span>replied when sent later</span></div></div>')
+        take = f"Early sends got {f[1]} of {f[0]} replies, later ones {s[1]} of {s[0]}. " + (
+            "Speed looks worth protecting." if f[0] and (f[1] / f[0] >= (s[1] / s[0] if s[0] else 0)) else "Speed is not the deciding factor so far.")
+    else:
+        right = '<h3 class="in-h3">Does applying fast pay off?</h3>' + _nothing("Needs sent applications (have 0).")
+        take = (f"Apply to {op['rows'][0][0].replace('_', ' ').capitalize()} roles within {max(1, round(op['rows'][0][1]))} days of posting."
+                if op["rows"] else "Nothing to act on yet. Apply to Strong roles within a few days of posting.")
+    return _card("speed", "Speed: how long roles stay open", "", f'<div class="in-two">{left}{right}</div>', take=take,
+                 n=f"{op['closed']:,} closed · {sp['n']} sent")
+
+
+def card_open_body(d: dict) -> str:
+    if not d["closed"] or not d["rows"]:
+        return "<div>" + _nothing("No roles have closed yet." if not d["closed"] else f"Not enough closed roles per source yet (each needs {MIN_SOURCE_N}).") + "</div>"
+    top = max(r[1] for r in d["rows"]) or 1
+    return ('<div><h3 class="in-h3">How long roles stay open</h3>' + _bars(
+        [(s.replace("_", " ").capitalize(), m, top, f"{_plural(round(m), 'day')} typical", "warm", f" · {n:,} closed") for s, m, n in d["rows"]])
+        + f'<p class="in-note">Median days from first seen to closed, {_plural(d["days"], "day")} of history. Under {MIN_SOURCE_N} closed roles a source is hidden.</p></div>')
+
+
+# ------------------------------------------------------------------ 6 The market
+
+def card_strong_weeks(s: dict) -> str:
+    wk = s["weeks"]
+    if not s["total"]:
+        return _card("strongweeks", "New Strong roles per week", "", _nothing("No new Strong roles in this period."),
+                     take="Nothing new. Check again after the next run.", n="no data", nxt=True)
+    top = max(n for _, n in wk) or 1
+    w, h, base, bw = 600, 130, 100, 600 / len(wk)
+    bars = ""
+    for i, (day, n) in enumerate(wk):
+        bh = (base - 22) * n / top
+        x = i * bw + bw * 0.15
+        bars += (f'<rect x="{x:.1f}" y="{base - bh:.1f}" width="{bw * 0.7:.1f}" height="{max(bh, 1.5):.1f}" rx="6" class="{"t-dark" if i == len(wk) - 1 else "t-have"}"/>'
+                 f'<text x="{x + bw * 0.35:.1f}" y="{base - bh - 4:.1f}" text-anchor="middle" class="v">{n}</text>')
+    svg = (f'<svg class="in-weekly" viewBox="0 0 {w} {h}" role="img" aria-label="New Strong roles per week">{bars}'
+           f'<text x="2" y="{h - 6}" class="a">wk of {wk[0][0]:%b} {wk[0][0].day}</text><text x="{w}" y="{h - 6}" text-anchor="end" class="a">This week</text></svg>')
+    done = [n for _, n in wk[:-1]]
+    avg = statistics.mean(done) if done else s["total"]
+    note = (f'<p class="in-note">New roles first seen each week that score Strong (50 and up) and are still open. The last bar is this week so far. '
+            f'Crawl backfills are excluded. {"Only " + str(s["history_weeks"]) + " weeks of history so far." if s["history_weeks"] < len(wk) else ""}</p>')
+    return _card("strongweeks", "New Strong roles per week", "", svg + note,
+                 take=f"About {avg:.0f} new Strong roles a week is enough for your target of applications. Your limit is time, not supply.",
+                 n=f"{s['total']} in {len(wk)} weeks", nxt=True)
+
+
+def card_sources_cov(src: dict, cov: list) -> str:
+    left = ""
+    if src["total"]:
+        top = max(v for _, v in src["rows"])
+        left = (_bars([(k, v, top, f"{v:,} board roles", "neutral") for k, v in src["rows"]])
+                + f'<p class="in-note">Of {src["total"]:,} roles on the board right now.</p>')
+    else:
+        left = _nothing("No roles on the board yet.")
+    right = ""
+    if cov:
+        top = max(t for _, _, t in cov) or 1
+        right = ('<h3 class="in-h3">Companies read per check</h3>' + _bars(
+            [(("Last check" if i == len(cov) - 1 else f"{len(cov) - 1 - i} checks ago"), r, top, f"{r} of {t}", "have") for i, (_, r, t) in enumerate(cov[-3:], len(cov) - len(cov[-3:]))]))
+    em = dict(src["rows"]).get("Email job alerts", 0)
+    take = (f"Email alerts add {em:,} roles. Subscribe to a couple more alert lists if you want more variety." if em
+            else "No role came from email alerts yet. Subscribe to a few job-alert lists to add variety.")
+    return _card("sources", "Where your roles come from, and coverage", "", left + right, take=take, n=f"n = {src['total']:,} roles", nxt=True)
+
+
 def more_ideas() -> str:
     items = "".join(f'<li><b>{escape(a)}</b><span>{escape(b)}</span></li>' for a, b in MORE_IDEAS)
     return f'<details class="in-more-ideas"><summary>More ideas (later)</summary><ul>{items}</ul></details>'
 
-
-# ------------------------------------------------------------------ page
 
 def _section(title: str, sub: str) -> str:
     return f'<div class="in-sech"><h2>{escape(title)}</h2><p>{escape(sub)}</p></div>'
@@ -499,29 +516,38 @@ def _section(title: str, sub: str) -> str:
 
 def render(ctx: PageCtx):
     db = ctx.db
+    q = ctx.query
+    period = period_key(q.get("period", DEFAULT_PERIOD))
+    cat = q.get("cat", "") if q.get("cat", "") in dict(SKILL_GROUPS) else ""
+    strong = q.get("strong") == "1"
     now = datetime.now(timezone.utc)
     today = now.astimezone().date()
     tax = _taxonomy(ctx.settings)
-    scored = scored_roles(db)
+    try:
+        skills.ensure_fresh(db, ctx.settings)  # rebuilds only when the roles, taxonomy or profile changed
+    except Exception:  # noqa: BLE001 - the page still shows what it can
+        pass
     target = getattr(ctx.settings.web, "weekly_target", 5) or 5
-    wk = data_week(db, target, today, now)
-    apply_ = data_apply(db, today)
-    near = data_near(scored)
-    unlock = data_unlock(db, scored, tax)
-    needs_n = ctx.counts.get("needs", 0) if isinstance(ctx.counts, dict) else 0
-    focus = data_focus(wk, apply_, unlock, near, apply_["closing7"], needs_n)
-    decide = [card_apply(apply_, wk["sent"], wk["target"]), card_near(near), card_unlock(unlock), card_filters(data_filters(db)),
-              card_coverage(data_coverage(db)), card_open(data_open(db, now))]
-    nxt = [card_funnel(data_funnel(db)), card_response(data_response(db, tax)), card_followups(data_followups(db, today)),
-           card_resume(data_resume(db)), card_prep(data_prep(db, today), today), card_strong_days(data_strong_days(db, today)),
-           card_trend(data_trend(db)), card_dealbreakers(data_dealbreakers(db)), card_postsent(data_postsent(db)),
-           card_sources(data_sources(db))]
-    body = ('<h1 class="ph">Insights</h1><p class="mut in-lede">What to do next. Each panel ends with one thing to act on. '
-            'Counts, not percentages, until 30 are sent.</p>'
-            f'{card_week(wk, week_grid(db, ctx.app.criteria()))}{card_focus(focus)}'
-            + _section("Decide today", "Works from day one. Open roles that passed your filters.")
-            + f'<div class="in-page">{"".join(decide)}</div>'
-            + _section("Coming next", "Dashed panels need a few more applications, mail or weeks of data.")
-            + f'<div class="in-page">{"".join(nxt)}</div>{more_ideas()}')
+    scored = scored_roles(db)
+    hero = skills_demand(db, today, period=period, group=cat, limit=18, strong=strong)
+    unlock, near = data_unlock(db, scored, tax), data_near(scored)
+    fam = response_by_segment(db, tax, "family")
+    sets = {"By role family": fam, "By source": response_by_segment(db, tax, "source"), "By score band": response_by_segment(db, tax, "band")}
+    weeks = PERIOD_WEEKS[period]
+    seg = '<div class="in-seg2 in-period" role="group" aria-label="Period">' + "".join(
+        f'<a class="{"on" if k == period else ""}" href="{_url(k, cat, strong)}">{lbl}</a>' for k, lbl in PERIOD_LABELS) + "</div>"
+    body = ('<div class="in-pagehead"><div><h1 class="ph">Insights</h1><p class="mut in-lede">Is your job search working, and what should you '
+            'change over the coming weeks? Long-term patterns only; today\'s actions live on Home.</p></div>' + seg + '</div>'
+            f'<div class="in-page">{card_hero(hero, period)}'
+            f'<div class="in-row2 wide">{card_unlock_near(unlock, near)}{card_resume(data_resume(db))}</div>'
+            + _section("Is it working?", f"Volume, conversion and replies over the last {PERIOD_WORDS[period]}.")
+            + f'<div class="in-row2">{card_weekly(sends_per_week(db, today, weeks), target, period)}{card_funnel(data_funnel(db))}</div>'
+            + card_segments(sets, fam["sent"])
+            + _section("What to change", "Filters and speed. Skills and resume are at the top.")
+            + f'<div class="in-row2">{card_filters(data_filters(db))}{card_speed(data_open(db, now), speed_vs_reply(db))}</div>'
+            + _section("The market", "What is being posted and where it comes from.")
+            + f'<div class="in-row2">{card_strong_weeks(strong_per_week(db, today, weeks))}{card_trend(data_trend(db))}</div>'
+            + f'<div class="in-row2">{card_sources_cov(data_sources(db), coverage_trend(db))}{card_dealbreakers(data_dealbreakers(db))}</div>'
+            + f'</div>{more_ideas()}')
     return views.layout("Insights", body, csrf=ctx.csrf, active="/insights", counts=ctx.counts, page="insights",
-                        scripts=("ui.js", "insights.js"), styles=("insights.css",))
+                        scripts=("ui.js",), styles=("insights.css",))

@@ -491,9 +491,18 @@ def response_by_segment(db: Database, tax: skills.Taxonomy, how: str = "family")
     apps, ever = _apps(db), _ever(db)
     prio = {r["job_id"]: (r["priority"] or "") for r in db.conn.execute(
         "SELECT j.job_id, c.priority FROM jobs j JOIN companies c ON c.company_id = j.company_id")}
+    jobinfo = {r["job_id"]: (r["source"] or "", r["tier"] or "") for r in db.conn.execute("SELECT job_id, source, tier FROM jobs")}
     seg: dict[str, list[int]] = {}
     for a in apps:
-        k = tax.family(a.role) if how == "family" else (prio.get(a.job_id) or "No priority")
+        src, tier = jobinfo.get(a.job_id, ("", ""))
+        if how == "family":
+            k = tax.family(a.role)
+        elif how == "source":
+            k = (src or "other").replace("_", " ").capitalize()
+        elif how == "band":
+            k = {"fit": "Strong (50 and up)", "stretch": "OK (34 to 49)"}.get(tier, "Below OK")
+        else:
+            k = prio.get(a.job_id) or "No priority"
         s = seg.setdefault(k, [0, 0])
         s[0] += 1
         s[1] += _seen(a, ever, *HEARD)
@@ -544,20 +553,21 @@ def skill_status(req: dict[str, int], in_profile: bool, on_resume: bool, have_pr
     return "have" if (in_profile and on_resume) else "partial" if in_profile else "gap"
 
 
-def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20) -> dict:
+def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20, strong: bool = False) -> dict:
     """The hero panel: the skills open, passing roles ask for, most asked first. Each row has the count and share of the
     n roles, a have/partial/gap mark against the resume and the scorer, and a trend arrow against the previous period
     (only when that period has enough roles). Counted once per role; read from the cached job_skills table."""
     days = period_days(period) if period != "all" else 0
     jobs = {}
-    for r in db.conn.execute(f"SELECT j.job_id, j.first_seen FROM jobs j WHERE {POOL} AND j.description_text != ''"):
+    for r in db.conn.execute(f"SELECT j.job_id, j.first_seen FROM jobs j WHERE {POOL} AND j.description_text != ''"
+                             + (" AND j.tier = 'fit'" if strong else "")):
         jobs[r["job_id"]] = _local_day(r["first_seen"])
     cutoff = today - timedelta(days=days) if days else None
     prev_cut = today - timedelta(days=2 * days) if days else None
     cur = {j for j, d in jobs.items() if cutoff is None or (d is not None and d >= cutoff)}
     prev = {j for j, d in jobs.items() if days and d is not None and prev_cut <= d < cutoff}
     out = {"n": len(cur), "rows": [], "ready": skills.has_data(db), "period": period, "group": group, "takeaway": "",
-           "prev_n": len(prev)}
+           "prev_n": len(prev), "strong": strong}
     if not out["ready"] or not cur:
         return out
     meta = {r["skill_id"]: (r["name"], r["category"]) for r in db.conn.execute("SELECT skill_id, name, category FROM skills WHERE category != 'meta'")}
@@ -599,3 +609,10 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
     elif rows:
         out["takeaway"] = "Your resume covers the skills asked most. Keep applying to Strong roles."
     return out
+
+
+def coverage_trend(db: Database, limit: int = 8) -> list[tuple[str, int, int]]:
+    """Companies read per fetch check, oldest first: (date, read, total). Subset runs are left out."""
+    rows = db.conn.execute("SELECT finished_at, ok, empty, attempted FROM fetch_run_summaries WHERE finished_at != '' "
+                           "AND scope != 'subset' AND attempted > 0 ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [((r["finished_at"] or "")[:10], r["ok"] + r["empty"], r["attempted"]) for r in reversed(rows)]
