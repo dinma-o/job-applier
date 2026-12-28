@@ -188,6 +188,19 @@ def sent_files(db: Database, settings, rows: list[dict]) -> None:
             r["files"] = []
 
 
+def _tags(r: dict) -> str:
+    """Small marks after the company: 'Manual' (added by hand) and 'Confirmed by email' (a later phase fills the key)."""
+    return ('<span class="mtag">Manual</span>' if r.get("manual") else "") + \
+           ('<span class="mtag em">Confirmed by email</span>' if r.get("confirmed_by_email") else "")
+
+
+def attach_source(db: Database, rows: list[dict]) -> None:
+    """Set ``manual`` on each row from applications.source (the Application dataclass does not carry it)."""
+    src = {x["application_id"]: x["source"] for x in db.conn.execute("SELECT application_id, source FROM applications")}
+    for r in rows:
+        r["manual"] = src.get(r["id"]) == "manual"
+
+
 def _row_html(r: dict) -> str:
     key = r["key"]
     opts = "".join(f'<option value="{escape(_API_NAME[k])}"{" selected" if k == key else ""}>{escape(lbl)}</option>'
@@ -201,8 +214,9 @@ def _row_html(r: dict) -> str:
     links += [f'<a class="hl" href="{escape(h)}" target="_blank" rel="noopener noreferrer">{escape(lbl)}<span class="sr"> for {escape(r["company"])}</span></a>'
               for lbl, h in r.get("files", [])]
     text = " ".join((r["company"], r["title"])).lower()
-    return (f'<li class="hrow card" data-stage="{escape(chip_key(key))}" data-text="{escape(text)}">'
-            f'<div class="hmain"><div class="h1l"><b class="hco">{escape(r["company"])}</b><span class="hrole">{escape(r["title"])}</span></div>'
+    return (f'<li class="hrow card" id="app-{escape(r["ref"])}" data-stage="{escape(chip_key(key))}" data-text="{escape(text)}" data-ref="{escape(r["ref"])}" '
+            f'data-due="{1 if r["due"] else 0}" data-email="{1 if r.get("confirmed_by_email") else 0}">'
+            f'<div class="hmain"><div class="h1l"><b class="hco">{escape(r["company"])}</b>{_tags(r)}<span class="hrole">{escape(r["title"])}</span></div>'
             f'<div class="h2l small"><span class="hmeta mut">Sent {escape(short_date(r["submitted_at"]))}</span>{nudge}'
             f'{"".join(links)}</div></div>'
             f'<div class="stagebox"><select class="stagesel st-{escape(chip_key(key))}" id="st-{escape(r["ref"])}" data-ref="{escape(r["ref"])}" '
@@ -258,3 +272,84 @@ def handle_stage_post(db: Database, ref: str, body: dict, *, followup_days: int 
     due = bool(nxt and nxt <= date.today().isoformat())
     return 200, {"ok": True, "stage": stage_label(app.status), "next_follow_up": app.next_action_date,
                  "followup": followup_text(nxt, due), "due": due}
+
+
+# ---------------------------------------------------------------------------------------------- Sent list (UI reorg)
+RATE_MIN = 30  # no response rate below this many sent
+OUTCOME_TAG = {"assessment": "Test", "screen": "Interview", "interview": "Interview", "offer": "Offer",
+               "rejected": "Closed", "ghosted": "Closed", "withdrawn": "Closed"}  # the latest outcome as a small tag
+
+
+def age_text(iso: str, today: date | None = None) -> str:
+    try:
+        d = date.fromisoformat(str(iso)[:10])
+    except ValueError:
+        return ""
+    n = ((today or date.today()) - d).days
+    if n < 0 or n > 45:
+        return short_date(iso, today)
+    return "today" if n == 0 else f"{n}d ago"
+
+
+def is_closed_key(key: str) -> bool:
+    return chip_key(key) in ("rejected", "withdrawn")
+
+
+def add_toolbar(today: str) -> str:
+    """+ Add an application and its form (an inline panel on desktop, a bottom sheet on a phone)."""
+    return ('<button type="button" class="btn addbtn" id="addopen" aria-expanded="false" aria-controls="addpanel">'
+            '<span aria-hidden="true">+</span> Add an application</button>'
+            '<form class="addpanel" id="addpanel" hidden novalidate aria-label="Add an application">'
+            '<h2>Add an application</h2><p class="mut small">For one you sent outside the tool.</p>'
+            '<label>Company <span class="req">(required)</span><input type="text" name="company" id="addco" autocomplete="off" required maxlength="120"></label>'
+            '<label>Role title <span class="req">(required)</span><input type="text" name="title" id="addtitle" autocomplete="off" required maxlength="160"></label>'
+            '<label>Posting link <span class="mut">(optional)</span><input type="url" name="url" id="addurl" inputmode="url" placeholder="https://" maxlength="500"></label>'
+            f'<label>Date applied<input type="date" name="date" id="adddate" value="{escape(today)}" max="{escape(today)}"></label>'
+            '<div class="addact"><button type="submit" class="btn primary" id="addgo">Add</button>'
+            '<button type="button" class="ghost" id="addcancel">Cancel</button></div>'
+            '<p class="addmsg small" id="addmsg" role="status" aria-live="polite"></p></form>')
+
+
+def sent_section(rows: list[dict], *, stage: str = "", q: str = "") -> str:
+    """The Sent part of the List view: totals, search, filter chips and the rows by month. Filtering and the stage
+    control are wired by static/applied.js (rows carry data-stage/data-due/data-email)."""
+    if not rows:
+        return ('<section class="card dayone" id="sentsec" aria-labelledby="d1h"><div class="d1art" aria-hidden="true"><i class="y"></i><i class="b"></i><i class="g"></i></div>'
+                '<h2 id="d1h">Nothing sent yet</h2>'
+                '<p class="mut">Applications you send land here: from Check and send, from Mark as applied on a role in Discover, '
+                'or with Add an application.</p>'
+                '<p class="d1btns"><button type="button" class="btn primary" id="addopen2">+ Add an application</button>'
+                '<a class="btn" href="/discover">Open Discover</a></p>'
+                '<p class="mut small">Applied outside the tool? Use <b>Mark as applied</b> on any role in Discover.</p></section>')
+    sm = history_summary(rows)
+    n_due = sum(1 for r in rows if r["due"])
+    n_mail = sum(1 for r in rows if r.get("confirmed_by_email"))
+    rate = (f'<div class="hstat b2"><b>{sm["rate"]}%</b><span>heard back</span></div>'
+            if sm["rate"] is not None and sm["total"] >= RATE_MIN else "")
+    stats = (f'<div class="hstats"><div class="hstat"><b>{sm["total"]}</b><span>sent</span></div>'
+             f'<div class="hstat g2"><b data-hn="interview">{sm["interviews"]}</b><span>{"interview" if sm["interviews"] == 1 else "interviews"}</span></div>'
+             f'<div class="hstat g2"><b data-hn="offer">{sm["offers"]}</b><span>{"offer" if sm["offers"] == 1 else "offers"}</span></div>{rate}</div>')
+    stage = stage if stage in _HIST_LABEL else ""
+    chips = (f'<button type="button" class="chip{" on" if not stage else ""}" data-hstage="" aria-pressed="{"false" if stage else "true"}">All <span class="n" data-hn="all">{sm["total"]}</span></button>'
+             f'<button type="button" class="chip" data-hflt="due" aria-pressed="false">Needs follow-up <span class="n" data-hn="due">{n_due}</span></button>'
+             + (f'<button type="button" class="chip" data-hflt="email" aria-pressed="false">From email <span class="n" data-hn="email">{n_mail}</span></button>' if n_mail else "")
+             + "".join(f'<button type="button" class="chip hs-{k}{" on" if k == stage else ""}" data-hstage="{k}" aria-pressed="{"true" if k == stage else "false"}">'
+                       f'{escape(lbl)} <span class="n" data-hn="{k}">{sm["by"].get(k, 0)}</span></button>' for k, lbl in HISTORY_STAGES))
+    groups, cur, items = [], None, []
+    for r in sorted(rows, key=lambda r: r["submitted_at"] or "", reverse=True):
+        mk = month_key(r["submitted_at"])
+        if mk != cur and items:
+            groups.append((cur, items))
+            items = []
+        cur = mk
+        items.append(_row_html(r))
+    if items:
+        groups.append((cur, items))
+    months = "".join(f'<section class="hmonth" data-month="{escape(mk or "")}"><h2>{escape(month_title(mk or ""))} <span class="mut small" data-mn></span></h2>'
+                     f'<ul class="cards" id="hm-{escape(mk or "none")}">{"".join(its)}</ul></section>' for mk, its in groups)
+    return (f'<section id="sentsec" aria-labelledby="senth"><h2 class="sech" id="senth">Sent</h2>{stats}'
+            f'<label class="search hsearch"><span class="sr">Search sent applications</span>'
+            f'<input type="search" id="hsearch" value="{escape(q)}" placeholder="Search company or role" aria-label="Search sent applications"></label>'
+            f'<div class="chips hchips wrapchips" role="group" aria-label="Filter">{chips}</div>'
+            '<p class="mut empty" id="hnone" hidden>Nothing matches. Clear the search or pick All.</p>'
+            f'<div id="applied" data-stage="{escape(stage)}">{months}</div></section>')
