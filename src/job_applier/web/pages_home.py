@@ -137,9 +137,13 @@ def greeting_html(ctx: PageCtx, now: datetime, name: str, n_needs: int, new_sinc
         line += " Nothing sent yet."
     who = f", {escape(name)}" if name else ""
     ch = ctx.counts.get("checks")
-    check = '<button type="button" class="hm-checknow" data-open-checks>Check now</button>' if ch is not None else ""
-    return (f'<section class="hm-greet" aria-label="Greeting"><div class="hm-gh"><h1>{views._greeting(now)}{who}</h1>{check}</div>'
-            f'<p class="hm-sum">{line}</p>{views._banner(ch)}{views._check_card(ch)}</section>')
+    banner = views._banner(ch)
+    # one way to start a check in the main area: the banner's Run now, else the phone Check now
+    check = ('<button type="button" class="hm-checknow" data-open-checks>Check now</button>' if ch is not None and not banner else "")
+    greet = (f'<section class="hm-greet" aria-label="Greeting"><div class="hm-gh"><h1>{views._greeting(now)}{who}</h1>{check}</div>'
+             f'<p class="hm-sum">{line}</p></section>')
+    checks = f'{banner}{views._check_card(ch)}'
+    return greet + (f'<section class="hm-checks" aria-label="Check status">{checks}</section>' if checks else "")
 
 
 def needs_tile(needs: list[dict], n_cos: int, now: datetime) -> str:
@@ -152,6 +156,7 @@ def needs_tile(needs: list[dict], n_cos: int, now: datetime) -> str:
     if waits:
         since = f", oldest since {_day_word((now - timedelta(minutes=max(waits))).date(), now.date())}"
     rows = "".join(pages_board.needs_row(r) for r in needs[:3])
+    rows = re.sub(r'href="(/live/[0-9a-f]+)"', r'href="\1?back=home"', rows)  # Back returns to Home
     if not rows:
         rows = f'<p class="hm-note">Companies that need a new link: {n_cos}.</p>'
     more = f'<a class="seeall" href="/needs">See all {n} in Needs you</a>' if n > 3 or n_cos else '<a class="seeall" href="/needs">See all in Needs you</a>'
@@ -217,8 +222,7 @@ def applied_tile(apps: list[dict], today: date, target: int, n_ready: int) -> st
     big = f'{p["week"]} of {tgt}' if tgt else str(p["week"])
     b3 = f'<span class="hm-b3"><b>{big}</b><span>sent this week</span></span>'
     if not dates:
-        dt = (f'<p class="hm-big0">Nothing sent yet</p><p class="hm-sub">Your count and streak start with the first application.'
-              f'{f" Weekly target: {tgt}." if tgt else ""}</p>')
+        dt = (f'<p class="hm-big0">{big} this week</p><p class="hm-sub">Your count and streak start with the first application.</p>')
         return f'<section class="hm-tile p hm-t3 hm-app" aria-label="Applied">{head}<div class="hm-dt">{dt}</div>{b3}</section>'
     per: dict[date, int] = {}
     for d in dates:
@@ -244,7 +248,7 @@ def pipeline_tile(apps: list[dict], followup: dict | None, today: date) -> str:
     n_sent = len(apps)
     head = '<h3>Pipeline <a class="hm-lnk" href="/applications">Applications</a></h3>'
     if not n_sent:
-        dt = ('<p class="hm-big0">Nothing sent yet</p><p class="hm-sub">Applications you send move across here, from Sent to Offer.</p>'
+        dt = ('<p class="hm-sub hm-fills">Fills after your first send</p>'
               '<a class="hm-add" href="/applications?tab=sent#add">+ Add an application</a>')
         return (f'<section class="hm-tile g hm-t3" aria-label="Pipeline">{head}<div class="hm-dt">{dt}</div>'
                 '<span class="hm-b3"><b>0</b><span>sent</span></span></section>')
@@ -290,7 +294,7 @@ def ready_card(ready: list[dict]) -> str:
         return ""
     rows = "".join(f'<li class="hm-li">{_av(r["company"])}<div class="hm-tx"><b>{escape(r["title"])} &middot; {escape(r["company"])}</b>'
                    f'<span>{"Form closed, re-open it first" if r.get("needs_reopen") else "Filled and tailored, waiting for your check"}</span></div>'
-                   f'<a class="btn primary" href="/review/{escape(r["ref"])}">{"Re-open" if r.get("needs_reopen") else "Check and send"}'
+                   f'<a class="btn primary" href="/review/{escape(r["ref"])}?back=home">{"Re-open" if r.get("needs_reopen") else "Check and send"}'
                    f'<span class="sr"> {escape(r["company"])}</span></a></li>' for r in ready[:4])
     return (f'<section class="hm-card hm-ready" aria-label="Ready to check"><div class="hm-ch"><h2>Ready to check</h2>'
             f'<a href="/applications">See all {len(ready)} ready</a></div><ul class="hm-list">{rows}</ul></section>')
@@ -337,14 +341,27 @@ def roles_card(rows: list[dict], closes: dict[str, date] | None = None, today: d
 matches_card = roles_card  # the old name
 
 
-def focus_bar(ready: int, closing: dict | None, followup: dict | None, prep: dict | None, today: date) -> str:
+def by_phrase(d: date, today: date) -> str:
+    """When something closes, in words: today, by tomorrow, by <weekday> (2 to 6 days ahead), else by <Mon D>."""
+    n = (d - today).days
+    if n <= 0:
+        return "today"
+    if n == 1:
+        return "by tomorrow"
+    if n < 7:
+        return f"by {d:%A}"
+    return f"by {d:%b} {d.day}"
+
+
+def focus_bar(ready: int, closing: dict | None, followup: dict | None, prep: dict | None, today: date, reopen: int = 0) -> str:
     """One or two true, non-zero facts as a sentence. Nothing to say: no bar."""
     clauses, href, label = [], "", ""
     if ready:
-        clauses.append(f'send the {_plural(ready, "reviewed application")}')
-        href, label = "/applications", "Open ready to review"
+        all_reopen = reopen >= ready
+        clauses.append(f'{"re-open and check" if all_reopen else "check and send"} the {_plural(ready, "ready application")}')
+        href, label = "/applications", "Re-open and check" if all_reopen else "Check and send"
     if closing:
-        clauses.append(f'apply to {escape(closing["company"])} before {closing["date"]:%A}')
+        clauses.append(f'apply to {escape(closing["company"])} {by_phrase(closing["date"], today)}')
         href, label = href or "/discover", label or "Open Discover"
     if followup:
         clauses.append(f'follow up with {escape(followup["company"])}')
@@ -502,7 +519,8 @@ def render(ctx: PageCtx):
     fdue = sorted((f for f in follows if f["date"] <= today), key=lambda f: f["date"])
     prep = next((e for e in sorted(events, key=lambda e: (e["date"], e["time"]))
                  if e["kind"] in ("interview", "assessment") and today <= e["date"] <= today + timedelta(days=3)), None)
-    focus = focus_bar(len(ready), close_soon[0] if close_soon else None, fdue[0] if fdue else None, prep, today)
+    focus = focus_bar(len(ready), close_soon[0] if close_soon else None, fdue[0] if fdue else None, prep, today,
+                      reopen=sum(1 for r in ready if r.get("needs_reopen")))
 
     greet = greeting_html(ctx, now, first_name(ctx), len(needs) + n_cos, new_since, interviews[0] if interviews else None, not apps)
     tiles = (roles_tile(rows, d, today) + applied_tile(apps, today, getattr(ctx.settings.web, "weekly_target", 5), len(ready))
