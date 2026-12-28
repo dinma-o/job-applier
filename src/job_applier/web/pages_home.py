@@ -137,7 +137,7 @@ def greeting_html(ctx: PageCtx, now: datetime, name: str, n_needs: int, new_sinc
                   no_apps: bool) -> str:
     bits = [f"<b>{_plural(n_needs, 'thing needs', 'things need')} you</b>" if n_needs else "<b>Nothing needs you</b>"]
     if new_since:
-        bits.append(f"{new_since} new {'role' if new_since == 1 else 'roles'} since yesterday")
+        bits.append(f"{new_since} new {'role' if new_since == 1 else 'roles'} this week")
     if interview:
         bits.append(f"1 interview {_day_word(interview['date'], now.date())}")
     line = ", ".join(bits) + "."
@@ -154,8 +154,8 @@ def greeting_html(ctx: PageCtx, now: datetime, name: str, n_needs: int, new_sinc
     return greet + (f'<section class="hm-checks" aria-label="Check status">{checks}</section>' if checks else "")
 
 
-def needs_tile(needs: list[dict], n_cos: int, now: datetime) -> str:
-    n = len(needs) + n_cos
+def needs_tile(needs: list[dict], n_cos: int, now: datetime, n_email: int = 0) -> str:
+    n = len(needs) + n_cos + n_email  # the nav badge's number: applications + companies + email asks
     if not n:
         return ('<section class="hm-calm" id="needsblock" aria-label="Needs you"><h2>Nothing needs you</h2>'
                 '<p>Everything is moving. <a href="/needs">Open Needs you</a></p></section>')
@@ -499,7 +499,7 @@ def render(ctx: PageCtx):
     n_cos = ctx.counts.get("needs_cos", (ch or {}).get("run_link_n", 0)) or 0
 
     per = stats.first_seen_counts(d.get("roles", []))
-    new_since = per.get(today, 0) + per.get(today - timedelta(days=1), 0)
+    new_since = sum(x["n"] for x in stats.last_days(per, today))  # the same 7-day number the New roles tile shows
 
     events = _calendar_events(db)
     closes = close_map(db)
@@ -530,10 +530,10 @@ def render(ctx: PageCtx):
     focus = focus_bar(len(ready), close_soon[0] if close_soon else None, fdue[0] if fdue else None, prep, today,
                       reopen=sum(1 for r in ready if r.get("needs_reopen")))
 
-    greet = greeting_html(ctx, now, first_name(ctx), len(needs) + n_cos, new_since, interviews[0] if interviews else None, not apps)
+    greet = greeting_html(ctx, now, first_name(ctx), len(needs) + n_cos + int((ctx.counts or {}).get("needs_email", 0) or 0), new_since, interviews[0] if interviews else None, not apps)
     tiles = (roles_tile(rows, d, today) + applied_tile(apps, today, getattr(ctx.settings.web, "weekly_target", 5), len(ready))
              + pipeline_tile(apps, followup, today) + inbox_tile(inbox_summary(ctx)))
-    body = (f'<div class="hm"><div class="hm-l">{greet}{focus}{needs_tile(needs, n_cos, now)}'
+    body = (f'<div class="hm"><div class="hm-l">{greet}{focus}{needs_tile(needs, n_cos, now, int((ctx.counts or {}).get("needs_email", 0) or 0))}'
             f'<div class="hm-tiles">{tiles}</div>{ready_card(ready)}{roles_card(rows, closes, today)}</div>'
             f'<div class="hm-r">{calendar_card(items, today, ym)}{timeline_card(todays, happened, today, now, upcoming)}{week_card(board.week_panel(db, d))}</div></div>')
     return views.layout("Home", body, csrf=ctx.csrf, active="/", counts=ctx.counts, page="home",
