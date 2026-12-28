@@ -215,7 +215,8 @@ def data_unlock(db: Database, scored: list[dict], tax: skills.Taxonomy, limit: i
         for s in sids:
             counts[s] = counts.get(s, 0) + 1
     prof = {r["skill_id"] for r in db.conn.execute("SELECT skill_id FROM profile_skills")}
-    for sid, n in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0])))[:limit]:
+    generic = tax.generic
+    for sid, n in [kv for kv in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0]))) if kv[0] not in generic][:limit]:
         nm = names.get(sid, sid)
         out["rows"].append({"id": sid, "name": nm, "n": n, "have": sid in prof,
                             "verb": f"Add {nm} to your resume if true" if sid in prof else f"Learn {nm}"})
@@ -247,17 +248,22 @@ def data_coverage(db: Database) -> dict:
     return out
 
 
-def data_open(db: Database, now: datetime) -> dict:
+def data_open(db: Database, now: datetime, tax: skills.Taxonomy | None = None) -> dict:
+    """How long roles stay open before they close (median days), overall and by role family."""
+    tax = tax or skills.default_taxonomy()
     by: dict[str, list[float]] = {}
-    for r in db.conn.execute("SELECT source, first_seen, closed_at FROM jobs WHERE closed_at IS NOT NULL AND closed_at != ''"):
+    allv: list[float] = []
+    for r in db.conn.execute("SELECT title, first_seen, closed_at FROM jobs WHERE closed_at IS NOT NULL AND closed_at != ''"):
         a, b = dashboard._parse(r["first_seen"]), dashboard._parse(r["closed_at"])
         if a is None or b is None:
             continue
-        by.setdefault(r["source"], []).append(max(0.0, (b - a).total_seconds() / 86400))
+        v = max(0.0, (b - a).total_seconds() / 86400)
+        allv.append(v)
+        by.setdefault(tax.family(r["title"] or ""), []).append(v)
     t0 = dashboard._parse(db.conn.execute("SELECT MIN(first_seen) AS t FROM jobs").fetchone()["t"] or "")
     days = max(1, (now - t0).days) if t0 else 0
     rows = sorted(((s, statistics.median(v), len(v)) for s, v in by.items() if len(v) >= MIN_SOURCE_N), key=lambda x: x[1])
-    return {"rows": rows[:5], "closed": sum(len(v) for v in by.values()), "days": days}
+    return {"rows": rows[:5], "closed": len(allv), "days": days, "median": statistics.median(allv) if len(allv) >= MIN_SOURCE_N else None}
 
 
 def _apps(db: Database):
@@ -340,8 +346,8 @@ def data_strong_days(db: Database, today: date) -> dict:
 
 
 def data_resume(db: Database) -> dict:
-    out = {"ready": skills.has_data(db), "add": [], "have": [], "pool": 0}
-    if not out["ready"]:
+    out = {"ready": skills.has_data(db), "add": [], "have": [], "pool": 0, "resume": skills.resume_found(db)}
+    if not out["ready"] or not out["resume"]:
         return out
     prof = {r["skill_id"]: bool(r["on_resume"]) for r in db.conn.execute("SELECT skill_id, on_resume FROM profile_skills")}
     out["pool"] = db.conn.execute(f"SELECT COUNT(*) FROM jobs j WHERE {POOL} AND j.description_text != ''").fetchone()[0]
@@ -585,6 +591,7 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
             c = reqs.setdefault(r["skill_id"], {})
             c[r["status"]] = c.get(r["status"], 0) + 1
     generic = skills.default_taxonomy().generic
+    resume_ok = skills.resume_found(db)
     rows = []
     for sid, n in n_cur.items():
         if sid not in meta:
@@ -598,6 +605,8 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
             delta = n / len(cur) - n_prev.get(sid, 0) / len(prev)
             trend = "up" if delta >= 0.03 else "down" if delta <= -0.03 else "flat"
         st = skill_status(reqs.get(sid, {}), sid in prof, prof.get(sid, False), bool(prof))
+        if st == "have" and resume_ok and sid in prof and not prof[sid]:
+            st = "partial"  # in Profile but the resume does not say it
         rows.append({"id": sid, "name": name, "group": grp, "n": n, "share": n / len(cur), "status": st, "trend": trend,
                      "verb": ("" if st == "have" else f"Add {name} to your resume if true" if sid in prof else f"Learn {name}")})
     rows.sort(key=lambda r: (-r["n"], r["name"]))
@@ -612,7 +621,8 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
 
 
 def coverage_trend(db: Database, limit: int = 8) -> list[tuple[str, int, int]]:
-    """Companies read per fetch check, oldest first: (date, read, total). Subset runs are left out."""
-    rows = db.conn.execute("SELECT finished_at, ok, empty, attempted FROM fetch_run_summaries WHERE finished_at != '' "
-                           "AND scope != 'subset' AND attempted > 0 ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [((r["finished_at"] or "")[:10], r["ok"] + r["empty"], r["attempted"]) for r in reversed(rows)]
+    """Companies read per fetch check, oldest first: (date, read, tried). ``ok`` already includes the empty boards, and
+    only runs that tried at least half the active companies count, so read is never more than tried."""
+    rows = db.conn.execute("SELECT finished_at, ok, attempted, active FROM fetch_run_summaries WHERE finished_at != '' "
+                           "AND attempted > 0 AND attempted * 2 >= active ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [((r["finished_at"] or "")[:10], min(r["ok"], r["attempted"]), r["attempted"]) for r in reversed(rows)]

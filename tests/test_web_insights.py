@@ -172,21 +172,57 @@ class CardTests(InsightsBase):
         self.assertIn("5 hidden", html)
         self.assertIn('href="/discover?view=filtered"', html)
 
-    def test_time_to_close_hides_small_samples(self):
+    def test_time_to_close_is_plain_and_hides_small_samples(self):
         old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
         for i in range(10):
-            j = self.add_job("Closed", stage=Stage.PASSED_FILTER)
-            self.db.conn.execute("UPDATE jobs SET first_seen=?, closed_at=?, source='workday' WHERE job_id=?",
+            j = self.add_job("QA Tester", stage=Stage.PASSED_FILTER)
+            self.db.conn.execute("UPDATE jobs SET first_seen=?, closed_at=?, source='jsonld' WHERE job_id=?",
                                  (old, (datetime.now(timezone.utc) - timedelta(days=6)).isoformat(), j.job_id))
         j = self.add_job("Closed too", stage=Stage.PASSED_FILTER)
-        self.db.conn.execute("UPDATE jobs SET first_seen=?, closed_at=?, source='ashby' WHERE job_id=?", (old, old, j.job_id))
+        self.db.conn.execute("UPDATE jobs SET first_seen=?, closed_at=?, source='browser' WHERE job_id=?", (old, old, j.job_id))
         self.db.conn.commit()
         html = self.page()
-        self.assertIn("Workday", html)
+        text = visible_text(html)
+        self.assertIn("QA / testing", html)
         self.assertIn("4 days typical", html)
         self.assertIn("10 closed", html)
-        self.assertNotIn("Ashby", html)
-        self.assertIn("11 closed", html)
+        self.assertIn("Roles stay open about 4 days (median); apply within 2 days", text)
+        for jargon in ("Jsonld", "Browser", "jsonld"):
+            self.assertNotIn(jargon, html)
+        self.assertIn("Needs sent applications (have 0)", text)
+
+
+class CoverageTests(InsightsBase):
+    def test_coverage_read_never_exceeds_tried(self):
+        now = datetime.now(timezone.utc).isoformat()
+        for ok, empty, att in ((504, 222, 556), (188, 11, 193), (30, 3, 40)):
+            self.db.conn.execute("INSERT INTO fetch_run_summaries (started_at, finished_at, scope, active, attempted, ok, empty, failed) "
+                                 "VALUES (?, ?, 'all', 557, ?, ?, ?, 0)", (now, now, att, ok, empty))
+        self.db.conn.commit()
+        rows = pi.coverage_trend(self.db)
+        self.assertEqual([(r, t) for _, r, t in rows], [(504, 556)])  # partial runs are left out
+        for _, r, t in rows:
+            self.assertLessEqual(r, t)
+
+    def test_resume_card_says_so_when_no_resume_is_found(self):
+        from job_applier import skills
+        from job_applier.models import Profile
+        j = self.add_job("Dev", stage=Stage.PASSED_FILTER)
+        self.db.conn.execute("UPDATE jobs SET description_text='Python and Docker' WHERE job_id=?", (j.job_id,))
+        self.db.conn.commit()
+        skills.refresh(self.db, tax=skills.load_taxonomy(), profile=Profile(name="Alex", skills={"languages": ["Python"]}), resume_tex="")
+        self.db.set_meta(skills.FP_KEY, skills.fingerprint(self.db, self.settings))
+        text = visible_text(self.page())
+        self.assertIn("No resume found at config/resume_template.tex", text)
+        self.assertNotIn("Add Python to the resume", text)
+
+    def test_generic_words_stay_out_of_unlock_and_default_hero(self):
+        from job_applier import skills
+        for i in range(20):
+            self.scored(f"Engineer {i}", "stretch", [_req("Back-end development", "gap"), _req("Product management", "gap")])
+        d = pi.data_unlock(self.db, pi.scored_roles(self.db), skills.load_taxonomy())
+        self.assertEqual(d["rows"], [])
+        self.assertNotIn("Learn Back-end", self.page())
 
 
 class OutcomeTests(InsightsBase):

@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .db import Database
 
+RESUME_KEY = "skills_resume_found"  # meta row: was resume text available when the tables were built
 FP_KEY = "skills_fingerprint"  # meta row: what the tables were built from
 _lock = threading.Lock()
 META_ID = "_meta"  # a row in `skills` (category 'meta') holding the time of the last refresh
@@ -319,6 +320,7 @@ def refresh(db: Database, settings=None, tax: Taxonomy | None = None, *, profile
                             [(a, s.id) for s in tax.skills.values() for a in s.aliases])
         db.conn.executemany("INSERT INTO job_skills (job_id, skill_id, source, status, required) VALUES (?, ?, ?, ?, ?)", js)
         db.conn.executemany("INSERT INTO profile_skills (skill_id, bucket, on_resume) VALUES (?, ?, ?)", ps)
+    db.set_meta(RESUME_KEY, "1" if tex_text(resume_tex or "").strip() else "0")
     db.set_meta(FP_KEY, fingerprint(db, settings))
     return {"skills": len(tax.skills), "jobs_with_text": n_desc, "jobs_with_score": n_req, "job_skill_rows": len(js),
             "profile_skills": len(ps)}
@@ -358,3 +360,7 @@ def ensure_fresh(db: Database, settings=None) -> bool:
             return False
         refresh(db, settings)
         return True
+
+
+def resume_found(db: Database) -> bool:
+    return db.get_meta(RESUME_KEY) == "1"

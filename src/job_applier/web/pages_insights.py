@@ -205,6 +205,9 @@ def card_resume(d: dict) -> str:
     if not d["ready"]:
         return _card("resume", "Resume keyword coverage", "", _nothing("Needs the skills tables. Run ./run skills in a terminal."),
                      take="Run ./run skills, and fill in your skills in Profile.", n="needs ./run skills", nxt=True)
+    if not d["resume"]:
+        return _card("resume", "Resume keyword coverage", "", _nothing("No resume found at config/resume_template.tex."),
+                     take="Add your resume at config/resume_template.tex so keywords can be compared.", n="no resume", nxt=True)
     if not d["add"] and not d["have"]:
         return _card("resume", "Resume keyword coverage", "", _nothing("No skills from your profile are asked for yet."),
                      take="Add your skills in Profile so roles can be compared with them.", n=f"n = {d['pool']} roles", nxt=True)
@@ -436,28 +439,32 @@ def card_segments(sets: dict, sent: int) -> str:
 
 
 def card_speed(op: dict, sp: dict) -> str:
-    left = card_open_body(op)
+    med = op["median"]
+    if med is None:
+        head = _nothing(f"Not enough closed roles yet ({op['closed']}; need {MIN_SOURCE_N}). Closing times show here once roles start closing.")
+        by = ""
+        apply_in = None
+    else:
+        apply_in = max(1, int(med // 2))
+        head = f'<p class="in-big"><b>About {_plural(round(med), "day")}</b> <span class="in-mut">median time a role stays open</span></p>'
+        top = max((r[1] for r in op["rows"]), default=0) or 1
+        by = (_bars([(fam, m, top, f"{_plural(round(m), 'day')} typical", "warm", f" · {n:,} closed") for fam, m, n in op["rows"]])
+              if op["rows"] else "")
     if sp["n"]:
         f, s = sp["fast"], sp["slow"]
-        right = (f'<h3 class="in-h3">Does applying fast pay off?</h3><div class="in-cvgrid"><div class="in-cvc"><b>{f[1]} of {f[0]}</b>'
-                 f'<span>replied when sent within 3 days</span></div><div class="in-cvc"><b>{s[1]} of {s[0]}</b><span>replied when sent later</span></div></div>')
-        take = f"Early sends got {f[1]} of {f[0]} replies, later ones {s[1]} of {s[0]}. " + (
-            "Speed looks worth protecting." if f[0] and (f[1] / f[0] >= (s[1] / s[0] if s[0] else 0)) else "Speed is not the deciding factor so far.")
+        fast = (f'<h3 class="in-h3">Does applying fast pay off?</h3><div class="in-cvgrid"><div class="in-cvc"><b>{f[1]} of {f[0]}</b>'
+                f'<span>replied when sent within 3 days</span></div><div class="in-cvc"><b>{s[1]} of {s[0]}</b><span>replied when sent later</span></div></div>')
+        pay = (f"Early sends got {f[1]} of {f[0]} replies, later ones {s[1]} of {s[0]}. " + (
+            "Speed looks worth protecting." if f[0] and (f[1] / f[0] >= (s[1] / s[0] if s[0] else 0)) else "Speed is not the deciding factor so far."))
     else:
-        right = '<h3 class="in-h3">Does applying fast pay off?</h3>' + _nothing("Needs sent applications (have 0).")
-        take = (f"Apply to {op['rows'][0][0].replace('_', ' ').capitalize()} roles within {max(1, round(op['rows'][0][1]))} days of posting."
-                if op["rows"] else "Nothing to act on yet. Apply to Strong roles within a few days of posting.")
-    return _card("speed", "Speed: how long roles stay open", "", f'<div class="in-two">{left}{right}</div>', take=take,
-                 n=f"{op['closed']:,} closed · {sp['n']} sent")
-
-
-def card_open_body(d: dict) -> str:
-    if not d["closed"] or not d["rows"]:
-        return "<div>" + _nothing("No roles have closed yet." if not d["closed"] else f"Not enough closed roles per source yet (each needs {MIN_SOURCE_N}).") + "</div>"
-    top = max(r[1] for r in d["rows"]) or 1
-    return ('<div><h3 class="in-h3">How long roles stay open</h3>' + _bars(
-        [(s.replace("_", " ").capitalize(), m, top, f"{_plural(round(m), 'day')} typical", "warm", f" · {n:,} closed") for s, m, n in d["rows"]])
-        + f'<p class="in-note">Median days from first seen to closed, {_plural(d["days"], "day")} of history. Under {MIN_SOURCE_N} closed roles a source is hidden.</p></div>')
+        fast = '<p class="in-note">Does applying fast pay off? Needs sent applications (have 0).</p>'
+        pay = ""
+    take = (f"Roles stay open about {_plural(round(med), 'day')} (median); apply within {_plural(apply_in, 'day')}. " + pay) if med is not None else (
+        "Apply to Strong roles within a few days of posting. " + pay).strip()
+    note = (f'<p class="in-note">Median days from first seen to closed, by role family, over {_plural(op["days"], "day")} of history. '
+            f'Under {MIN_SOURCE_N} closed roles a family is hidden.</p>' if med is not None else "")
+    body = head + by + note + (f'<div class="in-two">{fast}</div>' if sp["n"] else fast)
+    return _card("speed", "Speed: how long roles stay open", "", body, take=take.strip(), n=f"{op['closed']:,} closed · {sp['n']} sent")
 
 
 # ------------------------------------------------------------------ 6 The market
@@ -544,7 +551,7 @@ def render(ctx: PageCtx):
             + f'<div class="in-row2">{card_weekly(sends_per_week(db, today, weeks), target, period)}{card_funnel(data_funnel(db))}</div>'
             + card_segments(sets, fam["sent"])
             + _section("What to change", "Filters and speed. Skills and resume are at the top.")
-            + f'<div class="in-row2">{card_filters(data_filters(db))}{card_speed(data_open(db, now), speed_vs_reply(db))}</div>'
+            + f'<div class="in-row2">{card_filters(data_filters(db))}{card_speed(data_open(db, now, tax), speed_vs_reply(db))}</div>'
             + _section("The market", "What is being posted and where it comes from.")
             + f'<div class="in-row2">{card_strong_weeks(strong_per_week(db, today, weeks))}{card_trend(data_trend(db))}</div>'
             + f'<div class="in-row2">{card_sources_cov(data_sources(db), coverage_trend(db))}{card_dealbreakers(data_dealbreakers(db))}</div>'

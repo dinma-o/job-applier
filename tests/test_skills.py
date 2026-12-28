@@ -151,6 +151,13 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class GenericTests(unittest.TestCase):
+    def test_domain_words_are_flagged_generic(self):
+        for sid in ("backend", "product", "fintech", "spreadsheets-sql", "data-analysis", "ai"):
+            self.assertIn(sid, TAX.generic)
+        self.assertNotIn("python", TAX.generic)
+
+
 class FreshnessTests(unittest.TestCase):
     def test_fingerprint_changes_only_when_jobs_change(self):
         with tempfile.TemporaryDirectory() as tmp:
