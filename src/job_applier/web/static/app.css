@@ -789,3 +789,9 @@ button.tab{font-size:11px;font-weight:400;border-radius:20px;color:var(--mut)}
  .foot .cn::before{content:"\21BB";margin-right:6px;font-weight:700}
  .side .logo::before{content:"";display:inline-block;width:26px;height:26px;border-radius:9px;background:var(--pink);margin-right:8px;vertical-align:-5px}
 }
+/* "Open careers page" on every company row (Not checked, Didn't load, Need a new link, Read partly) */
+.ocp{color:#17161A;font-size:13px;font-weight:600;text-decoration:underline;text-underline-offset:3px;display:inline-flex;align-items:center;min-height:44px;padding:0 8px;border-radius:8px}
+.ocp:focus-visible{outline:2px solid #17161A;outline-offset:2px}
+.cg>div{flex-wrap:wrap}.cg .n{flex:1 1 9rem}.cg .cacts{display:flex;align-items:center;flex-wrap:wrap;margin-left:auto}
+.fx .acts{flex-wrap:wrap;align-items:center}
+@media (max-width:560px){.fx .acts{flex:1 1 100%;justify-content:flex-start}.fx .rt{flex:1 1 8rem;min-width:0}}

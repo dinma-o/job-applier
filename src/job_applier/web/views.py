@@ -204,7 +204,8 @@ def _foot(c: dict) -> str:
     else:
         dot, txt = _check_dot(ch)
         last = (f'<div class="l1">Last full check: {escape(ch["when"])}{_took(ch)}</div>'
-                f'<div class="stl"><span class="dotc {dot}"></span>{escape(txt)}</div>')
+                f'<div class="stl"><span class="dotc {dot}"></span>{escape(txt)}</div>'
+                + (f'<div class="stl" data-ck="partly"><span class="dotc am"></span>{ch["partial_n"]} read partly</div>' if ch.get("partial_n") else ""))
     return f'{state}{worker}{last}<button type="button" class="cn" data-open-checks>Check now</button>'
 
 
@@ -409,9 +410,17 @@ def _waited(r: dict) -> str:
     return ", ".join(bits)
 
 
+def _careers_link(r: dict) -> str:
+    """'Open careers page' for a company row: its public careers URL (never an API endpoint), only if it is plain http(s)."""
+    url = dashboard.safe_url(r.get("url") or "")
+    if not url:
+        return ""
+    return f'<a class="ocp" href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">Open careers page</a>'
+
+
 def _fix_row(i: int, r: dict) -> str:
     return (f'<div class="fx" data-id="{escape(r["id"])}">{avatar(r["name"])}<div class="rt"><b>{escape(r["name"])}</b> <span class="kchip">Company</span>'
-            f'<span class="why">{escape(r["reason"])}</span></div><div class="acts"><button type="button" class="ghost" data-fix>Fix link</button></div>'
+            f'<span class="why">{escape(r["reason"])}</span></div><div class="acts">{_careers_link(r)}<button type="button" class="ghost" data-fix>Fix link</button></div>'
             '<form class="fixform" hidden><input type="url" name="url" inputmode="url" autocapitalize="off" autocorrect="off" '
             'spellcheck="false" placeholder="Paste the careers page address (https://...)" aria-label="New careers link" required>'
             '<button type="submit" class="pill" data-fixtest>Check link</button>'
@@ -424,17 +433,24 @@ def _fix_row(i: int, r: dict) -> str:
 
 
 def _name_cell(r: dict, i: int = 0, reason: bool = True, off: str = "") -> str:
+    if r.get("jobs") is not None and r.get("status") == "partial":  # read partly: "42 jobs read, list cut short" + why
+        n = int(r["jobs"])
+        reason = False
+        why = f'{n} {"job" if n == 1 else "jobs"} read, list cut short · {r["reason"]}'
+        act = f'<button type="button" class="tbtn" data-retry="{escape(r["id"])}"{off}>Retry</button>'
+        return (f'<div data-name="{escape(r["name"].lower())}" data-i="{i}"><span class="n"><b>{escape(r["name"])}</b>'
+                f'<span>{escape(why)}</span></span><span class="cacts">{_careers_link(r)}{act}</span></div>')
     if r.get("retry_after"):
         act = f'<span class="later">Retry after {escape(r["retry_after"])}</span>'
     else:
         act = f'<button type="button" class="tbtn" data-retry="{escape(r["id"])}"{off}>Retry</button>'
     return (f'<div data-name="{escape(r["name"].lower())}" data-i="{i}"><span class="n"><b>{escape(r["name"])}</b>'
-            + (f'<span>{escape(r["reason"])}</span>' if reason else "") + f'</span>{act}</div>')
+            + (f'<span>{escape(r["reason"])}</span>' if reason else "") + f'</span><span class="cacts">{_careers_link(r)}{act}</span></div>')
 
 
 def _unchecked(ch: dict) -> str:
     """Every company the latest check could not read, grouped by what to do about it. Nothing is left out."""
-    if not ch or not (ch.get("unread") or ch.get("link_n")):
+    if not ch or not (ch.get("unread") or ch.get("link_n") or ch.get("partial_n")):
         return ""
     run = ch.get("running")
     off = " disabled" if run else ""
@@ -446,7 +462,7 @@ def _unchecked(ch: dict) -> str:
     n_badge = int(ch.get("run_link_n", 0) or 0)  # the companies the nav badge counts; the rest are quieter and live in Settings
     shown, quiet = (nl[:n_badge], nl[n_badge:]) if n_badge else (nl, [])  # only quiet zeros: they are the whole list
     total = n_badge or ch["unread"] or ch["link_n"]
-    out.append(f'<div class="sh"><h2>Companies · {total}</h2></div>')
+    out.append(f'<div class="sh"><h2>Companies{f" · {total}" if total else ""}</h2></div>')
     if nc:
         out.append(f'<p class="sub2">{len(nc)} {"company was" if len(nc) == 1 else "companies were"} not checked'
                    f'{" because the check stopped early" if red else ""}. Run again covers those, and only those.'
@@ -475,6 +491,12 @@ def _unchecked(ch: dict) -> str:
                       "They can be retried later.") + "</p>"
                    f'<details class="more1"><summary>Didn\'t load this time · {len(rt)}</summary>'
                    f'<div class="cg">{"".join(_name_cell(r, 0, True, off) for r in rt)}</div></details>')
+    part = ch.get("partial") or []
+    if part:  # read, but the list was cut short: not part of the Needs badge, nothing here is an error
+        out.append(f'<details class="more1" id="partly"><summary>Read partly · {len(part)}</summary>'
+                   '<p class="sub2">These were read, but the site gave only part of its list. What was read is kept, '
+                   'and nothing was closed because of it.</p>'
+                   f'<div class="cg">{"".join(_name_cell(r, i, True, off) for i, r in enumerate(part))}</div></details>')
     out.append('</section>')
     return "".join(out)
 
