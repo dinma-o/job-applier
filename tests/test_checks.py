@@ -339,7 +339,7 @@ class WebChecksTests(WebChecksBase):
         self.assertIn("3 companies weren&#x27;t checked in today&#x27;s full check.".replace("&#x27;", "'"), html.replace("&#x27;", "'"))
         self.assertIn("2 can be retried now · 1 needs a new link", html)
         self.assertIn("Retry 2", html)
-        self.assertIn('href="/needs#unchecked"', html)
+        self.assertIn('href="/settings#companies"', html)
         self.assertIn("3 not checked", html)
         self.assertIn("Check now", html)
 
