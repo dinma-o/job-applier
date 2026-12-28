@@ -110,6 +110,22 @@ def classify(error: str | None) -> tuple[str, str]:
     return RETRY, R_SILENT
 
 
+def partial_reason(note: str | None) -> str:
+    """Plain words for why a read returned only part of a company's list, from the fetcher's note."""
+    t = (note or "").lower()
+    if "429" in t or "rate" in t or "too many" in t:
+        return "rate limited"
+    if "cap" in t or "limit" in t:
+        return "page limit"
+    if "failed" in t or "error" in t:
+        return "a page failed to load"
+    if "malformed" in t or "skipped" in t:
+        return "some postings were unreadable"
+    if "search term" in t:
+        return "no location filter, so it read by search terms"
+    return "the site gave only part of the list"
+
+
 def rows_from_report(db: Database, report, run_id: int) -> list[tuple]:
     """One (company_id, status, kind, message, seconds, detail) per company the run did or did not read."""
     secs = dict(getattr(report, "timings", []) or [])
@@ -117,11 +133,17 @@ def rows_from_report(db: Database, report, run_id: int) -> list[tuple]:
     rows: list[tuple] = []
     seen: set[str] = set()
 
+    info = getattr(report, "partial_info", {}) or {}
+
     def add(cid: str, status: str, kind: str = "", message: str = "", detail: str = "") -> None:
         if cid in seen:
             return
         seen.add(cid)
-        rows.append((cid, status, kind, message, secs.get(cid, 0.0), detail))
+        row = (cid, status, kind, message, secs.get(cid, 0.0), detail)
+        if cid in info and status in ("ok", "empty"):  # read, but only part of the list: still counted as read
+            n, note = info[cid]
+            row = (cid, status, kind, partial_reason(note), secs.get(cid, 0.0), note, 1, n)
+        rows.append(row)
 
     for cid in getattr(report, "ok_ids", []) or []:
         add(cid, "empty" if cid in empty else "ok")
@@ -222,6 +244,7 @@ def status(db: Database, now: datetime | None = None) -> dict:
            "interrupted": False, "note": "", "outage": False}
     out["active"] = db.conn.execute("SELECT COUNT(*) FROM companies WHERE active = 1").fetchone()[0]
     ids = {"need_link": [], "retry": [], "wait": [], "not_checked": []}
+    partly: list[dict] = []  # read, but only part of the list (a page or rate cap); never bot-blocked sites
     seen: set[str] = set()
     if base is not None:
         try:
@@ -236,7 +259,7 @@ def status(db: Database, now: datetime | None = None) -> dict:
                    finished=base["finished_at"] or base["started_at"])
         if interrupted:
             out["note"] = R_INTERRUPTED
-        q = ("SELECT r.*, c.name FROM fetch_company_results r JOIN companies c ON c.company_id = r.company_id "
+        q = ("SELECT r.*, c.name, c.link_status AS link_status FROM fetch_company_results r JOIN companies c ON c.company_id = r.company_id "
              "WHERE r.run_id = ? AND c.active = 1")
         first = {r["company_id"]: r for r in db.conn.execute(q, (base["id"],))}
         later = {r["company_id"]: r for r in db.conn.execute(
@@ -250,6 +273,10 @@ def status(db: Database, now: datetime | None = None) -> dict:
                     seen.add(r["company_id"])
         for cid, r0 in first.items():
             r = later.get(cid, r0)
+            if (r["status"] in ("ok", "empty") and r["partial"] and cid not in snoozed
+                    and r0["link_status"] != LinkStatus.BOT_BLOCKED.value):
+                partly.append({"id": cid, "name": r0["name"], "jobs": int(r["jobs"] or 0), "status": "partial",
+                               "reason": r["message"] or partial_reason(r["detail"])})
             if r["status"] not in UNREAD or cid in snoozed:
                 continue
             seen.add(cid)
@@ -282,7 +309,14 @@ def status(db: Database, now: datetime | None = None) -> dict:
     ids["need_link"] += silent
     for k in ids:
         ids[k].sort(key=lambda i: i["name"].lower())
+    partly.sort(key=lambda i: i["name"].lower())
+    out["partial"] = partly
+    out["partial_n"] = len(partly)
     out.update(ids)
+    urls = {r["company_id"]: r["careers_url"] for r in db.conn.execute("SELECT company_id, careers_url FROM companies")}
+    for group in (*ids.values(), partly):  # the public careers page of each row (never an API endpoint)
+        for item in group:
+            item["url"] = urls.get(item["id"], "") or ""
     out["unread"] = len(ids["retry"]) + len(ids["wait"]) + len(ids["not_checked"]) + out["run_link_n"]
     out["retry_n"] = len(ids["retry"]) + len(ids["not_checked"])
     out["wait_n"] = len(ids["wait"])

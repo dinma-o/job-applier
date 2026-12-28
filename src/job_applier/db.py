@@ -300,6 +300,9 @@ _ADDED_COLUMNS = (
     ("mail_events", "needs_review", "INTEGER DEFAULT 0"),
     ("mail_events", "applied_at", "TEXT"),
     ("mail_events", "subtype", "TEXT DEFAULT ''"),
+    # a read that returned only part of the board (page or rate cap): how many jobs it did read, and why it was cut short
+    ("fetch_company_results", "partial", "INTEGER NOT NULL DEFAULT 0"),
+    ("fetch_company_results", "jobs", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 # Jobs the owner picked in the web app. selected = waiting for the worker; the rest follow the work.
@@ -774,13 +777,16 @@ class Database:
             tx.execute("DELETE FROM lead_suggestions")
 
     def record_company_results(self, run_id: int, rows: list[tuple]) -> None:
-        """rows: (company_id, status, kind, message, seconds, detail). Replaces any earlier row of the same run."""
+        """rows: (company_id, status, kind, message, seconds, detail[, partial, jobs]). Replaces any earlier row of the
+        same run. ``partial`` (0/1) and ``jobs`` say a read returned only part of the board and how many jobs it read."""
         at = now_iso()
+        full = [(tuple(r) + (0, 0))[:8] for r in rows]
         with self.transaction() as tx:
             tx.executemany(
-                "INSERT OR REPLACE INTO fetch_company_results (run_id, company_id, status, kind, message, seconds, at, detail) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                [(run_id, c, st, k, m[:200], float(sec or 0), at, d[:300]) for c, st, k, m, sec, d in rows])
+                "INSERT OR REPLACE INTO fetch_company_results (run_id, company_id, status, kind, message, seconds, at, detail, "
+                "partial, jobs) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [(run_id, c, st, k, m[:200], float(sec or 0), at, d[:300], int(bool(p)), int(j or 0))
+                 for c, st, k, m, sec, d, p, j in full])
 
     def snooze_company(self, company_id: str, until_iso: str) -> None:
         with self.transaction() as tx:

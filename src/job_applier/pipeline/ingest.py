@@ -62,6 +62,7 @@ class IngestReport:
     skipped_schedule: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why)
     skipped_no_url: list[tuple[str, str]] = field(default_factory=list)  # (company_id, why): nothing to fetch
     partial_companies: list[str] = field(default_factory=list)  # fetched incompletely: nothing closed
+    partial_info: dict = field(default_factory=dict)  # company_id -> (jobs read, the fetcher's note) for those
     timings: list[tuple[str, float]] = field(default_factory=list)  # (company_id, seconds)
     attempted: int = 0  # companies a fetch was started for this run
     empty_ok: list[str] = field(default_factory=list)  # fetched fine, zero jobs
@@ -845,6 +846,7 @@ def _apply_fetched(
     report.timings.append((company.company_id, round(fetched.seconds, 1)))
     if partial:
         report.partial_companies.append(company.company_id)
+        report.partial_info[company.company_id] = (len(jobs), str(getattr(jobs, "note", "") or ""))
 
     if getattr(jobs, "bot_blocked", False) and db.learn_bot_blocked(company.company_id, today=now.date().isoformat()):
         log.info("learned: %s refuses plain HTTP; it is fetched with the browser from now on", company.company_id)
