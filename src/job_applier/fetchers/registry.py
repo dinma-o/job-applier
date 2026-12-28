@@ -25,6 +25,25 @@ _FETCHERS: dict[AtsType, Fetcher] = {
     AtsType.WORKABLE: WorkableFetcher(),
 }
 
+
+
+def _system_fetchers() -> dict[AtsType, Fetcher]:
+    """The large-employer systems' own fetchers (A117), one class per module in ``systems.SYSTEMS``."""
+    import importlib
+
+    from .systems import SYSTEMS
+
+    out: dict[AtsType, Fetcher] = {}
+    for ats, name in SYSTEMS:
+        mod = importlib.import_module(f"{__package__}.{name}")
+        cls = next(v for v in vars(mod).values()
+                   if isinstance(v, type) and getattr(v, "ats_type", None) == ats and hasattr(v, "fetch"))
+        out[ats] = cls()
+    return out
+
+
+_FETCHERS.update(_system_fetchers())
+
 SUPPORTED: frozenset[AtsType] = frozenset(_FETCHERS)
 
 

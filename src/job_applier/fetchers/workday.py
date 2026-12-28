@@ -23,7 +23,7 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 
 from ..models import AtsType, Company, Job
-from ..net import HttpClient, HttpError
+from ..net import BlockedUrlError, HttpClient, HttpError
 from ..textutil import html_to_text, infer_remote
 from . import hints as _hints
 from ._common import HostPacer, RateLimitedError, as_str, config_value, iso_date
@@ -43,10 +43,11 @@ _PATH_RE = re.compile(r"^/[A-Za-z0-9._~%+,()=@-]+(/[A-Za-z0-9._~%+,()=@-]+)*$")
 
 FIRST_REQUEST_RETRIES = 5  # a 429 on a company's first search: backoff + retry this many times...
 FIRST_REQUEST_BUDGET = 300.0  # ...but never spend more than this many seconds on it
-LATER_PAGE_RETRIES = 1  # mid-pagination 429: one patient retry, else keep the partial list
-LATER_PAGE_BUDGET = 60.0
+LATER_PAGE_RETRIES = 2  # mid-pagination 429: the pacer's patient retries per attempt (PAGE_RETRY_DELAYS adds more)
+LATER_PAGE_BUDGET = 90.0
 DETAIL_RETRIES = 2
 DETAIL_BUDGET = 90.0
+PAGE_RETRY_DELAYS = (2.0, 5.0, 15.0)  # a list page that fails (network error, timeout, 5xx) is retried after these waits
 
 _pacer_lock = threading.Lock()
 
@@ -184,7 +185,7 @@ def _config(company: Company) -> tuple[str, str, str]:
     return host, config_value(company, "tenant"), config_value(company, "site")
 
 
-FACET_MAX_PAGES = 25  # 500 Canadian postings; more than that is reported as a partial list
+FACET_MAX_PAGES = 100  # 2000 Canadian postings; more than that is reported as a partial list
 
 
 class _Ctx:
@@ -196,6 +197,40 @@ class _Ctx:
         self.pacer = pacer_for(http)
 
 
+_STATUS_RE = re.compile(r"HTTP (\d{3})\b")
+
+
+class _PageError(FetchError):
+    """A list page failed. ``transient`` = worth another try (network error, timeout, 5xx, 429, bad body)."""
+
+    def __init__(self, msg: str, transient: bool) -> None:
+        super().__init__(msg)
+        self.transient = transient
+
+
+def _transient(err: HttpError) -> bool:
+    m = _STATUS_RE.search(str(err))
+    if not m:
+        return not isinstance(err, BlockedUrlError)  # DNS, reset, timeout
+    status = int(m.group(1))
+    return status >= 500 or status in (408, 429)  # 429: Workday limits list paging per IP, a later try gets through; other 4xx = bad config
+
+
+def _page_with_retry(ctx: _Ctx, url: str, facets: dict, term: str, page: int, *, label: str) -> dict:
+    """One list page, retried with a jittered backoff when it fails for a transient reason. The waits use the
+    pacer's own sleep/clock, and every attempt goes through the pacer, so spacing and 429 handling are unchanged."""
+    for attempt in range(len(PAGE_RETRY_DELAYS) + 1):
+        try:
+            return _page(ctx, url, facets, term, page, label=label, retries=LATER_PAGE_RETRIES, budget=LATER_PAGE_BUDGET)
+        except _PageError as e:
+            if not e.transient or attempt >= len(PAGE_RETRY_DELAYS):
+                raise
+            wait = PAGE_RETRY_DELAYS[attempt] * (1 + 0.25 * ctx.pacer.rng())
+            log.warning("%s: page %d failed (%s); retry %d in %.0fs", label, page, e, attempt + 1, wait)
+            ctx.pacer.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 def _page(ctx: _Ctx, url: str, facets: dict, term: str, page: int, *, label: str,
           retries: int = 0, budget: float = 0.0) -> dict:
     payload = {"appliedFacets": facets, "limit": PAGE_SIZE, "offset": page * PAGE_SIZE, "searchText": term}
@@ -205,11 +240,11 @@ def _page(ctx: _Ctx, url: str, facets: dict, term: str, page: int, *, label: str
         resp.raise_for_status()
         data = resp.json()
     except HttpError as e:
-        raise FetchError(f"{label}: {e}") from e
+        raise _PageError(f"{label}: {e}", _transient(e)) from e
     except ValueError as e:
-        raise FetchError(f"{label}: response is not valid JSON ({e})") from e
+        raise _PageError(f"{label}: response is not valid JSON ({e})", True) from e
     if not isinstance(data, dict) or not isinstance(data.get("jobPostings"), list):
-        raise FetchError(f"{label}: unexpected response shape (no 'jobPostings' list)")
+        raise _PageError(f"{label}: unexpected response shape (no 'jobPostings' list)")
     return data
 
 
@@ -239,12 +274,11 @@ def _paged(ctx: _Ctx, url: str, facets: dict, term: str, *, label: str, first: d
                 data = _page(ctx, url, facets, term, page, label=label, retries=_first_retries() if facets else 0,
                              budget=_first_budget())
             else:
-                data = _page(ctx, url, facets, term, page, label=label, retries=LATER_PAGE_RETRIES,
-                             budget=LATER_PAGE_BUDGET)
+                data = _page_with_retry(ctx, url, facets, term, page, label=label)
         except FetchError:
             if not out:
                 raise
-            log.warning("%s: page %d failed; keeping the %d postings already read", label, page, len(out))
+            log.warning("%s: page %d failed after retries; keeping the %d postings already read", label, page, len(out))
             return out, True
         postings = [p for p in data["jobPostings"] if isinstance(p, dict)]
         out.extend(postings)

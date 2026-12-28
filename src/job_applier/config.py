@@ -93,6 +93,9 @@ class IngestSettings:
     browser_enrich_per_run: int = 60
     # --- completeness: every run attempts every active company; these bound how long it may take
     company_timeout_seconds: int = 300  # one company's fetch (waiting for a Workday/browser slot not counted); 0 = no limit
+    # a Workday list is read page by page (20 a page, paced, each page may be retried), so its whole-fetch limit is longer
+    workday_company_timeout_seconds: int = 3600  # replaces company_timeout_seconds for Workday when larger
+    workday_slow_company_timeout_seconds: int = 900  # replaces slow_company_timeout_seconds for Workday when larger
     max_run_seconds: int = 10800  # wall-clock cap for the whole fetch; companies it cuts off are listed as deferred (0 = none)
     # --- schedule: skip companies that cannot have changed much (off = every company, every run)
     scheduled: bool = False

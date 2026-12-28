@@ -34,7 +34,7 @@ from ..fetchers.browser import (BrowserFallbackFetcher, default_render, start_sh
 from ..fetchers.registry import get_fetcher
 from ..models import AtsType, Company, Criteria, Job, JobState, LinkStatus, QueueStatus, Stage
 from ..net import HttpClient
-from ..textutil import clean_title
+from ..textutil import clean_title, is_junk_title
 from .. import netcheck
 from ..netcheck import SleepMeter, DEAD_DOMAIN_NOTE, is_connection_error, is_dns_only_error, is_hard_connection_error, is_outage_error
 from .filter import (LEVEL_PENDING_PREFIX, LOCATION_UNCONFIRMED, TECH_PENDING_PREFIX, check_description, evaluate,
@@ -513,9 +513,13 @@ def ingest_all(
 
     def company_timeout(c: Company) -> float:
         h = hint_map.get(c.company_id)
-        if h is not None and h.first_budget > 0 and slow_timeout > 0:
-            return min(timeout, slow_timeout) if timeout > 0 else slow_timeout
-        return timeout
+        t, st = timeout, slow_timeout
+        if c.ats_type == AtsType.WORKDAY and timeout > 0:  # paged list: the limit scales with its pages
+            t = max(timeout, float(getattr(ingest_settings, "workday_company_timeout_seconds", 0) or 0))
+            st = max(slow_timeout, float(getattr(ingest_settings, "workday_slow_company_timeout_seconds", 0) or 0))
+        if h is not None and h.first_budget > 0 and st > 0:
+            return min(t, st) if t > 0 else st
+        return t
 
     def fetch(c: Company) -> _Fetched:
         if stop is not None and stop():
@@ -879,7 +883,8 @@ def _apply_fetched(
     # Jobs outside the allowed locations are never stored. ``jobs`` stays whole for the
     # canary checks and for mark_missing, so nothing is closed by mistake.
     storable = [dataclasses.replace(j, title=clean_title(j.title)) if clean_title(j.title) != j.title else j
-                for j in jobs if location_status(j, criteria) != "out"]  # provisional ones are stored
+                for j in jobs if location_status(j, criteria) != "out"  # provisional ones are stored
+                and not is_junk_title(j.title)]  # A121: "Showing 1 location", "Applied R&D (288)", nav text
     report.dropped_location += len(jobs) - len(storable)
     new_ids, _ = db.upsert_seen_jobs(storable, now=_iso(now))
     closed: list[str] = []

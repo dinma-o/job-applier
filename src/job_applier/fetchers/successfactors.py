@@ -315,7 +315,7 @@ class SuccessFactorsFetcher:
     def enrich(self, job: Job, company: Company, http: HttpClient) -> Job:
         host = _host(company)
         parts = urllib.parse.urlsplit(job.url)
-        if parts.scheme != "https" or parts.hostname != host or not parts.path.startswith("/job/"):
+        if parts.scheme != "https" or parts.hostname != host or not _JOB_PATH_RE.match(parts.path):
             raise FetchError(f"successfactors {host}: refusing to enrich foreign url {job.url!r}")
         page = _get_text(http, job.url, label=f"successfactors {host} detail")
         desc = _description(page, job.title)

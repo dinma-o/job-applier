@@ -412,6 +412,7 @@ _REQUIRED_WORD = re.compile(
 _EXPERIENCE_LABEL = re.compile(r"\b(experience|exp[e\u00e9]rience|requirements?|qualifications?|exigences)\s*[:\-\u2013\u2014(]*\s*$", re.I)
 _FOLLOW_WORDS = re.compile(
     r"\s*(?:(?:of|in|with|as|building|developing|designing|working|writing|using|deploying)\b|d['\u2019]|de\b|en\b|dans\b|comme\b)", re.I)
+_AGE_AFTER = re.compile(r"\s*(?:of\s+age\b|old\b|d['’]\s*[aâ]ge\b|et\s+plus\s+d['’]\s*[aâ]ge)", re.I)
 _NOT_A_REQUIREMENT_LEAD = re.compile(
     r"\b(past|last|next|within|every|for|after|in the|depuis|pendant|il y a|au cours de|dans les)\s+$", re.I)
 
@@ -457,6 +458,9 @@ def required_years(text: str) -> YearsRequirement:
         after = re.split(r"[.;\n]", after_full)[0]  # the rest of THIS clause only
         labelled = bool(_EXPERIENCE_LABEL.search(before))
         follows = bool(_FOLLOW_WORDS.match(after_full)) and not _NOT_A_REQUIREMENT_LEAD.search(before)
+        word_end = m.start("tail") if m.group("tail") else (m.start("plus2") if m.group("plus2") else m.end())
+        if _AGE_AFTER.match(text, word_end):
+            continue  # "Are 18 years of age or older" (Amazon's eligibility line) is an age, not experience (A122)
         if not (m.group("lead") or m.group("plus") or m.group("plus2") or m.group("rng") or m.group("tail") or labelled or follows):
             continue  # "3 years old", "for 5 years": not an experience requirement
         sentence_start = max(before.rfind("."), before.rfind("\n"), before.rfind(";"))

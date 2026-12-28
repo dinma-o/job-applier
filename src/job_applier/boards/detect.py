@@ -57,7 +57,10 @@ class Detection:
 
 
 API_TYPES = frozenset({AtsType.GREENHOUSE, AtsType.LEVER, AtsType.ASHBY, AtsType.WORKDAY,
-                       AtsType.SMARTRECRUITERS, AtsType.WORKABLE})
+                       AtsType.SMARTRECRUITERS, AtsType.WORKABLE,
+                       # A117: large-employer systems with their own JSON/HTML fetcher (fetchers/systems.py)
+                       AtsType.EIGHTFOLD, AtsType.ORACLE_HCM, AtsType.PHENOM, AtsType.ULTIPRO, AtsType.SUCCESSFACTORS,
+                       AtsType.DAYFORCE, AtsType.COLLAGE, AtsType.AMAZON})
 PROBEABLE = ("greenhouse", "lever", "ashby", "smartrecruiters", "workable")  # APIs that answer a bare slug
 _NOT_SLUGS = {"embed", "v1", "jobs", "boards", "api", "j", "www", "apply", "oneclick-ui", "company", "careers",
               "static", "assets", "login", "wday", "img", "js", "css"}
@@ -142,6 +145,10 @@ def detect(text: str, final_url: str) -> list[Detection]:
 
     Supported API vendors come before vendors that need a browser; JSON-LD-only comes last. Duplicates are dropped."""
     found: list[Detection] = []
+    from ..fetchers.systems import from_page
+
+    for ats, cfg in from_page(text or "", final_url or ""):  # A117: the system's own endpoint beats the browser
+        found.append(Detection(ats.value, ats, cfg, evidence=f"{ats.value} page markers", rank=0))
     _scan(final_url or "", 0, found)
     attrs = " ".join(_ATS_ATTR.findall(text or ""))
     if attrs:
