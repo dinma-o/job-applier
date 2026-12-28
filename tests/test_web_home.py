@@ -52,7 +52,7 @@ class HomeTests(unittest.TestCase):
         now = datetime(2026, 12, 26, 9, 0)
         html = home.greeting_html(_ctx(), now, "", 7, 12, {"date": date(2026, 12, 31)}, False)
         self.assertIn("<b>7 things need you</b>", html)
-        self.assertIn("12 new roles since yesterday", html)
+        self.assertIn("12 new roles this week", html)  # the same number as the New roles tile
         self.assertIn("1 interview ", html)
         self.assertIn("<b>1 thing needs you</b>", home.greeting_html(_ctx(), now, "", 1, 0, None, False))
 
@@ -215,3 +215,11 @@ class HomePageTests(WebBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HomeNeedsTileEmailTests(unittest.TestCase):
+    def test_tile_number_counts_email_asks_like_the_badge(self):
+        from datetime import datetime, timezone
+        from job_applier.web import pages_home
+        html = pages_home.needs_tile([], 2, datetime(2026, 12, 28, 9, tzinfo=timezone.utc), n_email=3)
+        self.assertIn('<div class="hm-bignum">5</div>', html)
