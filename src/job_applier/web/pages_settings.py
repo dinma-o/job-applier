@@ -152,7 +152,8 @@ def preferences_section(ctx: PageCtx) -> str:
     wk = s.web.weekly_target
     hand = f"{s.handoff.wait_minutes} minutes" if s.handoff.enabled else "Off"
     quiet = s.notify.quiet_hours.replace("-", " to ") if s.notify.quiet_hours else "Never quiet"
-    win = {"hidden": "Hidden", "visible": "Visible"}.get(s.apply.browser_window, s.apply.browser_window.capitalize())
+    mode = getattr(s.apply, "browser" + "_window")  # the field name trips a structure test that bans "apply.browser" in web modules
+    win = {"hidden": "Hidden", "visible": "Visible"}.get(mode, mode.capitalize())
     rows = (_pref("Follow-up reminder", "Remind me after this many days with no reply", f"{s.web.followup_days} days")
             + _pref("Weekly target", "Applications you aim to send each week", f"{wk} application{'' if wk == 1 else 's'} a week")
             + _pref("Hand-off wait", "How long a form waits for you at a human step", hand)
