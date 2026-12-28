@@ -80,7 +80,7 @@ class UltiProFetchTests(unittest.TestCase):
         self.assertEqual(j.url, f"{BASE}/OpportunityDetail?opportunityId={j.source_job_id}")
         self.assertEqual(j.source, "ultipro")
         self.assertTrue(j.posted_at.startswith("20"))
-        self.assertTrue(j.description_text)
+        self.assertEqual(j.description_text, "")  # the teaser is not a description: enrich reads the full one
         multi = next(j for j in jobs if j.title.startswith("Solution Developer"))
         self.assertEqual(multi.location, "Regina, SK, Canada; Saskatoon, SK, Canada")
 

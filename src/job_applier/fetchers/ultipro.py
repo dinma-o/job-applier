@@ -221,7 +221,9 @@ def _to_job(company: Company, host: str, tenant: str, board: str, r: dict):
         url=url,
         apply_url=url,
         posted_at=iso_date(r.get("PostedDate")),
-        description_text=html_to_text(as_str(r.get("BriefDescription"))),
+        # The list's BriefDescription is a one-line teaser: left out, so ingest reads the full text with ``enrich``
+        # (the years and tech rules judged MDA's test-engineer roles on 179 characters) (A122).
+        description_text="",
         department=as_str(r.get("JobCategoryName")),
         employment_type="full-time" if r.get("FullTime") is True else "",
         location_scope="",

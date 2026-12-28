@@ -230,6 +230,12 @@ class EnrichTests(unittest.TestCase):
         http = FakeHttp({job.url: f'<html><script type="application/ld+json">{ld}</script></html>'})
         self.assertIn("Build things", sf.SuccessFactorsFetcher().enrich(job, c, http).description_text)
 
+    def test_enrich_accepts_a_brand_prefixed_path_on_the_same_host(self):
+        c = company()
+        job = sf._make_job(c, "7", "Dev", "Toronto, ON, Canada", f"https://{HOST}/Brand/job/Toronto-Dev/7/", "")
+        http = FakeHttp({job.url: '<span class="jobdescription"><p>Build cloud services in Python.</p></span>'})
+        self.assertIn("Build cloud services", sf.SuccessFactorsFetcher().enrich(job, c, http).description_text)
+
     def test_enrich_refuses_foreign_url(self):
         c = company()
         job = replace(sf._make_job(c, "7", "Dev", "", "https://evil.example.org/job/x/7/", ""))

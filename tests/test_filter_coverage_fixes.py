@@ -102,3 +102,19 @@ class JunkTitleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgeIsNotExperience(unittest.TestCase):
+    """Amazon's eligibility line "Are 18 years of age or older" was read as 18 years of experience (A122)."""
+
+    def test_age_lines_are_not_years_of_experience(self):
+        from job_applier.pipeline.filter import required_years
+
+        text = "- Are 18 years of age or older  - Experience with at least one general-purpose programming language"
+        self.assertFalse(required_years(text).stated)
+        self.assertFalse(required_years("Must be 18 years old or older. Experience with Java.").stated)
+
+    def test_real_requirements_still_count(self):
+        from job_applier.pipeline.filter import required_years
+
+        self.assertEqual(required_years("Requires 5+ years of experience in Java.").minimum, 5)
