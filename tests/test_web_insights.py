@@ -150,14 +150,17 @@ class CardTests(InsightsBase):
         self.assertIn("unlocks 12 roles", html)
         self.assertIn("20 scored roles", html)
 
-    def test_unlock_uses_profile_skills_for_the_resume_verb(self):
+    def test_skills_you_have_never_appear_in_unlock_advice(self):
         for i in range(20):
-            self.scored(f"Engineer {i}", "stretch", [_req("Docker", "gap")])
+            self.scored(f"Engineer {i}", "stretch", [_req("Docker", "gap"), _req("Kafka", "gap")])
         from job_applier import skills
         from job_applier.models import Profile
         skills.refresh(self.db, tax=skills.load_taxonomy(), profile=Profile(name="Alex", skills={"tools": ["Docker"]}), resume_tex="")
         self.db.set_meta(skills.FP_KEY, skills.fingerprint(self.db, self.settings))
-        self.assertIn("Add Docker to your resume if true", self.page())
+        html = self.page()
+        self.assertIn("Learn Kafka", html)
+        self.assertNotIn("Learn Docker", html)
+        self.assertNotIn("Add Docker to your resume", html)
 
     def test_filters_card_uses_plain_words_and_omits_title_not_included(self):
         for code, n in (("YEARS_OVER_3", 3), ("NON_CANADA", 2), ("TITLE_NOT_INCLUDED", 9)):
@@ -171,6 +174,43 @@ class CardTests(InsightsBase):
         self.assertNotIn("TITLE_NOT_INCLUDED", html)
         self.assertIn("5 hidden", html)
         self.assertIn('href="/discover?view=filtered"', html)
+
+    def test_filters_only_suggest_rescue_for_small_groups(self):
+        for _ in range(60):
+            j = self.add_job("X", stage=Stage.FILTERED_OUT)
+            self.db.conn.execute("UPDATE jobs SET filter_code='TITLE_EXCLUDED' WHERE job_id=?", (j.job_id,))
+        self.db.conn.commit()
+        html = self.page()
+        self.assertIn("Your filters are doing their job", html)
+        self.assertNotIn("Open Rescue", html)
+        for _ in range(5):
+            j = self.add_job("Y", stage=Stage.FILTERED_OUT)
+            self.db.conn.execute("UPDATE jobs SET filter_code='NON_CANADA' WHERE job_id=?", (j.job_id,))
+        self.db.conn.commit()
+        html = self.page()
+        self.assertIn("Skim the 5", html)
+        self.assertIn("Open Rescue", html)
+
+    def test_strong_weeks_compares_with_the_real_target(self):
+        for i in range(3):
+            j = self.scored(f"Fit {i}", "fit", [])
+        text = visible_text(self.page())
+        self.assertIn("vs your target of 5 applications", text)
+
+    def test_trend_shows_needs_data_until_eight_weeks(self):
+        self.assertIn("Needs 8 weeks of data", visible_text(self.page()))
+
+    def test_legend_only_lists_arrows_that_appear(self):
+        HeroTests.seed(self)
+        html = self.page()
+        self.assertNotIn("Rising", html)
+        self.assertNotIn("Steady", html)
+
+    def test_picks_are_counted_like_the_applications_board(self):
+        j = self.add_job("Dev", stage=Stage.SCORED)
+        self.db.select_job(j.job_id)
+        d = pi.data_funnel(self.db)
+        self.assertEqual(d["picked"], 1)
 
     def test_time_to_close_is_plain_and_hides_small_samples(self):
         old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()

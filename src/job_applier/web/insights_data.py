@@ -216,7 +216,7 @@ def data_unlock(db: Database, scored: list[dict], tax: skills.Taxonomy, limit: i
             counts[s] = counts.get(s, 0) + 1
     prof = {r["skill_id"] for r in db.conn.execute("SELECT skill_id FROM profile_skills")}
     generic = tax.generic
-    for sid, n in [kv for kv in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0]))) if kv[0] not in generic][:limit]:
+    for sid, n in [kv for kv in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0]))) if kv[0] not in generic and kv[0] not in prof][:limit]:
         nm = names.get(sid, sid)
         out["rows"].append({"id": sid, "name": nm, "n": n, "have": sid in prof,
                             "verb": f"Add {nm} to your resume if true" if sid in prof else f"Learn {nm}"})
@@ -283,7 +283,8 @@ def _seen(a, ever, *sts) -> bool:
 
 def data_funnel(db: Database) -> dict:
     apps, ever = _apps(db), _ever(db)
-    picked = db.conn.execute("SELECT COUNT(*) FROM selections WHERE status != 'cancelled'").fetchone()[0]
+    from . import board
+    picked = len(board.status_map(db))  # the same picks, queue items and sent roles the Applications board counts
     filled = db.conn.execute("SELECT COUNT(*) FROM selections WHERE status IN ('ready_to_review', 'submitted')").fetchone()[0]
     return {"picked": max(picked, len(apps)), "filled": max(filled, len(apps)), "sent": len(apps),
             "replied": sum(1 for a in apps if _seen(a, ever, *HEARD)),
@@ -326,9 +327,11 @@ def data_postsent(db: Database) -> dict:
             "buckets": [(k, sum(1 for d in days if lo <= d <= hi)) for k, lo, hi in buckets]}
 
 
-def data_sources(db: Database) -> dict:
+def data_sources(db: Database, ids: set | None = None) -> dict:
     out = {"Company career pages": 0, "Email job alerts": 0, "Added by hand": 0}
-    for r in db.conn.execute(f"SELECT j.source, COUNT(*) AS n FROM jobs j WHERE {POOL} GROUP BY j.source"):
+    for r in db.conn.execute(f"SELECT j.job_id, j.source, 1 AS n FROM jobs j WHERE {POOL}"):
+        if ids is not None and r["job_id"] not in ids:
+            continue
         s = (r["source"] or "").lower()
         k = "Email job alerts" if ("mail" in s or "alert" in s) else "Added by hand" if "manual" in s else "Company career pages"
         out[k] += r["n"]
@@ -345,18 +348,23 @@ def data_strong_days(db: Database, today: date) -> dict:
     return {"days": [(d, per.get(d, 0)) for d in days], "total": sum(per.values())}
 
 
-def data_resume(db: Database) -> dict:
+def data_resume(db: Database, ids: set | None = None) -> dict:
     out = {"ready": skills.has_data(db), "add": [], "have": [], "pool": 0, "resume": skills.resume_found(db)}
     if not out["ready"] or not out["resume"]:
         return out
     prof = {r["skill_id"]: bool(r["on_resume"]) for r in db.conn.execute("SELECT skill_id, on_resume FROM profile_skills")}
-    out["pool"] = db.conn.execute(f"SELECT COUNT(*) FROM jobs j WHERE {POOL} AND j.description_text != ''").fetchone()[0]
+    in_scope = {r["job_id"] for r in db.conn.execute(f"SELECT j.job_id FROM jobs j WHERE {POOL} AND j.description_text != ''")}
+    if ids is not None:
+        in_scope &= ids
+    out["pool"] = len(in_scope)
     names = {r["skill_id"]: r["name"] for r in db.conn.execute("SELECT skill_id, name FROM skills WHERE category != 'meta'")}
     counts = {}
     for r in db.conn.execute(f"SELECT s.skill_id, COUNT(*) AS n FROM job_skills s JOIN jobs j ON j.job_id = s.job_id "
                              f"WHERE s.source = 'desc' AND {POOL} GROUP BY s.skill_id"):
-        if r["skill_id"] in prof:
-            counts[r["skill_id"]] = r["n"]
+        pass
+    for r in db.conn.execute("SELECT job_id, skill_id FROM job_skills WHERE source = 'desc' AND skill_id NOT LIKE 'x:%'"):
+        if r["skill_id"] in prof and r["job_id"] in in_scope:
+            counts[r["skill_id"]] = counts.get(r["skill_id"], 0) + 1
     for sid, n in sorted(counts.items(), key=lambda kv: -kv[1]):
         (out["have"] if prof[sid] else out["add"]).append((names.get(sid, sid), n))
     out["add"], out["have"] = out["add"][:6], out["have"][:6]
@@ -374,28 +382,34 @@ def data_prep(db: Database, today: date) -> list[dict]:
     return out
 
 
-def data_trend(db: Database) -> dict:
-    rows = db.conn.execute(f"SELECT j.job_id, j.first_seen FROM jobs j WHERE {POOL}").fetchall()
+TREND_WEEKS = 8
+
+
+def data_trend(db: Database, ids: set | None = None) -> dict:
+    """Share of each week's new roles (with a description) that ask for a skill, for the top three skills. Shares, not counts,
+    so crawl growth does not look like demand. Needs TREND_WEEKS weeks of first-seen history."""
     week_of: dict[str, str] = {}
-    for r in rows:
+    for r in db.conn.execute(f"SELECT j.job_id, j.first_seen FROM jobs j WHERE {POOL} AND j.description_text != ''"):
         d = _local_day(r["first_seen"])
-        if d:
+        if d and (ids is None or r["job_id"] in ids):
             iso = d.isocalendar()
             week_of[r["job_id"]] = f"{iso[0]}-W{iso[1]:02d}"
     weeks = set(week_of.values())
     has = skills.has_data(db)
-    out = {"weeks": len(weeks), "ready": has, "lines": []}
-    if len(weeks) >= 4 and has:
+    out = {"weeks": len(weeks), "ready": has, "lines": [], "need": TREND_WEEKS}
+    if len(weeks) >= TREND_WEEKS and has:
+        order = sorted(weeks)[-TREND_WEEKS:]
+        size = {w: sum(1 for v in week_of.values() if v == w) for w in order}
         per: dict[str, dict[str, int]] = {}
-        names = {r["skill_id"]: r["name"] for r in db.conn.execute("SELECT skill_id, name FROM skills WHERE category != 'meta'")}
+        names = {r["skill_id"]: (r["name"], r["category"]) for r in db.conn.execute("SELECT skill_id, name, category FROM skills WHERE category != 'meta'")}
+        generic = skills.default_taxonomy().generic
         for r in db.conn.execute("SELECT job_id, skill_id FROM job_skills WHERE source = 'desc' AND skill_id NOT LIKE 'x:%'"):
             w = week_of.get(r["job_id"])
-            if w:
+            if w in size and r["skill_id"] in names and r["skill_id"] not in generic and names[r["skill_id"]][1] != "practice":
                 per.setdefault(r["skill_id"], {})
                 per[r["skill_id"]][w] = per[r["skill_id"]].get(w, 0) + 1
-        order = sorted(weeks)[-8:]
         top = sorted(per, key=lambda s: -sum(per[s].values()))[:3]
-        out["lines"] = [(names.get(s, s), [per[s].get(w, 0) for w in order]) for s in top]
+        out["lines"] = [(names[s][0], [round(100 * per[s].get(w, 0) / size[w]) if size[w] else 0 for w in order]) for s in top]
     return out
 
 
@@ -532,11 +546,11 @@ def weekly_focus(db: Database, today: date, target: int, needs_n: int = 0) -> di
 # ------------------------------------------------------------------ hero: skills employers ask for
 
 SKILL_GROUPS = (("language", "Languages"), ("framework", "Frameworks"), ("cloud", "Cloud / DevOps"), ("data", "Data"),
-                ("tools", "Tools"), ("other", "Other"))
+                ("tools", "Tools"), ("other", "Other"), ("practice", "Practices"))
 _DATA_IDS = {"spark", "kafka", "airflow", "dbt", "hadoop", "etl", "pandas", "scikit", "pytorch", "tensorflow", "ml", "nlp", "llm",
              "cv", "statistics", "data-analysis", "tableau", "ai", "mlops-tools", "spark-streaming", "etl-tools", "threejs",
              "vector-db", "neo4j"}
-_GROUP_OF_CAT = {"language": "language", "framework": "framework", "cloud": "cloud", "db": "data", "tool": "tools"}
+_GROUP_OF_CAT = {"language": "language", "framework": "framework", "cloud": "cloud", "db": "data", "tool": "tools", "practice": "practice"}
 
 
 def skill_group(skill_id: str, category: str) -> str:
@@ -558,7 +572,8 @@ def skill_status(req: dict[str, int], in_profile: bool, on_resume: bool, have_pr
     return "gap" if have_profile else "unknown"
 
 
-def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20, strong: bool = False) -> dict:
+def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20, strong: bool = False,
+                  ids: set | None = None) -> dict:
     """The hero panel: the skills open, passing roles ask for, most asked first. Each row has the count and share of the
     n roles, a have/partial/gap mark against the resume and the scorer, and a trend arrow against the previous period
     (only when that period has enough roles). Counted once per role; read from the cached job_skills table."""
@@ -566,7 +581,8 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
     jobs = {}
     for r in db.conn.execute(f"SELECT j.job_id, j.first_seen FROM jobs j WHERE {POOL} AND j.description_text != ''"
                              + (" AND j.tier = 'fit'" if strong else "")):
-        jobs[r["job_id"]] = _local_day(r["first_seen"])
+        if ids is None or r["job_id"] in ids:
+            jobs[r["job_id"]] = _local_day(r["first_seen"])
     cutoff = today - timedelta(days=days) if days else None
     prev_cut = today - timedelta(days=2 * days) if days else None
     cur = {j for j, d in jobs.items() if cutoff is None or (d is not None and d >= cutoff)}
@@ -596,7 +612,7 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
             continue
         name, cat = meta[sid]
         grp = skill_group(sid, cat)
-        if (group and grp != group) or (sid in generic and group != "other"):
+        if (group and grp != group) or (sid in generic and group != "other") or (grp == "practice" and group != "practice"):
             continue
         trend = ""
         if days and len(prev) >= 20:

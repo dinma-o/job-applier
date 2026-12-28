@@ -137,6 +137,23 @@ class DataTests(unittest.TestCase):
             os.utime(old, (1, 1))
             self.assertEqual(skills.latest_resume(S()), new)
 
+    def test_trend_uses_shares_after_eight_weeks(self):
+        from datetime import datetime, timezone
+        for w in range(8):
+            for k in range(2 + w):  # the crawl grows every week, the share of Python stays 50 percent
+                self.n += 1
+                jid = Job.make_id("acme", "greenhouse", str(self.n))
+                text = "Python services" if k % 2 == 0 else "Plain office work"
+                self.db.upsert_seen_jobs([Job(jid, "acme", "greenhouse", str(self.n), "Dev", description_text=text)])
+                self.db.conn.execute("UPDATE jobs SET stage='passed_filter', first_seen=? WHERE job_id=?",
+                                     ((datetime.now(timezone.utc) - timedelta(days=7 * (7 - w))).isoformat(), jid))
+        self.db.conn.commit()
+        skills.refresh(self.db, tax=skills.load_taxonomy())
+        out = d.data_trend(self.db)
+        self.assertEqual(out["weeks"], 8)
+        shares = dict(out["lines"])["Python"]
+        self.assertTrue(all(40 <= v <= 70 for v in shares), shares)
+
     def test_skills_demand_is_empty_without_tables(self):
         out = d.skills_demand(self.db, date.today())
         self.assertFalse(out["ready"])
