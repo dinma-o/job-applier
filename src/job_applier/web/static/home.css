@@ -168,3 +168,8 @@
 .hm-tx b b{display:inline}
 .hm-tx span b{display:inline;font-weight:600;color:var(--ink)}
 @media (max-width:899px){.hm-focus{order:1}.hm-soon{order:5}.hm-match .hm-li{flex-wrap:wrap}.hm-ring{width:84px;height:84px}}
+
+.hm-week a.cc{text-decoration:none}
+.hm-week .crow{grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}.hm-week .crow .wk{display:none}
+.hm-week .cc{min-height:44px}.hm-week .cc .cd{display:block}.hm-week .cc b{margin-top:8px;font-size:13px}
+@media (max-width:899px){.hm-week{order:8}}

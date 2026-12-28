@@ -434,6 +434,32 @@ def timeline_card(items: list[dict], happened: list[dict], today: date, now: dat
     return f'<section class="hm-card hm-tlc" aria-label="Today">{head}<ul class="hm-tl">{"".join(seq)}{later}</ul></section>'
 
 
+def week_card(week: dict) -> str:
+    """The Board's "Last 5 weeks" heat grid (new roles per day, days you applied), compact. Each day links to
+    /discover?day=YYYY-MM-DD. Hidden when there is nothing to show (day one)."""
+    cells_all = [c for w in week["grid"] for c in w["cells"]]
+    if not any(c["n"] or c["applied"] for c in cells_all if not c["future"]):
+        return ""
+    head = "".join(f"<span>{c}</span>" for c in "SMTWTFS")
+    rows = []
+    for w in week["grid"]:
+        cells = []
+        for c in w["cells"]:
+            if c["future"]:
+                cells.append('<span class="cc fut" aria-hidden="true"></span>')
+                continue
+            d = date.fromisoformat(c["date"])
+            lbl = f'{d:%b} {d.day}: {c["n"]} new {"role" if c["n"] == 1 else "roles"}' + (", you applied" if c["applied"] else "")
+            cells.append(f'<a class="cc l{c["level"]}{" tod" if c["today"] else ""}" href="/discover?day={c["date"]}" aria-label="{escape(lbl)}">'
+                         f'<span class="cd">{c["num"]}</span><b>{c["n"]}</b>{"<i class=ad></i>" if c["applied"] else ""}</a>')
+        rows.append(f'<div class="crow"><span class="wk">{escape(w["label"])}</span>{"".join(cells)}</div>')
+    return ('<section class="hm-card hm-week" aria-label="Last 5 weeks"><div class="hm-ch"><h2>This week</h2></div>'
+            '<p class="hm-sub">New roles each day, last 5 weeks. Tap a day to see its roles.</p>'
+            f'<div class="calendar"><div class="crow chd"><span class="wk"></span>{head}</div>{"".join(rows)}</div>'
+            '<div class="legend"><span class="fm">Fewer <i class="sw h1"></i><i class="sw h2"></i><i class="sw h3"></i><i class="sw h4"></i> More new roles</span>'
+            '<span><i class="ad2"></i> You applied</span></div></section>')
+
+
 # ------------------------------------------------------------------ page
 
 def render(ctx: PageCtx):
@@ -483,6 +509,6 @@ def render(ctx: PageCtx):
              + pipeline_tile(apps, followup, today) + inbox_tile(inbox_summary(ctx)))
     body = (f'<div class="hm"><div class="hm-l">{greet}{focus}{needs_tile(needs, n_cos, now)}'
             f'<div class="hm-tiles">{tiles}</div>{ready_card(ready)}{roles_card(rows, closes, today)}</div>'
-            f'<div class="hm-r">{calendar_card(items, today, ym)}{timeline_card(todays, happened, today, now, upcoming)}</div></div>')
+            f'<div class="hm-r">{calendar_card(items, today, ym)}{timeline_card(todays, happened, today, now, upcoming)}{week_card(board.week_panel(db, d))}</div></div>')
     return views.layout("Home", body, csrf=ctx.csrf, active="/", counts=ctx.counts, page="home",
                         scripts=("ui.js", "again.js", "signin.js", "formlink.js", "home.js"), styles=("home.css",))

@@ -118,6 +118,16 @@ class HomeTests(unittest.TestCase):
         self.assertIn("Nothing sent yet", empty)
         self.assertNotIn("%", empty + html)
 
+    def test_week_heat_grid_links_days_to_discover(self):
+        from job_applier.web import stats
+        today = date(2026, 12, 23)
+        week = {"grid": stats.heat_grid({date(2026, 12, 22): 4}, {date(2026, 12, 21)}, today)}
+        html = home.week_card(week)
+        self.assertIn('href="/discover?day=2026-12-22"', html)
+        self.assertIn("<b>4</b>", html)
+        self.assertIn("You applied", html)
+        self.assertEqual(home.week_card({"grid": stats.heat_grid({}, set(), today)}), "")  # day one: no flat grid
+
     def test_ready_to_check_list(self):
         self.assertEqual(home.ready_card([]), "")
         html = home.ready_card([{"ref": "abcd1234", "company": "Acme", "title": "Engineer", "needs_reopen": False}])
@@ -180,6 +190,9 @@ class HomePageTests(WebBase):
         st, _h, body = self.request("GET", "/?month=2026-02", cookie=tok)
         self.assertEqual(st, 200)
         self.assertIn("February 2026", body.decode())
+        self.add_job()
+        st, _h, body = self.request("GET", "/", cookie=tok)
+        self.assertIn('class="hm-card hm-week"', body.decode())  # the heat grid lives on Home now
         st, _h, body = self.request("GET", "/?month=garbage", cookie=tok)
         self.assertEqual(st, 200)
 
