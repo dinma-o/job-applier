@@ -150,7 +150,7 @@ class NoCheckTodayTests(WebBase):
         self.assertIn("No check has run today.", html)
         self.assertIn("Run now", html)
         self.assertIn('data-start="daily"', html)
-        self.assertIn("Mac may have been asleep at 08:30", html)
+        self.assertNotIn("asleep", html)  # the owner runs checks by hand: no schedule is assumed
         self.assertIn("ban info", html)
         self.assertEqual(views._banner({**base, "running": {"done": 1}}), "")
         amber = views._banner({**base, "state": "amber", "unread": 2, "retry_n": 1, "run_link_n": 0, "wait_n": 0, "retry_after": "",

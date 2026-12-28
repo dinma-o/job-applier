@@ -116,7 +116,7 @@ class StaleBannerTests(unittest.TestCase):
             html = views._banner({**base, "state": state})
             self.assertEqual(html.count('class="ban'), 1)
             self.assertIn("No check has run today.", html)
-            self.assertIn("Your Mac may have been asleep at 08:30.", html)
+            self.assertNotIn("asleep", html)  # no schedule is assumed
             self.assertIn('data-start="daily">Run now', html)
         red = views._banner({**base, "state": "red", "checked": 1, "total": 3, "not_checked": [1]})
         self.assertEqual(red.count('class="ban'), 1)

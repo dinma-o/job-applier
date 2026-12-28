@@ -248,6 +248,19 @@ class ProfileTests(WebBase):
         self.assertIn("Missing: Phone, GPA", html)
         self.assertIn("Missing — add it in config/profile.toml", html)
 
+    def test_meter_and_sections_agree_about_optional_fields(self):
+        self.write_profile(PROFILE.replace('salary_expectation = "Flexible"\n', ""))
+        html = self.get()
+        self.assertIn("8 of 8 needed for forms", html)
+        salary = html[html.index('id="salary"'):html.index('id="basics"')]
+        self.assertIn("Optional, not set", salary)
+        self.assertNotIn("Missing", salary)  # not one of the 8, so never a warning
+        self.write_profile(PROFILE.replace('work_authorization = "Authorized to work in Canada"\n', ""))
+        html = self.get()
+        self.assertIn("7 of 8 needed for forms", html)
+        auth = html[html.index('id="authorization"'):html.index('id="salary"')]
+        self.assertIn("Missing — add it in config/profile.toml", auth)  # one of the 8: warned, and the meter says so
+
     def test_answer_bank_list_is_read_only_and_searchable(self):
         self.write_profile()
         (self.root / "config" / "answer_bank.csv").write_text(

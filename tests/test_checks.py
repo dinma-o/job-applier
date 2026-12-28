@@ -369,7 +369,7 @@ class WebChecksTests(WebChecksBase):
             self.db.upsert_company(Company(company_id=f"co{i:03d}", name=n))
         self.seed_run([(f"co{i:03d}", "not_checked", "retry", checks.R_STOPPED) for i in range(60)], stopped=True)
         _, html = self.get("/needs")
-        self.assertIn("Not checked · 60 (check stopped early)", html)
+        self.assertIn("Not checked (check stopped early) · 60", html)  # now a collapsed list under a one-line summary with Run again
         for n in names:
             self.assertIn(n, html)
         self.assertIn('id="cfilter"', html)
@@ -513,7 +513,9 @@ class SilentZeroTests(WebChecksBase):
         self.assertIn("1 needs a new link · 1 other showing no jobs for 2 weeks", text)
         self.assertIn("need a new link", home)  # the badge counts companies the last check could not read (run_link_n)
         _, needs = self.get("/needs")
-        self.assertIn("Need a new link · 2", needs)
+        self.assertIn("Need a new link · 1", needs)  # the badge's companies; the quiet zero sits in a collapsed list
+        self.assertIn("Read fine, but showing no jobs for a while · 1", needs)
+        self.assertIn('href="/settings#companies"', needs)
         self.assertIn("1 needs a new link. 2 can be retried.", needs)  # the badge's words, not the unread count
         self.assertNotIn('2 companies need a new link', home)  # the badge phrase: companies the check could not read; quiet zeros are listed on /needs only
 

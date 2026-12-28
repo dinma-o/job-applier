@@ -35,10 +35,12 @@ def completeness(p) -> list[tuple[str, bool]]:
             ("GPA", bool((fa.get("gpa") or "").strip()) and (fa.get("gpa") or "").strip() not in _PLACEHOLDER_GPA)]
 
 
-def _kv(rows: list[tuple[str, str]]) -> str:
+def _kv(rows: list[tuple[str, str]], optional: tuple[str, ...] = ()) -> str:
+    """Rows of label/value. An empty value is "Missing" (warning) when forms need it, else "Optional, not set" (neutral)."""
     out = ""
     for k, v in rows:
-        val = escape(v) if v.strip() else f'<span class="pf-miss">{escape(MISSING)}</span>'
+        gap = (f'<span class="pf-opt">Optional, not set</span>' if k in optional else f'<span class="pf-miss">{escape(MISSING)}</span>')
+        val = escape(v) if v.strip() else gap
         out += f"<dt>{escape(k)}</dt><dd>{val}</dd>"
     return f'<dl class="pf-kv">{out}</dl>'
 
@@ -173,8 +175,10 @@ def render(ctx: PageCtx):
                    + (f'<h3 class="pf-h3">Summary</h3><p class="pf-sm">{escape(p.summary)}</p>' if p.summary else ""))
     auth = _card("authorization", "Work authorization and sponsorship", _kv([
         ("Authorized to work", fa.get("work_authorization", "")), ("Needs sponsorship", fa.get("sponsorship_required", "")),
-        ("Willing to relocate", fa.get("willing_to_relocate", "")), ("Available from", fa.get("available_from", ""))]))
-    salary = _card("salary", "Salary", _kv([("Expectation", fa.get("salary_expectation", "")), ("Posted range is fine", fa.get("salary_ok", ""))]))
+        ("Willing to relocate", fa.get("willing_to_relocate", "")), ("Available from", fa.get("available_from", ""))],
+        optional=("Needs sponsorship", "Willing to relocate", "Available from")))
+    salary = _card("salary", "Salary", _kv([("Expectation", fa.get("salary_expectation", "")), ("Posted range is fine", fa.get("salary_ok", ""))],
+        optional=("Expectation", "Posted range is fine")))
     edu = _edu(p)
     gpa = (fa.get("gpa") or "").strip()
     edu_body = ((_timeline(edu) if edu else f'<p class="pf-miss">{escape(MISSING)}</p>')
