@@ -47,7 +47,7 @@ class DiscoverTests(WebBase):
 
     def test_view_switch_and_filters_and_sort(self):
         html = self.page()
-        self.assertIn('<a class="on" href="/discover" aria-current="page">Roles</a>', html)
+        self.assertIn('<a href="/discover" class="on" aria-current="page">Roles</a>', html)
         self.assertIn('href="/discover?view=filtered">Filtered out', html)
         for label in ("Best matches", "Worth a look", "Closing soon", "Remote", "Posted this week"):
             self.assertIn(f">{label}</button>", html)
@@ -60,6 +60,9 @@ class DiscoverTests(WebBase):
         self.assertIn("/discover?view=unconfirmed", html)
         self.assertIn("/manual", html)
         self.assertIn('data-view="maybe"', self.page("/discover?view=maybe"))
+        for v in ("filtered", "unconfirmed"):  # the switch is on every Discover view
+            self.assertIn('<div class="dseg"', self.page("/discover?view=" + v))
+            self.assertIn("discover.css", self.page("/discover?view=" + v))
         self.assertNotIn("Needs you</h2>", html)  # Home parts are gone
         self.assertNotIn('id="week"', html)
 

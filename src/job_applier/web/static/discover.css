@@ -2,9 +2,9 @@
 .pg-discover .dhead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin:.4rem 0 1rem}
 .pg-discover .dhead h1{margin:0;font-size:2.1rem;letter-spacing:-.035em;line-height:1.1}
 .pg-discover .dhead p{margin:.35rem 0 0;max-width:36rem}
-.pg-discover .dseg{display:inline-flex;background:var(--row);border-radius:99px;padding:3px;gap:2px}
-.pg-discover .dseg a{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:99px;font-size:14px;font-weight:500;color:var(--mut);text-decoration:none}
-.pg-discover .dseg a.on{background:var(--btn);color:var(--btnfg)}
+.dseg{display:inline-flex;background:var(--row);border-radius:99px;padding:3px;gap:2px}
+.dseg a{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:99px;font-size:14px;font-weight:500;color:var(--mut);text-decoration:none}
+.dseg a.on{background:var(--btn);color:var(--btnfg)}
 .pg-discover .dsearch{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:0 10px 0 16px;min-height:48px;margin:0 0 12px;max-width:640px;color:var(--mut)}
 .pg-discover .dsearch:focus-within{outline:3px solid var(--ring);outline-offset:2px}
 .pg-discover .dsearch input{flex:1;min-width:0;border:0;background:none;outline:none;padding:.5rem 0;border-radius:0;color:var(--ink)}
@@ -18,7 +18,8 @@
 .pg-discover .dchip .n{opacity:.7;font-weight:400}
 .pg-discover .dchip[hidden]{display:none}
 .pg-discover .dchip.dsel{padding:0;position:relative}
-.pg-discover .dchip.dsel select{border:0;background:transparent;min-height:42px;padding:0 14px;border-radius:99px;font-size:14px;font-weight:500;color:var(--ink);cursor:pointer}
+.dhead:has(>.dseg:only-child){display:flex;justify-content:flex-end;margin:.4rem 0 .2rem}
+.pg-discover .dchip.dsel select{max-width:11rem;text-overflow:ellipsis;border:0;background:transparent;min-height:42px;padding:0 14px;border-radius:99px;font-size:14px;font-weight:500;color:var(--ink);cursor:pointer}
 .pg-discover .dtools{display:flex;align-items:center;gap:12px;color:var(--mut);font-size:12.5px}
 .pg-discover .dsort{display:inline-flex;align-items:center;gap:6px;font-size:13px}
 .pg-discover .dsort select{min-height:44px;padding:0 12px;border-radius:99px;font-size:14px}

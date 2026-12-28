@@ -99,8 +99,8 @@ class GroupTests(unittest.TestCase):
 class HeroAndPreviewTests(unittest.TestCase):
     def test_hero_has_count_sentence_and_chip_links(self):
         h = body([QUESTION, SIGNIN], READY, EMAIL)
-        self.assertIn('<span class=nbig>6</span>', h)
-        self.assertIn("6 things are waiting on you. Do the top one first.", h)
+        self.assertIn('<span class=nbig>4</span>', h)  # blocked items (badge 2 + 2 email asks); ready is said apart
+        self.assertIn("4 things are waiting on you. Do the top one first. 2 ready to check.", h)
         self.assertIn("<h1 class=\"ph\">Needs you", h)
         self.assertIn('<a class="gchip" href="#g-questions">1 Answer questions</a>', h)
         self.assertIn('<a class="gchip" href="#g-ready">2 Ready to check</a>', h)

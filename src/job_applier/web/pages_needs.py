@@ -150,13 +150,20 @@ def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, 
     if link_only:
         bits.append(f"{link_only} {'company needs' if link_only == 1 else 'companies need'} a new link.")
     empty = "" if (parts or unread or link_only) else '<p class="mut empty">Nothing needs you right now.</p>'
-    waiting = (f'{items} thing{" is" if items == 1 else "s are"} waiting on you. Do the top one first.' if items else "")
-    sub = f'<p class="mut">{escape(" ".join(bits))}</p>' if bits else '<p class="mut">Each one says what to do. When you finish, it goes back to Applications.</p>'
     nc = (counts or {}).get("needs", len(rows))
+    cos = (counts or {}).get("needs_cos", 0)
+    # the big number is the nav badge's number plus email asks (the P4 email phase adds those to the badge too), so the
+    # two agree; Ready to check is not "blocked on you" and is said apart
+    big = nc + len(email_rows)
+    waiting = ((f'{big} thing{" is" if big == 1 else "s are"} waiting on you. Do the top one first.' if big else "")
+               + (f' {len(ready)} ready to check.' if ready else "")).strip()
+    if cos:
+        chips.append(("unchecked", "Companies", cos))
+    sub = f'<p class="mut">{escape(" ".join(bits))}</p>' if bits else '<p class="mut">Each one says what to do. When you finish, it goes back to Applications.</p>'
     total = (f'<small>{nc}: {views._plural((counts or {}).get("needs_apps", len(rows)), "application", "applications")}, '
              f'{views._plural((counts or {}).get("needs_cos", nc - len(rows)), "company", "companies")}</small>') if nc else ""
-    chiphtml = "".join(f'<a class="gchip" href="#g-{k}">{n} {escape(t)}</a>' for k, t, n in chips)
-    hero = (f'<div class="nhero">{f"<span class=nbig>{items}</span>" if items else ""}<div class="nherotx">'
+    chiphtml = "".join(f'<a class="gchip" href="#{k if k == "unchecked" else "g-" + k}">{n} {escape(t)}</a>' for k, t, n in chips)
+    hero = (f'<div class="nhero">{f"<span class=nbig>{big}</span>" if big else ""}<div class="nherotx">'
             f'<h1 class="ph">Needs you {total}</h1>' + (f'<p class="herosay">{escape(waiting)}</p>' if waiting else "") + f'{sub}</div>'
             + (f'<nav class="gchips" aria-label="Groups">{chiphtml}</nav>' if chips else "") + "</div>")
     sug = (counts or {}).get("suggestions", 0)
