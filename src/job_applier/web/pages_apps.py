@@ -104,7 +104,7 @@ def _list_body(rows: list[dict], needs: list[dict], apps: list[dict], steps: dic
                    '<span class="mut small"> Each one has one button. More options are on the <a href="/needs">Needs you</a> page.</span></h2>'
                    f'<div class="nlist">{"".join(needs_row(r) for r in needs)}</div></section>')
     if ready:
-        out.append(f'<section class="asec" data-sec="ready"><h2>Ready to check <span class="cnt">{n_ready}</span></h2>'
+        out.append(f'<section class="asec" data-sec="ready"><h2>{escape(board.ready_label(ready))} <span class="cnt">{n_ready}</span></h2>'
                    f'<ul class="cards">{"".join(_card(r, steps.get(r["ref"], "")) for r in ready)}</ul></section>')
     if prog:
         out.append(f'<section class="asec" data-sec="prog"><h2>In progress <span class="cnt">{n_prog}</span></h2>'
@@ -160,7 +160,11 @@ def action_html(r: dict, col: str) -> str:
     sec = "".join(f'<button type="button" class="ghost {_ACT_CLASS.get(x["act"], "")}" data-ref="{ref}">{escape(x["label"])}</button>'
                   for x in ca["secondary"])
     note = f'<span class="small mut">{escape(ca["note"])}</span>' if ca["note"] else ""
-    return f'{prim}{sec}{note}'
+    hint = ""
+    if ca.get("hint"):
+        link = (f' <a href="{escape(ca["hint_url"])}" target="_blank" rel="noopener">Open the link</a>' if ca.get("hint_url") else "")
+        hint = f'<span class="small mut lkhint">{escape(ca["hint"])}{link}</span>'
+    return f'{prim}{sec}{note}{hint}'
 
 
 BOARD_MAX = 4
@@ -227,14 +231,14 @@ def _k_sent(a: dict, today=None) -> str:
             f'{otag}{conf}{outcomes._tags({"manual": a.get("manual")})}<div class="nact">{action_html(a, "sent")}</div></div></li>')
 
 
-def _kcol(status: str, key: str, cards: list[str], *, cap: bool = True, addnote: str = "") -> str:
+def _kcol(status: str, key: str, cards: list[str], *, cap: bool = True, addnote: str = "", title: str = "") -> str:
     shown = cards if not cap else cards[:BOARD_MAX]
     rest = len(cards) - len(shown)
     items = "".join(shown) + "".join(c.replace('class="bcard', 'class="bcard xtra', 1).replace("<li ", "<li hidden ", 1) for c in cards[BOARD_MAX:] if cap)
     more = f'<button type="button" class="bmore" data-more>+ {rest} more</button>' if rest > 0 else ""
     empty = "" if cards else '<p class="bnone mut small">None</p>'
-    return (f'<section class="bcol bk-{key}" data-col="{key}" aria-label="{escape(board.label(status))}">'
-            f'<h3>{pill(status)}<span class="bn">{len(cards)}</span></h3><ul class="bcards">{items}</ul>{empty}{more}{addnote}</section>')
+    return (f'<section class="bcol bk-{key}" data-col="{key}" aria-label="{escape(title or board.label(status))}">'
+            f'<h3>{pill(status) if not title else f'<span class="st st-{escape(status)}">{escape(title)}</span>'}<span class="bn">{len(cards)}</span></h3><ul class="bcards">{items}</ul>{empty}{more}{addnote}</section>')
 
 
 def kanban(rows: list[dict], needs: list[dict], apps: list[dict], steps: dict, today=None) -> str:
@@ -257,7 +261,7 @@ def kanban(rows: list[dict], needs: list[dict], apps: list[dict], steps: dict, t
                 'needs you, ready to check, then sent.</p><p class="d1btns"><a class="btn primary" href="/discover">Open Discover</a>'
                 '<button type="button" class="btn js-addopen">+ Add an application</button></p></section>')
     cols = (_kcol("selected", "picked", picked) + _kcol("filling", "filling", filling)
-            + _kcol("needs_you", "needs", [_k_needs(r) for r in needs], cap=False) + _kcol("ready_to_review", "ready", ready)
+            + _kcol("needs_you", "needs", [_k_needs(r) for r in needs], cap=False) + _kcol("ready_to_review", "ready", ready, title=board.ready_label(r for r in free if r["status"] == "ready_to_review").lower())
             + _kcol("submitted", "sent", [_k_sent(a, today) for a in sent_rows]))
     cl = ""
     if closed:

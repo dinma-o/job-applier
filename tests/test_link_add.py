@@ -160,6 +160,14 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.db.link_adds()[job.job.job_id]["warnings"], ["Couldn't read the posting"])
         self.assertIn("2 couldn't" if False else "1 couldn't be read", s["line"])
 
+    def test_summary_adds_up_when_unreadable_links_are_added(self):
+        rows = [self.row(f"https://careers.example.com/walled/{i}", n=i, title=f"Analyst {i}", company=f"Co{i}") for i in range(1, 4)]
+        s = self.run_rows(rows, {})
+        self.assertEqual(s["unreadable"], 3)
+        self.assertIn("3 added (3 couldn't be read: added with a note)", s["line"])
+        self.assertNotIn("0 added", s["line"])
+        self.assertEqual(link_add.progress_line({**s, "state": "running"})[:6], "Adding")
+
     def test_dedupe_by_url_and_ats_id(self):
         j = self.add_job("Developer")
         s = self.run_rows([self.row(j.url + "/?utm_source=x")], {})
@@ -321,3 +329,27 @@ class PageTests(RunnerBase):
         h = self.get("/applications")
         self.assertIn('class="bcard bc-picked"', h)
         self.assertGreaterEqual(h.count('class="lktag"'), 2)  # the Board and the List both draw it
+
+
+class UnreadableCardTests(RunnerBase):
+    def setUp(self):
+        super().setUp()
+        self.tok, _ = self.pair()
+        self.u = "https://careers.example.com/walled/77"
+        self.run_rows([self.row(self.u, title="Analyst", company="Umbrella")], {})
+
+    def test_unreadable_picked_card_keeps_start_now_and_adds_a_hint_with_the_link(self):
+        st, _h, body = self.request("GET", "/applications?fragment=1", cookie=self.tok)
+        h = body.decode()
+        card = h[h.index('class="bcard bc-picked"'):]
+        card = card[:card.index("</li>")]
+        self.assertIn("js-startnow", card)
+        self.assertIn("Couldn&#x27;t read the posting. Open the link to check it first.", card)
+        self.assertIn(f'href="{self.u}" target="_blank" rel="noopener"', card)
+
+    def test_readable_card_has_no_hint(self):
+        r = {"ref": "abcd1234", "status": "selected", "by_link": True, "readable": True, "url": "https://x.example.com/1"}
+        self.assertEqual(board.card_action(r, "picked")["hint"], "")
+        r["readable"] = False
+        self.assertIn("Open the link", board.card_action(r, "picked")["hint"])
+        self.assertEqual(board.card_action({"ref": "a", "status": "selected"}, "picked")["hint"], "")

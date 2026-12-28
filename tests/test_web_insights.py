@@ -143,7 +143,7 @@ class CardTests(InsightsBase):
             self.scored(f"Fit {i}", "fit", [])
         from job_applier import skills
         d = pi.data_unlock(self.db, pi.scored_roles(self.db), skills.load_taxonomy())
-        self.assertEqual([(r["name"], r["n"]) for r in d["rows"]], [("Docker", 12), ("Terraform", 3)])
+        self.assertEqual([(r["name"], r["n"]) for r in d["rows"]], [("Docker", 12)])  # Terraform has only 3 roles: under the 5-role minimum for advice
         self.assertEqual(d["rows"][0]["verb"], "Learn Docker")
         html = self.page()
         self.assertIn("Learn Docker", html)
@@ -211,6 +211,56 @@ class CardTests(InsightsBase):
         self.db.select_job(j.job_id)
         d = pi.data_funnel(self.db)
         self.assertEqual(d["picked"], 1)
+
+    def test_funnel_does_not_call_in_progress_picks_never_sent(self):
+        for st in ("selected", "filling", "ready_to_review"):
+            j = self.add_job(f"Dev {st}", stage=Stage.SCORED)
+            self.db.select_job(j.job_id)
+            self.db.set_selection(j.job_id, st, "")
+        d = pi.data_funnel(self.db)
+        self.assertEqual((d["picked"], d["never_out"]), (3, 0))
+        html = self.page()
+        self.assertNotIn("never went out", html)
+        self.assertNotIn("pick fewer", html)
+        j = self.add_job("Dev failed", stage=Stage.SCORED)
+        self.db.select_job(j.job_id)
+        self.db.set_selection(j.job_id, "failed", "")
+        j = self.add_job("Dev skipped", stage=Stage.SCORED)
+        self.db.select_job(j.job_id)
+        self.db.set_selection(j.job_id, "skipped", "")
+        self.assertEqual(pi.data_funnel(self.db)["never_out"], 2)
+        html = self.page()
+        self.assertIn("2 picks ended without being sent (cancelled, failed or skipped)", html)
+        self.assertNotIn("pick fewer", html)
+
+    def test_skill_advice_skips_topics_and_needs_five_roles(self):
+        from job_applier import skills
+        tax = skills.load_taxonomy()
+        # Security is a domain (a topic), Azure appears in only 2 roles, Docker in 6
+        for i in range(12):
+            self.scored(f"Sec {i}", "stretch", [_req("Cybersecurity experience", "gap")])
+        for i in range(6):
+            self.scored(f"Ops {i}", "stretch", [_req("Docker", "gap")])
+        for i in range(2):
+            self.scored(f"Az {i}", "stretch", [_req("Azure", "gap")])
+        d = pi.data_unlock(self.db, pi.scored_roles(self.db), tax)
+        self.assertEqual([r["name"] for r in d["rows"]], ["Docker"])
+        html = self.page()
+        self.assertNotIn("Learn Security", html)
+        self.assertNotIn("Learn Azure", html)
+        self.assertIn("Learn Docker", html)
+
+    def test_skill_advice_has_an_honest_line_when_nothing_qualifies(self):
+        from job_applier import skills
+        for i in range(20):
+            self.scored(f"Sec {i}", "stretch", [_req("Cybersecurity experience", "gap")])
+        for i in range(3):
+            self.scored(f"Az {i}", "stretch", [_req("Azure", "gap")])
+        d = pi.data_unlock(self.db, pi.scored_roles(self.db), skills.load_taxonomy())
+        self.assertEqual(d["rows"], [])
+        html = self.page()
+        self.assertIn("nothing to learn first", html)
+        self.assertNotIn("Learn Azure", html)
 
     def test_time_to_close_is_plain_and_hides_small_samples(self):
         old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()

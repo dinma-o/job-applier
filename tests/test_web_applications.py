@@ -56,6 +56,17 @@ class BoardTests(AppsBase):
         for st in ("selected", "filling", "needs_you", "ready_to_review", "submitted"):
             self.assertIn(f'<span class="st st-{st}">{board.label(st)}</span>', html)
 
+    def test_ready_column_is_labelled_re_open_and_check_only_when_every_card_needs_it(self):
+        rows = [{"status": "ready_to_review", "needs_reopen": True}, {"status": "ready_to_review", "needs_reopen": True}]
+        self.assertEqual(board.ready_label(rows), "Re-open and check")
+        self.assertEqual(board.ready_label(rows + [{"status": "ready_to_review", "needs_reopen": False}]), "Ready to check")
+        self.assertEqual(board.ready_label([]), "Ready to check")
+        self.pick("ready_to_review")
+        html = self.get("/applications?fragment=1")[1]
+        col = re.search(r'<section class="bcol bk-ready".*?</section>', html, re.S).group(0)
+        self.assertIn(">ready to check</span>", col)
+        self.assertNotIn("re-open and check", col)
+
     def test_cards_have_one_primary_action_and_move_between_columns(self):
         self.pick("ready_to_review")
         self.pick("selected")

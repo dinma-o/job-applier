@@ -19,9 +19,9 @@ from . import board, outcomes, pages_board, stats, views
 from .pagectx import PageCtx
 from .insights_data import (  # noqa: F401 - the data layer lives in insights_data
     FILTER_WORDS, HEARD, MIN_POST_SENT, MIN_RATE_SENT,
-    MIN_SCORED, MIN_SOURCE_N, MORE_IDEAS, NEEDS_ST,
+    MIN_ADVICE_ROLES, MIN_SCORED, MIN_SOURCE_N, MORE_IDEAS, NEEDS_ST,
     PERIODS, POOL, _apps, _ever,
-    _gaps, _local_day, _parse_day, _plural,
+    _gaps, advice_gaps, _local_day, _parse_day, _plural,
     _seen, _taxonomy, apply_before_close, data_apply,
     data_coverage, data_dealbreakers, data_filters, data_focus,
     data_followups, data_funnel, data_near, data_open,
@@ -177,10 +177,10 @@ def card_funnel(d: dict) -> str:
         f'<li><span>{escape(k)}</span><svg width="100%" height="18" role="img" aria-label="{escape(k)}: {v}">'
         f'<rect width="100%" height="18" rx="9" class="trk"/><rect width="{max(2, round(100 * v / top)) if v else 0}%" height="18" rx="9" class="t-warm"/></svg>'
         f'<b>{v}</b></li>' for k, v in rows) + "</ul>"
-        + f'<p class="in-note">{d["picked"]} picked, {d["sent"]} sent: {max(0, d["picked"] - d["sent"])} not sent yet. Counts only.</p>')
-    stuck = d["picked"] - d["sent"]
-    take = (f"{_plural(stuck, 'pick')} never went out. If that keeps happening, pick fewer roles and finish each one." if stuck > 0
-            else "Every pick went out. Replies come in after a week or two.")
+        + f'<p class="in-note">{d["picked"]} picked, {d["sent"]} sent. Counts only.</p>')
+    stuck = d.get("never_out", 0)  # cancelled, failed or skipped; picks still in progress are not counted
+    take = (f"{_plural(stuck, 'pick')} ended without being sent (cancelled, failed or skipped)." if stuck > 0
+            else "Replies come in after a week or two.")
     return _card("funnel", "Where applications drop off", "", body, take=take, n=f"n = {d['sent']} sent", nxt=True)
 
 
@@ -350,14 +350,15 @@ def card_hero(d: dict, period: str) -> str:
         rr = d["rows"][:10]
         have = sum(1 for r in rr if r["status"] == "have")
         known = any(r["status"] != "unknown" for r in rr)
-        gap = next((r for r in d["rows"] if r["status"] in ("gap", "partial")), None)
+        gap = next(iter(advice_gaps(d["rows"])), None)
         if not known:
             take = "Fill in your skills in Profile so this list can mark what you have."
         else:
             rise = " and it is rising" if gap and gap["trend"] == "up" else ""
             take = (f"You have {have} of the top {len(rr)}. " + (
                 f"{gap['name']} (#{d['rows'].index(gap) + 1}, {round(100 * gap['share'])}%) is the biggest gap{rise}. Make it next month's learning goal."
-                if gap else "No gap in the top skills. Keep applying to Strong roles."))
+                if gap else "No skill gap is asked for by 5 or more roles, so there is nothing to learn first."
+                if any(r["status"] in ("gap", "partial") for r in d["rows"]) else "No gap in the top skills. Keep applying to Strong roles."))
     return (f'<section class="in-card in-hero" aria-labelledby="in-h-hero">{head}<div class="in-catrow">{chips}</div>{legend}{body}'
             f'{_take(take)}</section>')
 
@@ -369,8 +370,8 @@ def card_unlock_near(u: dict, near: dict) -> str:
         left = _nothing(f"Not enough scored roles to compare yet (need {MIN_SCORED}; have {u['n_scored']}).")
         take = "This panel wakes up once 20 roles are scored."
     elif not u["rows"]:
-        left = _nothing("No single skill stands out among the roles that are one or two gaps away.")
-        take = "Nothing to learn for now. Keep applying to Strong roles."
+        left = _nothing(f"No single skill is missing from {MIN_ADVICE_ROLES} or more of the roles that are one or two gaps away.")
+        take = f"No skill is missing from {MIN_ADVICE_ROLES} or more of these roles, so there is nothing to learn first. Keep applying to Strong roles."
     else:
         top = max(r["n"] for r in u["rows"])
         left = _bars([(r["verb"], r["n"], top, "unlocks " + _plural(r["n"], "role"), "warm" if r["have"] else "gap") for r in u["rows"]])

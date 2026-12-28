@@ -53,6 +53,14 @@ class GroupTests(unittest.TestCase):
         self.assertIn('data-ref="aaaa0007"', section(h, "other"))
         self.assertNotIn("aaaa0007", section(h, "form") + section(h, "signin") + section(h, "questions"))
 
+    def test_ready_group_is_re_open_and_check_only_when_every_row_needs_a_reopen(self):
+        both = [{**r, "needs_reopen": True} for r in READY]
+        h = body(ready=both)
+        self.assertRegex(section(h, "ready"), r'<h2>Re-open and check</h2><span class="nbadge">2</span>')
+        self.assertIn('href="#g-ready">2 Re-open and check</a>', h)
+        self.assertIn("Re-open", section(h, "ready"))
+        self.assertRegex(section(body(ready=READY), "ready"), r'<h2>Ready to check</h2>')
+
     def test_group_order_and_counts(self):
         h = body([OTHER, NOFORM, SIGNIN, QUESTION], READY, EMAIL)
         order = [m.group(1) for m in re.finditer(r'<section class="ngrp" id="g-(\w+)"', h)]

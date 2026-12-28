@@ -15,6 +15,9 @@ from . import board, outcomes, stats
 POOL = "j.is_open = 1 AND j.stage IN ('passed_filter', 'scored', 'shortlisted')"
 MIN_SCORED = 20          # skills panel: need this many scored roles
 MIN_RATE_SENT = 30       # response rates show from here
+MIN_ADVICE_ROLES = 5     # a "learn X" or "unlock" line needs at least this many roles behind it
+ADVICE_GROUPS = ("language", "framework", "cloud", "data", "tools")  # topics and domains (Security, Compliance) are not skills to learn
+NEVER_WENT_OUT = frozenset({"cancelled", "failed", "skipped"})
 MIN_SOURCE_N = 10        # time-to-close rows need this many closed roles
 MIN_POST_SENT = 5        # time from posting to sent needs this many sent roles
 FILTER_WORDS = {
@@ -202,8 +205,10 @@ def data_unlock(db: Database, scored: list[dict], tax: skills.Taxonomy, limit: i
             if r["job_id"] in ids and not r["skill_id"].startswith("x:"):
                 per_job.setdefault(r["job_id"], set()).add(r["skill_id"])
         names = {r["skill_id"]: r["name"] for r in db.conn.execute("SELECT skill_id, name FROM skills WHERE category != 'meta'")}
+        cats = {r["skill_id"]: r["category"] for r in db.conn.execute("SELECT skill_id, category FROM skills WHERE category != 'meta'")}
     else:
         names = {s.id: s.name for s in tax.skills.values()}
+        cats = {s.id: s.category for s in tax.skills.values()}
         for r in elig:
             for q in _gaps(r, "gap") + _gaps(r, "partial"):
                 if q.get("dealbreaker"):
@@ -216,7 +221,9 @@ def data_unlock(db: Database, scored: list[dict], tax: skills.Taxonomy, limit: i
             counts[s] = counts.get(s, 0) + 1
     prof = {r["skill_id"] for r in db.conn.execute("SELECT skill_id FROM profile_skills")}
     generic = tax.generic
-    for sid, n in [kv for kv in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0]))) if kv[0] not in generic and kv[0] not in prof][:limit]:
+    for sid, n in [kv for kv in sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], kv[0])))
+                   if kv[0] not in generic and kv[0] not in prof and kv[1] >= MIN_ADVICE_ROLES
+                   and skill_group(kv[0], cats.get(kv[0], "")) in ADVICE_GROUPS][:limit]:
         nm = names.get(sid, sid)
         out["rows"].append({"id": sid, "name": nm, "n": n, "have": sid in prof,
                             "verb": f"Add {nm} to your resume if true" if sid in prof else f"Learn {nm}"})
@@ -284,9 +291,12 @@ def _seen(a, ever, *sts) -> bool:
 def data_funnel(db: Database) -> dict:
     apps, ever = _apps(db), _ever(db)
     from . import board
-    picked = len(board.status_map(db))  # the same picks, queue items and sent roles the Applications board counts
+    smap = board.status_map(db)  # the same picks, queue items and sent roles the Applications board counts
+    picked = len(smap)
+    # "never went out" is only a pick that ended without being sent; one still in progress is not
+    never_out = sum(1 for k, _ in smap.values() if k in NEVER_WENT_OUT)
     filled = db.conn.execute("SELECT COUNT(*) FROM selections WHERE status IN ('ready_to_review', 'submitted')").fetchone()[0]
-    return {"picked": max(picked, len(apps)), "filled": max(filled, len(apps)), "sent": len(apps),
+    return {"never_out": never_out, "picked": max(picked, len(apps)), "filled": max(filled, len(apps)), "sent": len(apps),
             "replied": sum(1 for a in apps if _seen(a, ever, *HEARD)),
             "test": sum(1 for a in apps if _seen(a, ever, AppStatus.ASSESSMENT)),
             "interview": sum(1 for a in apps if _seen(a, ever, AppStatus.SCREEN, AppStatus.INTERVIEW)),
@@ -573,6 +583,11 @@ def skill_status(req: dict[str, int], in_profile: bool, on_resume: bool, have_pr
     return "gap" if have_profile else "unknown"
 
 
+def advice_gaps(rows: list[dict]) -> list[dict]:
+    """The gaps worth a "learn X" line: a real skill (not a topic or practice) that at least MIN_ADVICE_ROLES roles ask for."""
+    return [r for r in rows if r["status"] in ("gap", "partial") and r["verb"] and r["group"] in ADVICE_GROUPS and r["n"] >= MIN_ADVICE_ROLES]
+
+
 def skills_demand(db: Database, today: date, *, period: str = "all", group: str = "", limit: int = 20, strong: bool = False,
                   ids: set | None = None) -> dict:
     """The hero panel: the skills open, passing roles ask for, most asked first. Each row has the count and share of the
@@ -624,10 +639,12 @@ def skills_demand(db: Database, today: date, *, period: str = "all", group: str 
                      "verb": ("" if st == "have" else f"Add {name} to your resume if true" if sid in prof else f"Learn {name}")})
     rows.sort(key=lambda r: (-r["n"], r["name"]))
     out["rows"] = rows[:limit]
-    gaps = [r for r in rows if r["status"] in ("gap", "partial") and r["verb"]]
+    gaps = advice_gaps(rows)
     if gaps:
         g = gaps[0]
         out["takeaway"] = f"{g['verb']}: {g['n']} of {len(cur)} roles ask for {g['name']}."
+    elif any(r["status"] in ("gap", "partial") for r in rows):
+        out["takeaway"] = f"No skill gap is asked for by {MIN_ADVICE_ROLES} or more roles yet, so there is nothing to learn first."
     elif rows:
         out["takeaway"] = "Your resume covers the skills asked most. Keep applying to Strong roles."
     return out

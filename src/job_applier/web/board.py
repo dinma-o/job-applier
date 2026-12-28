@@ -48,6 +48,14 @@ def label(status: str) -> str:
     return LABELS.get(status, status.replace("_", " "))
 
 
+def ready_label(rows) -> str:
+    """The name of a Ready to check group or column: when every item there needs a re-open, say so."""
+    rows = list(rows)
+    if rows and all(r.get("needs_reopen") for r in rows):
+        return "Re-open and check"
+    return label("ready_to_review").capitalize()
+
+
 def _board_row(r: dict, status: dict) -> dict:
     key, msg = status.get(r["job_id"], (NEW, ""))
     return {"ref": job_ref(r["job_id"]), "job_id": r["job_id"], "company": r["company"], "title": r["title"],
@@ -317,7 +325,8 @@ def queue_rows(db: Database, worker=None) -> list[dict]:
                     "needs_reopen": needs_reopen(r["status"], worker, r["job_id"]),
                     "kind": lost_kind(db, r["job_id"], r["status"]) if r["status"] in HANDOFF_STATES else "",
                     "url": (st.job.url if st else "") or "",
-                    "by_link": bool(st and st.job.source == "manual_link"), "link_warns": (adds.get(r["job_id"]) or {}).get("warnings", [])})
+                    "by_link": bool(st and st.job.source == "manual_link"),
+                    "readable": bool((adds.get(r["job_id"]) or {}).get("readable", True)), "link_warns": (adds.get(r["job_id"]) or {}).get("warnings", [])})
     # A ready-to-check form can live only in the apply queue (no pick row): the same sources review_rows and the
     # counts use, so Home, Needs you and the Applications board agree on "Ready to check".
     by_job = {r["job_id"]: r for r in out}
@@ -409,6 +418,9 @@ def needs_kind(r: dict) -> dict:
 # Returns {"label", "href", "act", "secondary": [{"label", "href", "act"}], "note"}: exactly one of href (a link) or act
 # (a button hook: start, reopen, login, account, formlink, confirm) is set. Needs-you labels come from needs_kind,
 # so the words match the Needs you page; pages_board.action_buttons renders those same buttons.
+UNREADABLE_HINT = "Couldn't read the posting. Open the link to check it first."
+
+
 def card_action(r: dict, col: str = "") -> dict:
     """``col``: picked | filling | needs | ready | sent (derived from r["status"] when empty)."""
     ref = r.get("ref", "")
@@ -417,7 +429,9 @@ def card_action(r: dict, col: str = "") -> dict:
     back = "?back=applications"
     if col == "picked":
         ahead = int(r.get("ahead") or 0)
+        unread = r.get("by_link") and r.get("readable") is False
         return {"label": "Start now", "href": "", "act": "start", "note": f"Starts after {ahead} other{'' if ahead == 1 else 's'}" if ahead else "",
+                "hint": UNREADABLE_HINT if unread else "", "hint_url": (r.get("url") or "") if unread else "",
                 "secondary": [{"label": "Remove", "href": "", "act": "unselect"}]}
     if col == "filling":
         if r.get("needs_reopen"):

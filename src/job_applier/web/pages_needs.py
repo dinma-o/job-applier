@@ -127,8 +127,9 @@ def render_body(rows: list[dict], ready: list[dict], email_rows: list[dict], *, 
         cards = "".join(card(ready_row(r), r["company"], top=first and i == 0) for i, r in enumerate(ready))
         top = top or ("ready", ready[0])
         first = False
-        parts.append(_group("ready", "Ready to check", len(ready), f'<div class="nlist full">{cards}</div>'))
-        chips.append(("ready", "Ready to check", len(ready)))
+        rtitle = board.ready_label(ready)
+        parts.append(_group("ready", rtitle, len(ready), f'<div class="nlist full">{cards}</div>'))
+        chips.append(("ready", rtitle, len(ready)))
     if by["other"]:
         cards = "".join(card(needs_row(r, full=True), r["company"], top=first and i == 0) for i, r in enumerate(by["other"]))
         top = top or ("app", by["other"][0])

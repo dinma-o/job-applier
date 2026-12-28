@@ -110,7 +110,8 @@ class DataTests(unittest.TestCase):
         self.assertEqual(rows["python"]["share"], 1.0)
         self.assertEqual({r["id"] for r in d.skills_demand(self.db, date.today(), group="cloud")["rows"]}, {"docker"})
         self.assertEqual(rows["docker"]["trend"], "")  # period "all": no arrow
-        self.assertIn("Learn Docker", out["takeaway"])
+        self.assertNotIn("Learn", out["takeaway"])  # only 2 roles ask for Docker: under the 5-role minimum for advice
+        self.assertIn("nothing to learn first", out["takeaway"])
 
     def test_profile_or_scorer_means_have_and_partial_is_scorer_only(self):
         self.assertEqual(d.skill_status({}, True, False, True), "have")

@@ -433,11 +433,12 @@ def _company_for(db, name: str, info: LinkInfo, url: str, companies: list[Compan
 
 def progress_line(job: dict) -> str:
     n = job["total"]
-    parts = [f"{job['added']} added"]
+    # an unreadable link is still added to Picked (with a note), so it counts in "added" and the line adds up
+    parts = [f"{job['added'] + job['unreadable']} added"]
+    if job["unreadable"]:
+        parts[0] += f" ({job['unreadable']} couldn't be read: added with a note)"
     if job["duplicate"]:
         parts.append(f"{job['duplicate']} already on board")
-    if job["unreadable"]:
-        parts.append(f"{job['unreadable']} couldn't be read")
     if job["invalid"]:
         parts.append(f"{job['invalid']} not usable")
     verb = "Adding" if job["state"] == "running" else "Added"
