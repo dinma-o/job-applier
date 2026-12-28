@@ -18,7 +18,7 @@ from ..pipeline import criteria_edit
 from ..pipeline import rescue as rs
 from ..pipeline.filter import evaluate
 from ..pipeline.ingest import refilter_detail
-from . import board, views
+from . import board, pages_board, views
 
 log = logging.getLogger(__name__)
 PER_GROUP = 20
@@ -81,6 +81,12 @@ def _group(g: rs.RejectedGroup, window: str, open_: bool, show_all: bool) -> str
             f'{sub}<ul class="rj-list">{"".join(_row(r, board.job_ref(r.job_id)) for r in roles)}</ul>{more}</details>')
 
 
+def default_count(db: Database, criteria, now: datetime | None = None) -> int:
+    """The number the page shows by default (today's roles turned away for their title): the switch on Discover uses it."""
+    rep = rs.rejected_groups(db, criteria, since=window_start("today", now), now=now)
+    return sum(g.count for g in rep.groups if g.code in rs.RESCUABLE_CODES)
+
+
 def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None = None, now: datetime | None = None) -> str:
     window = "week" if query.get("window") == "week" else "today"
     show_all = query.get("all", "")
@@ -114,9 +120,10 @@ def page(db: Database, criteria, query: dict, *, csrf: str, counts: dict | None 
             '<span class="rj-done" hidden><span class="rj-rule-msg"></span> <button type="button" class="rj-undo" data-rule-undo>Undo</button></span>'
             '<span class="rj-err" role="status"></span></span></li>' for x in sugg)
         hint = f'<section class="rj-hint" id="rj-rules"><h2>Rules you keep rescuing</h2><ul class="rj-rules">{items}</ul></section>'
-    body = (f'<h1 class="ph">Filtered out roles</h1><div class="rj-switch" role="group" aria-label="Time window">{switch}</div>'
+    body = (f'<div class="dhead">{pages_board.switch(default_count(db, criteria, now), active="filtered")}</div>'
+            f'<h1 class="ph">Filtered out roles</h1><div class="rj-switch" role="group" aria-label="Time window">{switch}</div>'
             f'{lead}<div id="rj" data-csrf="1">{groups}</div>{tail}{hint}')
-    return views.layout("Filtered out roles", body, csrf=csrf, active="/rejected", counts=counts, scripts=("ui.js", "rejected.js"))
+    return views.layout("Filtered out roles", body, csrf=csrf, active="/rejected", counts=counts, scripts=("ui.js", "rejected.js"), styles=("discover.css",))
 
 
 def rescue_post(db: Database, criteria, ref: str) -> tuple[int, dict]:

@@ -28,7 +28,7 @@
 
   var tg = document.getElementById("needsboardtoggle");
   if (tg) {
-    var paint = function () { tg.textContent = hidden ? "Show Needs you on the Board" : "Hide Needs you on the Board"; };
+    var paint = function () { tg.textContent = hidden ? "Show Needs you on Home" : "Hide Needs you on Home"; };
     paint();
     tg.addEventListener("click", function () { hidden = !hidden; save(hidden ? { refs: refsOf(tg) } : null); paint(); });
   }

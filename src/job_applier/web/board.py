@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -57,7 +58,24 @@ def _board_row(r: dict, status: dict) -> dict:
             "pickable": key in PICKABLE, "source": r["state"].job.source, "link": r["link"],
             "intern": is_internship(r["state"].job), "maybe": r.get("maybe", ""),
             "rank": r.get("rank_score", -1), "band": BAND_WORDS.get(r.get("rank_band", ""), ""),
-            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "marked": bool(r.get("marked")), "gave_up": bool(r.get("gave_up"))}
+            "whyrank": r.get("why_rank", ""), "whyfull": r.get("why_rank_full", "") or r.get("why_rank", ""), "closing": bool(r.get("closing_soon")), "marked": bool(r.get("marked")), "gave_up": bool(r.get("gave_up")),
+            "closes": r.get("closes", ""), "remote": _is_remote(r["state"].job), "reqs": _requirements(r["state"])}
+
+
+def _is_remote(job) -> bool:
+    return getattr(job.remote, "value", job.remote) == "remote" or "remote" in (job.location or "").lower()
+
+
+def _requirements(state) -> list[list]:
+    """[[requirement, met|partial|gap, dealbreaker], ...] from the stored score (already loaded with the job row);
+    [] when the role was not scored or the JSON cannot be read."""
+    if not state.score_json:
+        return []
+    try:
+        reqs = json.loads(state.score_json)["assessment"]["requirements"]
+        return [[str(x["requirement"]), str(x["status"]), bool(x.get("dealbreaker"))] for x in reqs][:12]
+    except (ValueError, KeyError, TypeError):
+        return []
 
 
 def _seen_day(state) -> str:
@@ -79,12 +97,66 @@ def profile_scorer(settings):
         return None
 
 
+_ROLES_MEMO: dict = {}  # db path -> (signature, monotonic time, result)
+ROLES_MEMO_TTL = 300.0  # seconds: ages like "posted 2d ago" never drift by more than this
+
+
+_SIG_SQL = ("SELECT COUNT(*), MAX(last_seen), MAX(first_seen), SUM(is_open), MAX(closed_at), SUM(needs_refilter), "
+            "TOTAL(LENGTH(stage) + 7*LENGTH(filter_code) + 11*LENGTH(IFNULL(tier,'')) + 13*IFNULL(match_pct,0) "
+            "+ 17*LENGTH(closes_at) + 19*LENGTH(location) + 23*missed_runs) FROM jobs")
+
+
+def _db_signature(db: Database):
+    """A cheap (~20 ms) fingerprint of everything the counted-roles list reads: jobs (seen, open, closed, stage, filter,
+    tier, score, deadline, place), hidden roles, inactive companies and the board overrides file. Any change -> recompute."""
+    import os
+    from ..netcheck import STATUS_FILE
+    raw = str(getattr(db, "path", "") or "")
+    if not raw or raw == ":memory:":
+        return None
+    try:
+        jobs = tuple(db.conn.execute(_SIG_SQL).fetchone())
+        hid = tuple(db.conn.execute("SELECT COUNT(*), MAX(hidden_at) FROM hidden_jobs").fetchone())
+        cos = tuple(db.conn.execute("SELECT COUNT(*), SUM(active) FROM companies").fetchone())
+        runs = tuple(db.conn.execute("SELECT (SELECT MAX(id) FROM fetch_runs), (SELECT MAX(id) FROM fetch_run_summaries), "
+                                     "(SELECT COUNT(*) FROM fetch_run_summaries WHERE state = 'running')").fetchone())
+    except Exception:  # noqa: BLE001 - no fingerprint, no cache
+        return None
+    extra = []
+    for name in ("board_overrides.json", STATUS_FILE):
+        try:
+            extra.append(os.stat(os.path.join(os.path.dirname(raw), name)).st_mtime_ns)
+        except OSError:
+            extra.append(None)
+    return jobs + hid + cos + runs + tuple(extra)
+
+
+def _counted_roles_memo(db: Database, criteria, scorer):
+    """dashboard.counted_roles is the slow part of Home and Discover (~0.5 s on a real database). Reuse the last result
+    while the database file is unchanged and it is younger than ROLES_MEMO_TTL. The caller gets a deep copy, because
+    board_rows decorates the rows in place."""
+    import copy
+    import time
+    sig = _db_signature(db)
+    key = (str(getattr(db, "path", "")), repr(criteria), scorer is not None)
+    hit = _ROLES_MEMO.get(key)
+    now = time.monotonic()
+    if sig is not None and hit and hit[0] == sig and now - hit[1] < ROLES_MEMO_TTL:
+        return copy.deepcopy(hit[2])
+    d = dashboard.counted_roles(db, criteria, scorer=scorer)
+    if sig is not None:
+        if len(_ROLES_MEMO) > 8:
+            _ROLES_MEMO.clear()
+        _ROLES_MEMO[key] = (sig, now, copy.deepcopy(d))
+    return d
+
+
 def board_rows(db: Database, criteria, scorer=None, giveup_attempts: int = 4) -> tuple[list[dict], dict]:
     """The dashboard's counted live roles plus a status each. Returns (rows, the raw dashboard dict).
 
     The Maybe roles (provisional: location not confirmed / waiting for the description) are never in ``rows`` (so
     the All count is the dashboard's count); they come as ``d["maybe_rows"]``, same shape plus a plain ``maybe`` reason."""
-    d = dashboard.counted_roles(db, criteria, scorer=scorer)
+    d = _counted_roles_memo(db, criteria, scorer)
     status = status_map(db)
     try:
         from ..pipeline.ingest import gave_up_ids
