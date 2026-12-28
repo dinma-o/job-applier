@@ -100,6 +100,17 @@ class DiscoverTests(WebBase):
         html = self.page()
         self.assertRegex(html, r'data-status="selected"')
 
+    def test_in_applications_words_come_from_the_shared_mapping(self):
+        rows, _d = board.board_rows(self.db, self.criteria)
+        row = dict(rows[0], status="needs_you", message="sign in to the portal", pickable=True)
+        need = {"ref": row["ref"], "lost": True, "kind": "lost", "text": "x", "reason": ""}
+        html = pages_board._row(row, 0, need=need)
+        self.assertIn('<span class="st st-needs_you">Stopped</span>', html)  # the chip Needs you shows for it
+        self.assertNotIn("sign in to the portal", html)
+        self.assertIn(f'<span class="st st-selected">{board.label("selected")}</span>', pages_board._row(dict(row, status="selected"), 0))
+        self.assertNotIn("LABEL = {selected", JS.read_text())  # no private table in the script
+        self.assertIn("data-labels=", self.page())
+
 
 if __name__ == "__main__":
     unittest.main()
