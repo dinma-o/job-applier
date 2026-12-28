@@ -241,7 +241,7 @@
   function reset() { shown = PAGE; render(); }
   $("filter").addEventListener("input", reset);
   $("f-scope").addEventListener("change", function () { scope = $("f-scope").value; reset(); });
-  ["f-city", "f-company", "f-src", "f-posted", "f-flags", "group"].forEach(function (id) { $(id).addEventListener("change", reset); });
+  ["f-city", "f-company", "f-src", "f-posted", "f-flags", "group"].forEach(function (id) { var el = $(id); if (el) el.addEventListener("change", reset); });
   $("f-loc").addEventListener("input", reset);
   $("f-sort").addEventListener("change", function () { sortKey = $("f-sort").value; reset(); });
   Array.prototype.forEach.call(document.querySelectorAll("[data-toggle]"), function (b) {
