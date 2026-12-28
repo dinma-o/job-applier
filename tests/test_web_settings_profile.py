@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from job_applier.models import Company, Criteria
-from job_applier.web import pages_settings
+from job_applier.web import board, pages_settings
 
 from .webtest_util import WebBase
 
@@ -168,6 +168,31 @@ class SettingsTests(WebBase):
         self.assertIn("1 suggestion<", html)
         self.assertIn('class="st-dot"', html)
         self.assertIn("1 manual-only", html)
+
+    def test_companies_lists_need_a_link_rows_with_the_fix_action(self):
+        fake = {"need_link": [{"id": "zed", "name": "Zed Corp", "reason": "No careers page found", "kind": "need_link"},
+                              {"id": "acme", "name": "Acme <b>", "reason": "Page moved", "kind": "need_link"}]}
+        real = board.checks_view
+
+        def view(db, data_dir, now=None):
+            return dict(real(db, data_dir, now), need_link=fake["need_link"])
+        with mock.patch.object(board, "checks_view", view):
+            _, html = self.get()
+        self.assertIn("Companies · 2 need a link", html)
+        self.assertIn('id="companies"', html)
+        self.assertIn("Need a new link · 2", html)
+        self.assertIn('data-fix', html)
+        self.assertIn('data-exit="snooze"', html)
+        self.assertIn("Acme &lt;b&gt;", html)
+        self.assertLess(html.index("Acme"), html.index("Zed Corp"))
+        _, html = self.get()
+        self.assertNotIn("need a link", html)
+        self.assertNotIn("data-fix", html)
+
+    def test_banner_see_which_points_at_settings_companies(self):
+        from job_applier.web import views
+        ch = {"state": "red", "today": True, "day": "today", "outage": False, "checked": 3, "total": 9}
+        self.assertIn('href="/settings#companies">See which', views._banner(ch))
 
 
 class ProfileTests(WebBase):

@@ -11,7 +11,7 @@ from datetime import date
 from html import escape
 from urllib.parse import urlsplit
 
-from .. import manual_only
+from .. import checks, manual_only
 from . import views
 from .pagectx import PageCtx
 
@@ -42,9 +42,22 @@ def _chips(items: list[str], tone: str) -> str:
     return out
 
 
-def _section_nav() -> str:
+def need_link(ctx: PageCtx) -> list[dict]:
+    """Companies the last check could not read and that need a new careers link (same source as the check banner and
+    Needs you: checks.status). Snoozed ones are already left out."""
+    ch = (ctx.counts or {}).get("checks")
+    try:
+        ch = ch if isinstance(ch, dict) and "need_link" in ch else checks.status(ctx.db)
+        return sorted(ch.get("need_link") or [], key=lambda r: r["name"].lower())
+    except Exception:  # noqa: BLE001 - a status problem never breaks Settings
+        return []
+
+
+def _section_nav(n_link: int = 0) -> str:
+    def label(k, n):
+        return f"{n} · {n_link} need a link" if k == "companies" and n_link else n
     return ('<nav class="st-nav" aria-label="Settings sections">'
-            + "".join(f'<a class="st-chip lg{" on" if i == 0 else ""}" href="#{k}">{escape(n)}</a>' for i, (k, n) in enumerate(SECTIONS))
+            + "".join(f'<a class="st-chip lg{" on" if i == 0 else ""}" href="#{k}">{escape(label(k, n))}</a>' for i, (k, n) in enumerate(SECTIONS))
             + "</nav>")
 
 
@@ -199,7 +212,14 @@ def companies_section(ctx: PageCtx) -> str:
     stats = (f'<div class="st-chips"><span class="st-chip">{total} tracked</span><span class="st-chip">{active} active</span>'
              f'<span class="st-chip">{manual} manual-only</span><span class="st-chip{" p" if sug else ""}">{dot}{sug} suggestion{"" if sug == 1 else "s"}</span></div>')
     empty = '<p class="st-sm st-mut">No companies yet. Add one to start.</p>' if not total else ""
-    return ('<section class="st-card" id="companies"><div class="st-ch"><h2>Companies</h2></div>' + stats + empty +
+    nl = need_link(ctx)
+    fix = ""
+    if nl:
+        fix = (f'<div class="st-fix" id="needlink"><h3>Need a new link · {len(nl)}</h3>'
+               '<p class="st-sm st-mut">Paste the careers page address, check it and save. That company is checked again right away. '
+               'Or stop tracking it, or move it to your manual-only list.</p>'
+               + "".join(views._fix_row(i, r) for i, r in enumerate(nl)) + '</div>')
+    return ('<section class="st-card" id="companies"><div class="st-ch"><h2>Companies</h2></div>' + stats + empty + fix +
             '<div class="st-actions"><a class="st-btn" href="/companies/add">Add a company</a>'
             f'<a class="st-btn ghost" href="/suggestions">Suggestions{f" ({sug})" if sug else ""}</a>'
             f'<a class="st-btn ghost" href="/manual">Manual-only{f" ({manual})" if manual else ""}</a></div></section>')
@@ -208,7 +228,7 @@ def companies_section(ctx: PageCtx) -> str:
 def render(ctx: PageCtx):
     body = ('<div class="st-page"><div class="st-head"><h1>Settings</h1>'
             '<p class="st-mut">Devices, connections, and how the tool behaves. Nothing here leaves this Mac unless you connect it.</p></div>'
-            + _section_nav() + devices_section(ctx) + integrations_section(ctx)
+            + _section_nav(len(need_link(ctx))) + devices_section(ctx) + integrations_section(ctx)
             + '<div class="st-cols">' + preferences_section(ctx) + filters_section(ctx) + '</div>'
             + companies_section(ctx) + '</div>')
     return views.layout("Settings", body, csrf=ctx.csrf, active="/settings", counts=ctx.counts,

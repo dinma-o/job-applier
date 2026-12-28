@@ -54,3 +54,5 @@
  .st-pref{flex-wrap:wrap}.st-field{max-width:none}
  .st-dev{padding:10px 12px}
 }
+.st-fix{background:#F8E3A3;color:#17161A;border-radius:20px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;--mut:#5F5A52;scroll-margin-top:12px}
+.st-fix h3{font-size:1rem}
