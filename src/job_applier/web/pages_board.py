@@ -5,6 +5,7 @@ over the rows rendered here."""
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime
 from html import escape
 
@@ -350,11 +351,24 @@ def _days_to(iso: str, today: date | None = None) -> int:
     return n if n >= 0 else -1
 
 
+_CITY_PREFIX = re.compile(r"^(?:canada|ca|can)\s*[-:]\s*", re.I)
+
+
 def _city(location: str) -> str:
-    """The first place's city for the City menu ('' for a remote-only or unknown place)."""
+    """The first place's city for the City menu: 'Canada-Brampton, Dixie Rd (CU) Hybrid' -> 'Brampton'. '' for a
+    remote-only, unknown or too long to be a city."""
     short = plain.short_location(location)
-    first = short.split(" +")[0].split(",")[0].strip()
-    return "" if not first or first.lower().startswith("remote") else first
+    first = _CITY_PREFIX.sub("", short.split(" +")[0].split(",")[0]).strip()
+    first = re.sub(r"\s*\(.*$", "", first).strip()
+    return "" if not first or first.lower().startswith(("remote", "canada")) or len(first) > 28 else first
+
+
+def switch(filtered: int, *, active: str = "roles") -> str:
+    """The Roles | Filtered out (N) switch at the top right of every Discover view."""
+    on = ' class="on" aria-current="page"'
+    return ('<div class="dseg" role="group" aria-label="Discover views">'
+            f'<a href="/discover"{on if active == "roles" else ""}>Roles</a>'
+            f'<a href="/discover?view=filtered"{on if active == "filtered" else ""}>Filtered out{f" ({filtered})" if filtered else ""}</a></div>')
 
 
 def _row(r: dict, max_years: int, *, hidden: bool = False) -> str:
@@ -410,8 +424,7 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
     n = len(avail)
     sub = (f'{n} {"role" if n == 1 else "roles"} passed your filters, ranked by fit. Pick the ones you want to apply to.' if n
            else "No roles to show yet. Run a check to find some.")
-    seg = ('<div class="dseg" role="group" aria-label="Discover views"><a class="on" href="/discover" aria-current="page">Roles</a>'
-           f'<a href="/discover?view=filtered">Filtered out{f" ({filtered})" if filtered else ""}</a></div>')
+    seg = switch(filtered)
 
     def toggle(key: str, text: str) -> str:
         return f'<button type="button" class="dchip" data-toggle="{key}" aria-pressed="false">{text}</button>'
@@ -420,7 +433,12 @@ def discover(rows: list[dict], d: dict, *, csrf: str, worker: bool, counts: dict
         o = "".join(f'<option value="{escape(v)}">{escape(t)}</option>' for v, t in opts)
         return (f'<label class="dchip dsel"><span class="sr">{label}</span><select id="f-{key}" aria-label="{label}"><option value="">{label}</option>{o}</select></label>')
     companies = sorted({r["company"] for r in rows}, key=str.lower)
-    cities = sorted({c for c in (_city(r["location"]) for r in rows) if c}, key=str.lower)
+    by_city: dict[str, int] = {}
+    for r in rows:
+        c = _city(r["location"])
+        if c:
+            by_city[c] = by_city.get(c, 0) + 1
+    cities = [c for c, _n in sorted(by_city.items(), key=lambda x: (-x[1], x[0].lower()))[:25]]  # the busiest 25
     chips = (toggle("strong", "Best matches") + toggle("ok", "Worth a look") + toggle("closing", "Closing soon") + toggle("remote", "Remote")
              + menu("city", "City", [(c.lower(), c) for c in cities]) + toggle("week", "Posted this week")
              + menu("company", "Company", [(c.lower(), c) for c in companies])
